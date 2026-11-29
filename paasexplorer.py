@@ -18,6 +18,19 @@ façon Explorateur de fichiers Windows 11, pour le Mac du travail.
 * Lecture seule, toujours : rien ne se modifie depuis l'outil (il n'envoie que des requêtes GET au cluster).
   Pour modifier (mettre à l'échelle, redémarrer, supprimer, éditer, terminal dans un pod), le bouton
   « Console » ouvre la bonne page de la console web OpenShift, ou du portail IBM Cloud.
+* Sobre avec les clusters : au plus 10 requêtes par seconde (pointes à 20) et 4 en même temps par cluster,
+  listes gardées 30 s et partagées entre les vues, rien en tâche de fond, pause quand le cluster demande
+  de ralentir. Les valeurs des secrets ne sont jamais téléchargées pour les lister, ni affichées.
+* Panneau « Santé » : les problèmes constatés dans un namespace, avec leur preuve et le lien vers la console.
+* Dossiers d'application dans les favoris (code AP, environnement dev / hors-prod / prod), page du dossier
+  avec l'état et les versions déployées ; « Qui contacter ? » sur la vue d'ensemble.
+* « Changements » : chronologie du namespace, photo enregistrée sur le Mac et comparaison avec maintenant.
+* « Revue avant mise en prod » : règles déterministes, désactivables une par une.
+* Logs de tous les pods d'un deployment mélangés (5 au plus) ; « Copier la commande oc » de chaque vue.
+* GreenOps (par namespace) : quota commandé (Terraform), besoin calculé, réservé, consommé ; ce qui peut être
+  rendu sans risque et texte prêt pour la demande Terraform.
+* Liens d'un dossier (GitLab CI, ArgoCD, Vault, Dynatrace, Jira, Espace DevOps…) avec une icône par type,
+  reconnu d'après l'adresse ; ouverts dans le navigateur, sans aucune requête de l'outil vers ces services.
 
 Lancement :  ~/mac/explorer/venv/bin/python ~/mac/explorer/paasexplorer.py
 """
@@ -43,12 +56,14 @@ import time
 import unicodedata
 import zipfile
 from collections import deque
+from contextlib import contextmanager
+from html import escape as html_escape
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.2"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
-VERSION_DATE = "27/11/2026"
+VERSION = "2.8"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION_DATE = "29/11/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -63,8 +78,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "8287b425d4c64a19"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "6591:79074cc7,fcf2d424,e3b11202,8a4b6ac7,74c78319,201c05c9,c8a64e1a,3366eabd,a203750f,7e293d51,68470a7b,f44b2244,7454bf52,1b58719a,2d3d0c6f,a745e6e9,92838458,5fb38e6a,064d6bd5,4f9a2d2d,1e7d3ef1,360c00cd,eb102ef8,eb31b83a,52ffbdb9,2d03deae,795d1aa2"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "c5c32d839f4a98a8"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "9572:f5442b2c,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,414b196f,a2e4d541,4a7d24ad,fca7b2c0,3307dc3a,e74725a2,57200ec0,dfbb5441,db9a3188,00fa7795,fc1f2c3f,5020f35d,effee4b7,1e05bc71,befe43e4,3ab89f97,9be9a4cb,2ce1defb,924e78c2,04b2d600,394eb493,097b1305,7c208041,3f6553b6,063dc86c,b39916b5,2920d8ee,35b67721,bb9a9d0d,6f86f027,acb86849"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -289,7 +304,7 @@ class Config:
         self.dir = folder or data_dir()
         self.path = os.path.join(self.dir, "config.json")
         self.data = {"version": 1, "settings": dict(DEFAULT_SETTINGS), "accounts": [], "clusterPrefs": {},
-                     "favorites": [], "nsCache": {}}
+                     "favorites": [], "folders": [], "nsCache": {}, "reviewRules": {}}
         self.imported = False
         if os.path.isfile(self.path):
             self.load()
@@ -974,7 +989,8 @@ CONSOLE_PLURALS = {"pods", "services", "configmaps", "secrets", "persistentvolum
                    "events", "deployments", "statefulsets", "daemonsets", "replicasets", "jobs", "cronjobs",
                    "routes", "deploymentconfigs", "buildconfigs", "builds", "imagestreams", "ingresses",
                    "horizontalpodautoscalers", "networkpolicies", "roles", "rolebindings", "nodes",
-                   "persistentvolumes", "storageclasses", "namespaces", "projects"}
+                   "persistentvolumes", "storageclasses", "namespaces", "projects", "resourcequotas",
+                   "endpoints", "limitranges"}
 
 
 def console_ref(res):
@@ -1025,6 +1041,123 @@ def _ca_from_kubeconfig(text):
 # Client Kubernetes
 # ======================================================================================
 
+# ---------------------------------------------------------------- sobriété envers les clusters
+RATE_PER_S = 10          # requêtes par seconde en moyenne, par cluster
+RATE_BURST = 20          # pointe autorisée
+MAX_PARALLEL = 4         # requêtes en même temps, par cluster (les logs suivis en direct à part)
+MAX_STREAMS = 6          # logs suivis en direct en même temps, par cluster
+CACHE_TTL = 30           # secondes pendant lesquelles une liste lue sert à toutes les vues
+MAX_TRIES = 3            # essais quand le cluster demande de ralentir (429) ou est indisponible (502/503/504)
+META_ACCEPT = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json"
+TABLE_ACCEPT = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json"
+DISCO_ACCEPT = ("application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,"
+                "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json")
+
+
+class Throttle:
+    """Limiteur d'un cluster : RATE_PER_S requêtes par seconde en moyenne (pointes à RATE_BURST),
+    MAX_PARALLEL à la fois, et pause générale quand le cluster demande de ralentir. Compte les requêtes envoyées."""
+
+    def __init__(self, rate=RATE_PER_S, burst=RATE_BURST, parallel=MAX_PARALLEL, streams=MAX_STREAMS):
+        self.rate, self.burst = float(rate), float(burst)
+        self.tokens = float(burst)
+        self.stamp = time.monotonic()
+        self.pause_until = 0.0
+        self.cond = threading.Condition()
+        self.slots = threading.BoundedSemaphore(parallel)
+        self.streams = threading.BoundedSemaphore(streams)
+        self.sent = deque(maxlen=4000)
+
+    def _take(self):
+        with self.cond:
+            while True:
+                now = time.monotonic()
+                self.tokens = min(self.burst, self.tokens + (now - self.stamp) * self.rate)
+                self.stamp = now
+                wait = self.pause_until - now
+                if wait <= 0:
+                    if self.tokens >= 1:
+                        self.tokens -= 1
+                        self.sent.append(time.time())
+                        return
+                    wait = (1 - self.tokens) / self.rate
+                self.cond.wait(min(wait, 1.0))
+
+    @contextmanager
+    def slot(self):
+        """Une requête ordinaire : une place parmi MAX_PARALLEL, et un jeton de débit."""
+        self.slots.acquire()
+        try:
+            self._take()
+            yield
+        finally:
+            self.slots.release()
+
+    def stream_slot(self, timeout=0):
+        """Un flux de logs suivi en direct : compte dans le débit, mais pas dans les MAX_PARALLEL places."""
+        if not self.streams.acquire(timeout=timeout):
+            raise KubeError(f"Déjà {MAX_STREAMS} logs suivis en direct sur ce cluster : arrête-en un d'abord.")
+        self._take()
+
+    def stream_done(self):
+        self.streams.release()
+
+    def pause(self, seconds):
+        with self.cond:
+            self.pause_until = max(self.pause_until, time.monotonic() + seconds)
+            self.cond.notify_all()
+
+    def recent(self, window=60):
+        cut = time.time() - window
+        return sum(1 for s in list(self.sent) if s >= cut)
+
+
+_THROTTLES = {}
+_THROTTLES_LOCK = threading.Lock()
+
+
+def throttle_for(server):
+    """Un seul limiteur par serveur, même si plusieurs connexions y mènent."""
+    with _THROTTLES_LOCK:
+        return _THROTTLES.setdefault(server.rstrip("/").lower(), Throttle())
+
+
+def _retry_delay(headers, fallback):
+    try:
+        return max(0.5, min(float((headers or {}).get("retry-after", "")), 30.0))
+    except ValueError:
+        return fallback
+
+
+def _age_to_ts(text):
+    """« 3d4h », « 12m », « 2y » (colonne Âge d'un tableau Kubernetes) -> date de création approximative."""
+    secs = 0
+    for n, unit in re.findall(r"(\d+)([ydhms])", str(text or "")):
+        secs += int(n) * {"y": 31536000, "d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
+    if not secs:
+        return None
+    return (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def mask_secret(obj):
+    """Copie d'un Secret sans ses valeurs (ni la copie qu'en garde l'annotation « last-applied »)."""
+    out = json.loads(json.dumps(obj))
+    for key in ("data", "stringData"):
+        vals = out.get(key)
+        if isinstance(vals, dict):
+            for k, v in vals.items():
+                try:
+                    n = len(base64.b64decode(v)) if key == "data" else len(str(v).encode())
+                except (ValueError, TypeError):
+                    n = len(str(v))
+                vals[k] = f"<masqué : {n} octets>"
+    ann = (out.get("metadata") or {}).get("annotations") or {}
+    for k in list(ann):
+        if k.endswith("last-applied-configuration"):
+            ann[k] = "<masqué>"
+    return out
+
+
 class KubeClient:
     demo = False
 
@@ -1037,6 +1170,9 @@ class KubeClient:
         self.console = ""                 # adresse de la console web (trouvée à la connexion)
         self._discovery = None
         self._lock = threading.Lock()
+        self.throttle = throttle_for(self.server)
+        self._cache = {}                  # clé -> (instant, valeur) ; listes partagées entre les vues
+        self._key_locks = {}
 
     def _token(self, force):
         try:
@@ -1084,25 +1220,29 @@ class KubeClient:
             url += "?" + urlencode({k: v for k, v in params.items() if v is not None}, doseq=True)
         return url
 
-    def _headers(self, force=False, ctype=None, has_body=False):
-        h = {"Authorization": "Bearer " + self._token(force), "Accept": "application/json, */*"}
-        if has_body:
-            h["Content-Type"] = ctype or "application/json"
-        return h
+    def _headers(self, force=False, accept=None):
+        return {"Authorization": "Bearer " + self._token(force), "Accept": accept or "application/json, */*"}
 
-    def _raw(self, method, path, params=None, body=None, ctype="application/json", timeout=30):
+    def _raw(self, method, path, params=None, body=None, ctype="application/json", timeout=30, accept=None):
         if method != "GET" or body is not None:          # outil en lecture seule : aucune requête qui modifie
             raise KubeError("Lecture seule : les modifications se font dans la console OpenShift.", 405)
-        data = None
         url = self._url(path, params)
-        for force in (False, True):
+        force, fails = False, 0
+        while True:
             try:
-                status, _, raw = NET.request(method, url, self._headers(force, ctype, data is not None), data,
-                                             ctx=self.ctx, timeout=timeout)
+                with self.throttle.slot():               # débit et nombre de requêtes simultanées limités
+                    status, headers, raw = NET.request("GET", url, self._headers(force, accept), None,
+                                                       ctx=self.ctx, timeout=timeout)
             except NetError as exc:
                 raise KubeError(f"Cluster injoignable : {exc}") from None
             if status == 401 and not force:
+                force = True
                 continue
+            if status in (429, 502, 503, 504):
+                fails += 1
+                if fails < MAX_TRIES:                    # le cluster demande de ralentir : tout le monde attend
+                    self.throttle.pause(_retry_delay(headers, 2.0 ** fails))
+                    continue
             break
         if status >= 400:
             txt = raw.decode("utf-8", "replace")
@@ -1112,34 +1252,98 @@ class KubeClient:
                 msg = txt
             if status == 401:
                 msg = "session expirée ou jeton refusé : reconnecte-toi avec un nouveau code"
+            elif status == 429:
+                msg = (f"le cluster demande de ralentir (trop de requêtes) ; abandon après {MAX_TRIES} essais. "
+                       "Réessaie dans une minute.")
             raise KubeError(f"HTTP {status} : {msg[:400]}", status)
         return raw
 
-    def request(self, method, path, params=None, body=None, ctype="application/json", timeout=30):
-        raw = self._raw(method, path, params, body, ctype, timeout)
+    def request(self, method, path, params=None, body=None, ctype="application/json", timeout=30, accept=None):
+        raw = self._raw(method, path, params, body, ctype, timeout, accept)
         try:
             return json.loads(raw) if raw else {}
         except ValueError:
             raise KubeError(f"réponse illisible : {raw[:200]!r}") from None
+
+    # ---- cache partagé : une liste lue sert à toutes les vues pendant CACHE_TTL secondes
+    def _cached(self, key, fetch):
+        with self._lock:
+            klock = self._key_locks.setdefault(key, threading.Lock())
+        with klock:                                     # deux demandes identiques : une seule requête
+            with self._lock:
+                hit = self._cache.get(key)
+            if hit is not None and time.monotonic() - hit[0] < CACHE_TTL:
+                if isinstance(hit[1], KubeError):           # refus (403) ou type absent (404) : pas redemandé
+                    raise hit[1]
+                return json.loads(hit[1])
+            try:
+                val = fetch()
+            except KubeError as exc:
+                if exc.status in (403, 404):
+                    with self._lock:
+                        self._cache[key] = (time.monotonic(), exc, time.time())
+                raise
+            with self._lock:
+                self._cache[key] = (time.monotonic(), json.dumps(val), time.time())
+            return val
+
+    def fetched_at(self, res, ns=None):
+        """Heure (horloge du Mac) à laquelle la liste gardée a été lue sur le cluster, ou None."""
+        with self._lock:
+            hit = self._cache.get(("list", self.path(res, ns), None))
+        return hit[2] if hit is not None and time.monotonic() - hit[0] < CACHE_TTL else None
+
+    def forget(self, ns=None):
+        """« Actualiser » : oublie les listes gardées (d'un namespace, ou toutes)."""
+        with self._lock:
+            if ns is None:
+                self._cache.clear()
+            else:
+                for k in [k for k in self._cache if f"/namespaces/{ns}/" in k[1]]:
+                    del self._cache[k]
+
+    def cached_len(self, res, ns=None):
+        """Nombre d'objets d'une liste déjà lue (sans requête), ou None."""
+        key = ("list", self.path(res, ns), None)
+        with self._lock:
+            hit = self._cache.get(key)
+        if hit is None or time.monotonic() - hit[0] >= CACHE_TTL or isinstance(hit[1], KubeError):
+            return None
+        return len(json.loads(hit[1]))
+
+    def requests_last_minute(self):
+        return self.throttle.recent(60)
+
+    def project_info(self, ns):
+        """Étiquettes et annotations du projet (ou du namespace) : pour « Qui contacter ? ». Une requête, gardée."""
+        path = (f"/apis/project.openshift.io/v1/projects/{ns}" if self.flavor == "openshift"
+                else f"/api/v1/namespaces/{ns}")
+        return self._cached(("project", path, None), lambda: self.request("GET", path, timeout=15)).get("metadata", {})
 
     def text(self, path, params=None, timeout=60):
         return self._raw("GET", path, params, timeout=timeout).decode("utf-8", "replace")
 
     # ---- découverte
     def discovery(self):
+        """Types d'objets du cluster. Découverte groupée (2 requêtes) si le cluster la connaît (Kubernetes ≥ 1.26,
+        OpenShift ≥ 4.13) ; sinon une requête par groupe d'API, passée au limiteur. Gardée pour la session."""
         with self._lock:
             if self._discovery is not None:
                 return self._discovery
-        out = []
-        out += _resources("", "v1", self.request("GET", "/api/v1"))
-        for g in self.request("GET", "/apis").get("groups", []):
-            pv = (g.get("preferredVersion") or {}).get("groupVersion")
-            if not pv:
-                continue
-            try:
-                out += _resources(g["name"], pv.split("/")[-1], self.request("GET", f"/apis/{pv}", timeout=15))
-            except KubeError:
-                continue
+        core = self.request("GET", "/api", accept=DISCO_ACCEPT)
+        groups = self.request("GET", "/apis", accept=DISCO_ACCEPT)
+        if core.get("kind") == "APIGroupDiscoveryList" and groups.get("kind") == "APIGroupDiscoveryList":
+            out = _aggregated_resources(core) + _aggregated_resources(groups)
+        else:
+            out = _resources("", "v1", self.request("GET", "/api/v1"))
+            for g in groups.get("groups", []):
+                pv = (g.get("preferredVersion") or {}).get("groupVersion")
+                if not pv:
+                    continue
+                try:
+                    out += _resources(g["name"], pv.split("/")[-1], self.request("GET", f"/apis/{pv}", timeout=15))
+                except KubeError:
+                    continue
         with self._lock:
             self._discovery = out
         return out
@@ -1164,17 +1368,85 @@ class KubeClient:
         return base
 
     def list(self, res, ns=None, selector=None):
-        js = self.request("GET", self.path(res, ns), {"labelSelector": selector, "limit": 2000}, timeout=60)
-        items = js.get("items", [])
-        kind = js.get("kind", "")
-        kind = kind[:-4] if kind.endswith("List") else kind
-        for it in items:
-            it.setdefault("kind", kind or res.get("kind", ""))
-            it.setdefault("apiVersion", (res["group"] + "/" if res["group"] else "") + res["version"])
-        return items
+        path = self.path(res, ns)
+        if res.get("name") == "secrets" and not res.get("group") and not selector:
+            return self._cached(("list", path, None), lambda: self._secrets_without_values(path))
+
+        def fetch():
+            js = self.request("GET", path, {"labelSelector": selector, "limit": 2000}, timeout=60)
+            items = js.get("items", [])
+            kind = js.get("kind", "")
+            kind = kind[:-4] if kind.endswith("List") else kind
+            for it in items:
+                it.setdefault("kind", kind or res.get("kind", ""))
+                it.setdefault("apiVersion", (res["group"] + "/" if res["group"] else "") + res["version"])
+            return items
+        return self._cached(("list", path, selector), fetch)
+
+    def list_meta(self, res, ns=None, selector=None):
+        """Liste en métadonnées seules (nom, étiquettes, dates) : rien du contenu des objets ne voyage."""
+        path = self.path(res, ns)
+
+        def fetch():
+            js = self.request("GET", path, {"labelSelector": selector, "limit": 2000}, timeout=60, accept=META_ACCEPT)
+            return [{"metadata": dict({k: v for k, v in (i.get("metadata") or {}).items()
+                                       if k not in ("annotations", "managedFields")})} for i in js.get("items", [])]
+        return self._cached(("meta", path, selector), fetch)
+
+    def _secrets_without_values(self, path):
+        """Liste des secrets sous forme de tableau (nom, type, nombre de clés, âge), sans aucun objet joint :
+        le cluster n'envoie ni les valeurs, ni les annotations (dont « last-applied », qui peut les recopier)."""
+        js = self.request("GET", path, {"limit": 2000, "includeObject": "None"}, timeout=60, accept=TABLE_ACCEPT)
+        if js.get("kind") != "Table":                  # serveur qui ignore la demande : valeurs effacées aussitôt
+            return [dict(mask_secret(i), kind="Secret", apiVersion="v1") for i in js.get("items", [])]
+        ns = path.split("/namespaces/")[1].split("/")[0] if "/namespaces/" in path else ""
+        cols = [str(c.get("name", "")).lower() for c in js.get("columnDefinitions", [])]
+        out = []
+        for row in js.get("rows", []):
+            cells = row.get("cells", [])
+
+            def cell(name, cells=cells):
+                i = cols.index(name) if name in cols else -1
+                return cells[i] if 0 <= i < len(cells) else None
+            meta = {"name": cell("name"), "namespace": ns, "creationTimestamp": _age_to_ts(cell("age"))}
+            obj_meta = (row.get("object") or {}).get("metadata")
+            if obj_meta:                               # objet joint malgré tout : on ne garde que l'essentiel
+                meta = {k: obj_meta[k] for k in ("name", "namespace", "uid", "creationTimestamp", "labels")
+                        if k in obj_meta}
+            try:
+                nkeys = int(cell("data") or 0)
+            except (TypeError, ValueError):
+                nkeys = 0
+            out.append({"kind": "Secret", "apiVersion": "v1", "metadata": meta, "type": cell("type") or "",
+                        "_keys": nkeys})
+        return out
+
+    def count(self, res, ns=None):
+        """Nombre d'objets d'un type, sans les télécharger : liste déjà lue, sinon une requête « limit=1 »
+        (le cluster donne le nombre restant). Renvoie un entier, ou « 500+ » quand il ne le donne pas."""
+        n = self.cached_len(res, ns)
+        if n is not None:
+            return n
+        path = self.path(res, ns)
+
+        def fetch():
+            js = self.request("GET", path, {"limit": 1}, timeout=20, accept=META_ACCEPT)
+            meta = js.get("metadata") or {}
+            items = js.get("items") or []
+            if meta.get("remainingItemCount") is not None:
+                return len(items) + int(meta["remainingItemCount"])
+            if not meta.get("continue"):
+                return len(items)
+            js = self.request("GET", path, {"limit": 500}, timeout=30, accept=META_ACCEPT)
+            n = len(js.get("items") or [])
+            return f"{n}+" if (js.get("metadata") or {}).get("continue") else n
+        return self._cached(("count", path, None), fetch)
 
     def get(self, res, ns, name):
-        return self.request("GET", self.path(res, ns, name))
+        obj = self.request("GET", self.path(res, ns, name))
+        if obj.get("kind") == "Secret" or (res.get("name") == "secrets" and not res.get("group")):
+            obj = mask_secret(obj)                     # valeurs des secrets jamais affichées
+        return obj
 
     # ---- logs
     def logs(self, ns, pod, container=None, tail=500, timestamps=False, previous=False):
@@ -1182,10 +1454,18 @@ class KubeClient:
                          {"container": container, "tailLines": tail or None,
                           "timestamps": "true" if timestamps else None, "previous": "true" if previous else None})
 
-    def logs_follow(self, ns, pod, container, tail, timestamps, stop, on_line):
-        params = {"container": container, "follow": "true", "tailLines": tail or None,
-                  "timestamps": "true" if timestamps else None}
+    def logs_follow(self, ns, pod, container, tail, timestamps, stop, on_line, since_time=None):
+        """Logs suivis en direct. since_time (RFC 3339) : seulement les lignes écrites depuis cet instant."""
+        params = {"container": container, "follow": "true", "tailLines": None if since_time else (tail or None),
+                  "sinceTime": since_time, "timestamps": "true" if timestamps else None}
         url = self._url(f"/api/v1/namespaces/{ns}/pods/{pod}/log", params)
+        self.throttle.stream_slot()
+        try:
+            self._follow(url, stop, on_line)
+        finally:
+            self.throttle.stream_done()
+
+    def _follow(self, url, stop, on_line):
         try:
             status, _, conn, resp = NET.request("GET", url, self._headers(), ctx=self.ctx, timeout=3600, stream=True)
         except NetError as exc:
@@ -1215,8 +1495,9 @@ class KubeClient:
 
     # ---- métriques
     def pod_metrics(self, ns):
+        path = f"/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"
         try:
-            js = self.request("GET", f"/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods", timeout=15)
+            js = self._cached(("metrics", path, None), lambda: self.request("GET", path, timeout=15))
         except KubeError:
             return None
         out = {}
@@ -1251,6 +1532,23 @@ class KubeClient:
 # ======================================================================================
 # Ressources, catalogue, Helm, YAML, topologie (logique reprise telle quelle de l'original)
 # ======================================================================================
+
+def _aggregated_resources(js):
+    """Découverte groupée (APIGroupDiscoveryList) : la version préférée de chaque groupe vient en premier."""
+    out = []
+    for g in js.get("items", []):
+        group = (g.get("metadata") or {}).get("name", "") or ""
+        versions = g.get("versions") or []
+        if not versions:
+            continue
+        v = versions[0]
+        for r in v.get("resources", []):
+            kind = (r.get("responseKind") or {}).get("kind", "")
+            out.append({"group": group, "version": v.get("version", ""), "name": r.get("resource", ""),
+                        "kind": kind, "namespaced": r.get("scope") == "Namespaced", "verbs": r.get("verbs", []),
+                        "short": r.get("shortNames", [])})
+    return out
+
 
 def _resources(group, version, js):
     out = []
@@ -1447,7 +1745,7 @@ def _cm_cols(o):
 
 
 def _secret_cols(o):
-    return [o.get('type', ''), len(o.get('data', {}) or {})], 'ok'
+    return [o.get('type', ''), o.get('_keys', len(o.get('data', {}) or {}))], 'ok'
 
 
 def _pvc_cols(o):
@@ -1549,6 +1847,22 @@ def R(key, label, group, version, plural, kind, cols=None, headers=None, namespa
             'namespaced': namespaced, 'cols': cols, 'headers': headers or [], 'icon': icon}
 
 
+def _quota_cols(o):
+    st = o.get('status') or {}
+    hard, used = st.get('hard') or {}, st.get('used') or {}
+    parts = [f"{QUOTA_LABEL.get(r, r)} {_fmt_qty(r, _qty(r, used.get(r, '0')))}/{_fmt_qty(r, _qty(r, v))}"
+             for r, v in sorted(hard.items())]
+    full = any(_qty(r, used.get(r, '0')) >= _qty(r, v) > 0 for r, v in hard.items())
+    return [' · '.join(parts)[:200]], 'err' if full else 'ok'
+
+
+def _endpoints_cols(o):
+    subsets = o.get('subsets') or []
+    ready = sum(len(s.get('addresses') or []) for s in subsets)
+    notready = sum(len(s.get('notReadyAddresses') or []) for s in subsets)
+    return [ready, notready], 'ok' if ready else 'warn'
+
+
 CATALOG = [
     R('pods', 'Pods', '', 'v1', 'pods', 'Pod', _pod_cols, ['Prêt', 'Statut', 'Redémarrages', 'Nœud', 'IP'], icon='pod'),
     R('deployments', 'Deployments', 'apps', 'v1', 'deployments', 'Deployment', _deploy_cols,
@@ -1576,6 +1890,10 @@ CATALOG = [
     R('secrets', 'Secrets', '', 'v1', 'secrets', 'Secret', _secret_cols, ['Type', 'Clés'], icon='secret'),
     R('hpa', 'HorizontalPodAutoscalers', 'autoscaling', 'v2', 'horizontalpodautoscalers', 'HorizontalPodAutoscaler',
       _hpa_cols, ['Cible', 'Min', 'Max', 'Réplicas'], icon='config'),
+    R('resourcequotas', 'ResourceQuotas', '', 'v1', 'resourcequotas', 'ResourceQuota', _quota_cols,
+      ['Utilisé / commandé'], icon='config'),
+    R('endpoints', 'Endpoints', '', 'v1', 'endpoints', 'Endpoints', _endpoints_cols, ['Prêts', 'Non prêts'],
+      icon='net'),
     R('pvc', 'PersistentVolumeClaims', '', 'v1', 'persistentvolumeclaims', 'PersistentVolumeClaim', _pvc_cols,
       ['Statut', 'Volume', 'Capacité', 'Accès', 'Classe'], icon='disk'),
     R('serviceaccounts', 'ServiceAccounts', '', 'v1', 'serviceaccounts', 'ServiceAccount', _sa_cols, ['Secrets'],
@@ -1601,7 +1919,7 @@ NAV_GROUPS = [
     ('Charges de travail', 'workload', ['pods', 'deployments', 'deploymentconfigs', 'statefulsets', 'daemonsets',
                                         'replicasets', 'jobs', 'cronjobs']),
     ('Réseau', 'net', ['services', 'routes', 'ingresses', 'networkpolicies']),
-    ('Configuration', 'config', ['configmaps', 'secrets', 'hpa']),
+    ('Configuration', 'config', ['configmaps', 'secrets', 'hpa', 'resourcequotas']),
     ('Stockage', 'disk', ['pvc']),
     ('Accès', 'user', ['serviceaccounts', 'roles', 'rolebindings']),
 ]
@@ -1624,6 +1942,939 @@ def row_for(res, obj):
         except Exception:
             pass
     return [], 'ok'
+
+
+# ================================================================== commande oc équivalente
+_PLAIN_GROUPS = {"", "apps", "batch", "autoscaling", "networking.k8s.io", "route.openshift.io", "apps.openshift.io",
+                 "build.openshift.io", "image.openshift.io", "policy", "rbac.authorization.k8s.io", "storage.k8s.io",
+                 "project.openshift.io", "user.openshift.io"}
+
+
+def oc_resource(res):
+    """Nom d'un type pour « oc get » : pluriel, suivi du groupe quand il n'est pas standard (CRD)."""
+    return res["name"] if res.get("group", "") in _PLAIN_GROUPS else f"{res['name']}.{res['group']}"
+
+
+def oc_command(view, ns=None, res=None, names=(), openshift=True, logs=None):
+    """Commande en ligne équivalente à ce qui est affiché (à coller dans un terminal déjà connecté).
+    logs = (pod, conteneur, précédent, suivi) pour un onglet de logs."""
+    oc = "oc" if openshift else "kubectl"
+    n = f" -n {ns}" if ns else ""
+    if logs:
+        pod, container, previous, follow = logs
+        return (f"{oc} logs {pod}" + (f" -c {container}" if container else "") + n +
+                (" --previous" if previous else "") + (" -f" if follow else ""))
+    if view == "list" and res:
+        r = oc_resource(res)
+        if names:
+            return f"{oc} get {r} {' '.join(names)}{n} -o yaml"
+        if res.get("key") == "events":
+            return f"{oc} get events{n} --sort-by=.lastTimestamp"
+        return f"{oc} get {r}{n}" + (" -o wide" if res.get("key") in ("pods", "nodes") else "")
+    if view == "topology":
+        return f"{oc} get deploy,sts,ds,svc" + (",route" if openshift else "") + n
+    if view == "helm":
+        return f"helm list{n}"
+    if view == "changes":
+        return f"{oc} get rs{n} --sort-by=.metadata.creationTimestamp -o wide"
+    if view == "review":
+        return f"{oc} get deploy,sts{n} -o yaml"
+    if view == "greenops":
+        return f"{oc} describe quota{n}"
+    if view == "all":
+        return f"{oc} api-resources --namespaced=true --verbs=list"
+    if view in ("overview",) and ns:
+        return f"{oc} get all{n}"
+    if view == "cluster":
+        return f"{oc} projects" if openshift else f"{oc} get namespaces"
+    return ""
+
+
+# ================================================================== dossiers d'application
+ENVS = ["dev", "hors-prod", "prod"]
+ENV_ORDER = {"dev": 0, "hors-prod": 1, "prod": 2, "": 3}
+
+
+def image_version(image):
+    """« icr.io/banque/api:2.1 » -> « 2.1 » ; sans étiquette -> « latest » ; par empreinte -> « sha256:1234567… »."""
+    image = image or ""
+    if "@" in image:
+        return image.split("@", 1)[1][:15] + "…"
+    last = image.rsplit("/", 1)[-1]
+    return last.split(":", 1)[1] if ":" in last else "latest"
+
+
+def quick_state(pods, deployments):
+    """État rapide d'un namespace (pour « Vérifier le dossier ») : niveau, résumé, versions déployées."""
+    bad = 0
+    for p in pods:
+        st = p.get("status") or {}
+        if st.get("phase") == "Succeeded":
+            continue
+        css = st.get("containerStatuses") or []
+        waiting = any(((c.get("state") or {}).get("waiting") or {}).get("reason") in
+                      (_IMAGE_REASONS | _START_REASONS | {"CrashLoopBackOff"}) for c in css)
+        if waiting or st.get("phase") in ("Failed", "Pending", "Unknown"):
+            bad += 1
+    notready = []
+    for d in deployments:
+        want = (d.get("spec") or {}).get("replicas", 1) or 0
+        ready = (d.get("status") or {}).get("readyReplicas", 0) or 0
+        if want and ready < want:
+            notready.append(f"{d['metadata']['name']} {ready}/{want}")
+    parts = []
+    if bad:
+        parts.append(f"{bad} pod{'s' if bad > 1 else ''} en échec")
+    if notready:
+        parts.append("pas prêts : " + ", ".join(notready[:3]) + ("…" if len(notready) > 3 else ""))
+    level = "err" if bad or any(x.split()[-1].startswith("0/") for x in notready) else ("warn" if notready else "ok")
+    versions = " · ".join(f"{d['metadata']['name']} {image_version(((d.get('spec') or {}).get('template') or {}).get('spec', {}).get('containers', [{}])[0].get('image', ''))}"
+                          for d in sorted(deployments, key=lambda d: d["metadata"]["name"]))
+    return level, " · ".join(parts) or "OK", versions
+
+
+_CONTACT_WORDS = ("owner", "team", "equipe", "équipe", "contact", "responsable", "support", "email", "mail",
+                  "app-code", "appcode", "code-ap", "codeap", "ap-code", "application", "requester")
+_CONTACT_SKIP = ("kubernetes.io/metadata.name", "pod-security", "openshift.io/sa.scc", "olm.", "openshift.io/node-selector")
+
+
+def contacts_from(meta):
+    """« Qui contacter ? » : demandeur, nom, description, et étiquettes ou annotations qui parlent d'équipe,
+    de responsable, de contact ou de code AP."""
+    meta = meta or {}
+    ann, labels = meta.get("annotations") or {}, meta.get("labels") or {}
+    out = []
+    for key, label in (("openshift.io/requester", "Demandé par"), ("openshift.io/display-name", "Nom"),
+                       ("openshift.io/description", "Description")):
+        if ann.get(key):
+            out.append((label, _clip(ann[key], 160)))
+    for src in (labels, ann):
+        for k, v in sorted(src.items()):
+            low = k.lower()
+            if k.startswith("openshift.io/") and k in ("openshift.io/requester", "openshift.io/display-name",
+                                                       "openshift.io/description"):
+                continue
+            if any(s in low for s in _CONTACT_SKIP) or not any(w in low for w in _CONTACT_WORDS) or not v:
+                continue
+            out.append((k.split("/")[-1], _clip(v, 120)))
+    return out[:8]
+
+
+# ================================================================== liens d'un dossier
+# (type, libellé, icône, mots reconnus dans l'adresse) — dans l'ordre de reconnaissance : le plus précis d'abord
+LINK_TYPES = [
+    ("ci", "Chaîne de livraison", "lk_ci", ("/-/pipelines", "/-/jobs", "/pipelines", "jenkins", "radeon", "tekton")),
+    ("argocd", "Déploiement (ArgoCD)", "lk_argo", ("argocd", "argo-cd", "/argo", "flux")),
+    ("vault", "Secrets (Vault)", "lk_vault", ("hvault", "vault", "cyberark")),
+    ("dynatrace", "Dynatrace", "lk_dyna", ("dynatrace",)),
+    ("jira", "Jira", "lk_jira", ("jira", "atlassian.net/browse")),
+    ("servicenow", "Tickets (ServiceNow)", "lk_ticket", ("servicenow", "service-now")),
+    ("supervision", "Supervision", "lk_mon", ("grafana", "prometheus", "instana", "datadog")),
+    ("logs", "Logs", "lk_logs", ("kibana", "elastic", "splunk", "opensearch")),
+    ("doc", "Documentation", "lk_doc", ("confluence", "wiki", "sharepoint")),
+    ("infra", "Infrastructure (Terraform)", "lk_infra", ("terraform", "atlantis")),
+    ("quality", "Qualité", "lk_quality", ("sonar", "checkmarx")),
+    ("code", "Code source", "lk_code", ("gitlab", "github", "bitbucket")),
+    ("devops", "Espace DevOps", "lk_devops", ("devops",)),
+    ("other", "Autre", "lk_link", ()),
+]
+LINK_TYPE = {k: (label, icon) for k, label, icon, _w in LINK_TYPES}
+_LINK_SECRET = re.compile(r"(token|password|passwd|pwd|secret|apikey|api_key|access_key|private_token|"
+                          r"client_secret|sig|signature)=", re.I)
+
+
+def detect_link_type(url):
+    """Type d'un lien d'après son adresse ; « other » si rien n'est reconnu."""
+    low = (url or "").lower()
+    for key, _label, _icon, words in LINK_TYPES:
+        if any(w in low for w in words):
+            return key
+    return "other"
+
+
+def link_type(link):
+    """Type retenu pour un lien : celui choisi à la main, sinon celui reconnu d'après l'adresse."""
+    t = link.get("type") or ""
+    return t if t in LINK_TYPE else detect_link_type(link.get("url", ""))
+
+
+def check_link(url):
+    """Message d'erreur si l'adresse n'est pas acceptable, sinon « »."""
+    url = (url or "").strip()
+    if not url.lower().startswith("https://") or len(url) < 12:
+        return "L'adresse doit commencer par https://"
+    if any(c.isspace() for c in url):
+        return "L'adresse ne doit pas contenir d'espace."
+    if "@" in url.split("/")[2]:
+        return "Pas d'identifiant dans l'adresse (https://utilisateur@…) : la connexion se fait dans le navigateur."
+    if _LINK_SECRET.search(url):
+        return ("L'adresse contient un jeton, un mot de passe ou une signature : enlève-le, la connexion se fait "
+                "dans le navigateur.")
+    return ""
+
+
+# ================================================================== revue avant mise en prod
+REVIEW_RULES = [("replicas", "Un seul réplica"), ("readiness", "Pas de sonde de disponibilité"),
+                ("liveness", "Pas de sonde de vie"), ("latest", "Image en :latest ou sans version"),
+                ("limits", "Pas de limite mémoire ou de réservation"), ("service", "Service sans pod prêt")]
+REVIEW_LABEL = dict(REVIEW_RULES)
+REVIEW_KINDS = [("deployments", "Deployment"), ("statefulsets", "StatefulSet"), ("daemonsets", "DaemonSet"),
+                ("deploymentconfigs", "DeploymentConfig")]
+
+
+def review_findings(data, env=""):
+    """Contrôles déterministes avant mise en prod, sur la définition des objets (aucune requête en plus).
+    Chaque constat : règle, niveau (err | warn | info), objet (type du catalogue + nom), détail.
+    « Un seul réplica » ne s'applique pas quand le namespace est indiqué en dev ou hors-prod."""
+    out = []
+
+    def add(rule, level, res, kind, name, detail):
+        out.append({"rule": rule, "level": level, "res": res, "kind": kind, "name": name, "detail": detail})
+    hpa_min = {}
+    for h in data.get("hpa", []):
+        ref = (h.get("spec") or {}).get("scaleTargetRef") or {}
+        hpa_min[(ref.get("kind"), ref.get("name"))] = (h.get("spec") or {}).get("minReplicas", 1)
+    for res, kind in REVIEW_KINDS:
+        for o in data.get(res, []):
+            name = o.get("metadata", {}).get("name", "")
+            sp = o.get("spec") or {}
+            tpl = (sp.get("template") or {}).get("spec") or {}
+            if res != "daemonsets" and env not in ("dev", "hors-prod"):
+                n = sp.get("replicas", 1)
+                if n == 1 and hpa_min.get((kind, name), 1) <= 1:
+                    add("replicas", "warn", res, kind, name,
+                        "1 seul pod : un redémarrage de nœud ou une mise à jour coupe l'application" +
+                        (" (namespace indiqué en prod)" if env == "prod" else " (environnement non indiqué : "
+                         "considéré comme de la prod)"))
+            for c in tpl.get("containers", []) or []:
+                cn = c.get("name", "")
+                if not c.get("readinessProbe"):
+                    add("readiness", "warn", res, kind, name,
+                        f"Conteneur {cn} : le trafic arrive sur le pod avant qu'il soit prêt")
+                if not c.get("livenessProbe"):
+                    add("liveness", "info", res, kind, name,
+                        f"Conteneur {cn} : un conteneur bloqué n'est pas redémarré automatiquement")
+                img = c.get("image", "")
+                if image_version(img) == "latest":
+                    add("latest", "warn", res, kind, name,
+                        f"Conteneur {cn} : {img} — on ne sait pas exactement quelle version tourne")
+                r = c.get("resources") or {}
+                missing = [x for x, ok in (("limite mémoire", (r.get("limits") or {}).get("memory")),
+                                           ("réservation CPU", (r.get("requests") or {}).get("cpu")),
+                                           ("réservation mémoire", (r.get("requests") or {}).get("memory"))) if not ok]
+                if missing:
+                    add("limits", "warn" if "limite mémoire" in missing else "info", res, kind, name,
+                        f"Conteneur {cn} : sans " + ", ".join(missing))
+    if data.get("endpoints") is not None:
+        eps = {e.get("metadata", {}).get("name"): e for e in data["endpoints"]}
+        for s in data.get("services", []):
+            sp = s.get("spec") or {}
+            name = s.get("metadata", {}).get("name", "")
+            if not sp.get("selector") or sp.get("type") == "ExternalName":
+                continue
+            ready = sum(len(ss.get("addresses") or []) for ss in (eps.get(name) or {}).get("subsets") or [])
+            if not ready:
+                add("service", "err", "services", "Service", name, "Aucun pod prêt derrière ce service")
+    order = {r: i for i, (r, _) in enumerate(REVIEW_RULES)}
+    out.sort(key=lambda f: ({"err": 0, "warn": 1, "info": 2}[f["level"]], order[f["rule"]], f["name"]))
+    return out
+
+
+# ================================================================== qu'est-ce qui a changé ?
+SYSTEM_CONFIGMAPS = {"kube-root-ca.crt", "openshift-service-ca.crt", "config-service-cabundle", "config-trusted-cabundle"}
+
+
+def _ts_epoch(ts):
+    d = parse_time(ts)
+    return d.timestamp() if d else None
+
+
+def change_timeline(data, since=None):
+    """Chronologie d'un namespace, la plus récente en premier : nouvelles versions (ReplicaSets), révisions Helm
+    (métadonnées seules), configmaps créés ou modifiés, pods recréés, redémarrages, mises à l'échelle, alertes.
+    Rien que des listes déjà lues. Chaque entrée : instant, quoi, type, nom, type du catalogue, détail."""
+    out = []
+
+    def add(ts, what, kind, name, res, detail):
+        e = _ts_epoch(ts) if isinstance(ts, str) else ts
+        if e is None or (since and e < since):
+            return
+        out.append({"t": e, "what": what, "kind": kind, "name": name, "res": res, "detail": detail})
+    # nouvelles versions : un ReplicaSet par révision d'un deployment
+    by_dep = {}
+    for rs in data.get("replicasets", []):
+        md = rs.get("metadata", {})
+        owner = next((o.get("name") for o in md.get("ownerReferences", []) or [] if o.get("kind") == "Deployment"), None)
+        try:
+            rev = int((md.get("annotations") or {}).get("deployment.kubernetes.io/revision", "0"))
+        except ValueError:
+            rev = 0
+        by_dep.setdefault(owner or md.get("name", ""), []).append((rev, rs))
+    for dep, lst in by_dep.items():
+        lst.sort(key=lambda x: (x[0], x[1].get("metadata", {}).get("creationTimestamp", "")))
+        prev = None
+        for rev, rs in lst:
+            cs = (((rs.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers", []) or []
+            imgs = {c.get("name"): c.get("image", "") for c in cs}
+            when = rs.get("metadata", {}).get("creationTimestamp")
+            rv = f"révision {rev} · " if rev else ""
+            if prev is None:
+                add(when, "Création", "Deployment", dep, "deployments",
+                    rv + " · ".join(f"{n} {image_version(i)}" for n, i in imgs.items()))
+            else:
+                diff = [f"{n} : {image_version(prev.get(n, ''))} → {image_version(i)}" for n, i in imgs.items()
+                        if prev.get(n) != i]
+                add(when, "Nouvelle version" if diff else "Mise à jour du modèle", "Deployment", dep, "deployments",
+                    rv + (" · ".join(diff) if diff else "même image, réglages modifiés"))
+            prev = imgs
+    # Helm (métadonnées seules : nom, révision, état)
+    for s in data.get("helm_meta", []):
+        md = s.get("metadata", {})
+        lb = md.get("labels") or {}
+        add(md.get("creationTimestamp"), "Helm", "Release", lb.get("name", md.get("name", "")), "secrets",
+            f"révision {lb.get('version', '?')} · {lb.get('status', '?')}")
+    # configmaps : création, puis dernière modification connue
+    for cm in data.get("configmaps", []):
+        md = cm.get("metadata", {})
+        if md.get("name") in SYSTEM_CONFIGMAPS:
+            continue
+        created = _ts_epoch(md.get("creationTimestamp")) or 0
+        add(md.get("creationTimestamp"), "Création", "ConfigMap", md.get("name", ""), "configmaps", "")
+        times = [_ts_epoch(f.get("time")) for f in md.get("managedFields", []) or [] if f.get("time")]
+        last = max([x for x in times if x] or [0])
+        if last > created + 60:
+            add(last, "Modification", "ConfigMap", md.get("name", ""), "configmaps", "contenu ou réglages modifiés")
+    # pods recréés (regroupés par propriétaire, à la minute) et redémarrages de conteneurs
+    groups = {}
+    for p in data.get("pods", []):
+        md = p.get("metadata", {})
+        owner = next((f"{o.get('kind')} {o.get('name')}" for o in md.get("ownerReferences", []) or []), "")
+        e = _ts_epoch(md.get("creationTimestamp"))
+        if e:
+            groups.setdefault((owner, int(e // 120)), []).append((e, md.get("name", "")))
+        for cs in (p.get("status") or {}).get("containerStatuses", []) or []:
+            term = (cs.get("lastState") or {}).get("terminated") or {}
+            if term.get("finishedAt"):
+                add(term["finishedAt"], "Redémarrage", "Pod", md.get("name", ""), "pods",
+                    f"conteneur {cs.get('name')} : {term.get('reason', '?')} (code {term.get('exitCode', '?')}) · "
+                    f"{cs.get('restartCount', 0)} redémarrage(s) en tout")
+    for (owner, _b), lst in groups.items():
+        lst.sort()
+        names = [n for _, n in lst]
+        add(lst[0][0], "Pods créés", "Pod", names[0] if len(names) == 1 else (owner or names[0]), "pods",
+            (f"{len(names)} pods " if len(names) > 1 else "") + (f"de {owner}" if owner else "") +
+            (f" · {', '.join(names[:3])}{'…' if len(names) > 3 else ''}" if len(names) > 1 else ""))
+    # événements utiles qui restent quelques heures
+    for e in data.get("events", []):
+        obj = e.get("involvedObject") or {}
+        when = e.get("lastTimestamp") or e.get("eventTime") or e.get("metadata", {}).get("creationTimestamp")
+        res = {"Pod": "pods", "ReplicaSet": "replicasets", "Deployment": "deployments",
+               "StatefulSet": "statefulsets"}.get(obj.get("kind"), "events")
+        if e.get("reason") == "ScalingReplicaSet":
+            add(when, "Mise à l'échelle", obj.get("kind", ""), obj.get("name", ""), res, _clip(e.get("message"), 160))
+        elif e.get("type") == "Warning":
+            add(when, "Alerte", obj.get("kind", ""), obj.get("name", ""), res,
+                f"{e.get('reason', '')} : {_clip(e.get('message'), 160)}")
+    out.sort(key=lambda x: -x["t"])
+    return out
+
+
+# ---- photos d'un namespace
+SNAPSHOT_KEYS = ["deployments", "statefulsets", "daemonsets", "deploymentconfigs", "cronjobs", "services", "routes",
+                 "ingresses", "configmaps", "secrets", "hpa", "pvc", "resourcequotas"]
+_SNAP_DROP_META = {"uid", "resourceVersion", "generation", "creationTimestamp", "selfLink", "managedFields",
+                   "ownerReferences", "namespace"}
+_SNAP_DROP_ANN = ("kubectl.kubernetes.io/last-applied-configuration", "deployment.kubernetes.io/revision",
+                  "openshift.io/generated-by")
+
+
+def snapshot_object(o):
+    """Objet ramené à ce qui compte pour comparer : sans état, sans champs techniques, sans valeur de secret."""
+    md = {k: v for k, v in (o.get("metadata") or {}).items() if k not in _SNAP_DROP_META}
+    if md.get("annotations"):
+        md["annotations"] = {k: v for k, v in md["annotations"].items() if k not in _SNAP_DROP_ANN}
+        if not md["annotations"]:
+            md.pop("annotations")
+    out = {"metadata": md}
+    if o.get("kind") == "Secret":
+        out["type"] = o.get("type", "")
+        out["clés"] = o.get("_keys", len(o.get("data") or {}))
+        return out
+    for k in ("spec", "data", "binaryData"):
+        if k in o:
+            out[k] = o[k]
+    if "binaryData" in out:
+        out["binaryData"] = {k: f"<{len(v)} caractères>" for k, v in out["binaryData"].items()}
+    return out
+
+
+def _flat(v, prefix="", out=None):
+    out = {} if out is None else out
+    if isinstance(v, dict):
+        for k, x in v.items():
+            _flat(x, f"{prefix}.{k}" if prefix else str(k), out)
+    elif isinstance(v, list):
+        for i, x in enumerate(v):
+            _flat(x, f"{prefix}[{i}]", out)
+    else:
+        out[prefix] = v
+    return out
+
+
+def compare_snapshots(old, new):
+    """Différences entre deux photos ({type: {nom: objet}}) : ajoutés, supprimés, modifiés (champ par champ)."""
+    out = []
+    for key in sorted(set(old) | set(new)):
+        a, b = old.get(key) or {}, new.get(key) or {}
+        label = (CATALOG_BY_KEY.get(key) or {}).get("kind", key)
+        for name in sorted(set(a) | set(b)):
+            if name not in a:
+                out.append(("ajouté", label, name, []))
+            elif name not in b:
+                out.append(("supprimé", label, name, []))
+            elif a[name] != b[name]:
+                fa, fb = _flat(a[name]), _flat(b[name])
+                lines = [f"{p} : {_clip(json.dumps(fa.get(p, '—'), ensure_ascii=False), 70)} → "
+                         f"{_clip(json.dumps(fb.get(p, '—'), ensure_ascii=False), 70)}"
+                         for p in sorted(set(fa) | set(fb)) if fa.get(p, "∅") != fb.get(p, "∅")]
+                out.append(("modifié", label, name, lines[:25] + ([f"… et {len(lines) - 25} autres"] if len(lines) > 25
+                                                                   else [])))
+    return out
+
+
+def compare_report(diff, ns, taken, cluster):
+    lines = [f"Comparaison du namespace {ns} ({cluster}) : photo du {taken} → maintenant", ""]
+    if not diff:
+        lines.append("Aucune différence.")
+    for change, kind, name, details in diff:
+        sign = {"ajouté": "+", "supprimé": "-", "modifié": "~"}[change]
+        lines.append(f"{sign} {kind} {name} ({change})")
+        lines += [f"    {d}" for d in details]
+    lines += ["", "Les valeurs des secrets ne sont jamais enregistrées : seuls leur type et leur nombre de clés "
+              "sont comparés."]
+    return "\n".join(lines)
+
+
+# ================================================================== Santé d'un namespace
+SEV_LABEL = {"critical": "Critique", "warning": "Alerte", "info": "Risque"}
+SEV_ORDER = {"critical": 0, "warning": 1, "info": 2}
+_CPU_RES = {"cpu", "requests.cpu", "limits.cpu"}
+_IMAGE_REASONS = {"ImagePullBackOff", "ErrImagePull", "InvalidImageName"}
+_START_REASONS = {"CreateContainerConfigError", "CreateContainerError", "RunContainerError"}
+
+
+def _clip(text, n):
+    """Texte d'un message sur une ligne, coupé proprement à n caractères."""
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= n else s[:n - 1].rstrip() + "…"
+
+
+def _der_item(der, i):
+    """Un élément ASN.1 DER : (étiquette, début du contenu, fin)."""
+    tag, ln = der[i], der[i + 1]
+    i += 2
+    if ln & 0x80:
+        n = ln & 0x7F
+        ln = int.from_bytes(der[i:i + n], "big")
+        i += n
+    return tag, i, i + ln
+
+
+def cert_not_after(pem):
+    """Date d'expiration (horodatage) du premier certificat d'un texte PEM, ou None. Lecture DER minimale."""
+    m = re.search(r"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", pem or "", re.S)
+    if not m:
+        return None
+    try:
+        der = base64.b64decode("".join(m.group(1).split()))
+        _, s, _ = _der_item(der, 0)                    # Certificate
+        _, i, _ = _der_item(der, s)                    # tbsCertificate
+        tag, _, end = _der_item(der, i)
+        if tag == 0xA0:                                # version (facultative)
+            _, _, i = _der_item(der, i)
+        for _ in range(3):                             # numéro de série, algorithme, émetteur
+            _, _, i = _der_item(der, i)
+        _, vs, _ = _der_item(der, i)                   # validité
+        _, _, nb_end = _der_item(der, vs)              # notBefore
+        tag, a, b = _der_item(der, nb_end)             # notAfter
+        txt = der[a:b].decode("ascii")
+        fmt = "%y%m%d%H%M%SZ" if tag == 0x17 else "%Y%m%d%H%M%SZ"
+        return _dt.datetime.strptime(txt, fmt).replace(tzinfo=_dt.timezone.utc).timestamp()
+    except (ValueError, IndexError, UnicodeDecodeError, TypeError):
+        return None
+
+
+def _qty(resource, value):
+    if resource in _CPU_RES:
+        return cpu_millis(value)
+    if resource in ("memory", "requests.memory", "limits.memory") or "storage" in resource:
+        return mem_bytes(value)
+    try:
+        return float(str(value))
+    except ValueError:
+        return mem_bytes(value)
+
+
+def _fmt_qty(resource, v):
+    if resource in _CPU_RES:
+        return f"{v / 1000:g} cœur" + ("s" if v >= 2000 else "") if v >= 1000 else f"{v:.0f} m"
+    if resource in ("memory", "requests.memory", "limits.memory") or "storage" in resource:
+        return human_bytes(v)
+    return f"{v:.0f}"
+
+
+QUOTA_LABEL = {"pods": "pods", "requests.cpu": "CPU réservé", "cpu": "CPU réservé", "limits.cpu": "limite CPU",
+               "requests.memory": "mémoire réservée", "memory": "mémoire réservée", "limits.memory": "limite mémoire",
+               "requests.storage": "stockage", "persistentvolumeclaims": "volumes"}
+
+
+def _pod_need(template_spec, resource):
+    """Ce qu'un pod de ce modèle compte dans une ligne de quota."""
+    if resource == "pods":
+        return 1.0
+    kind = "limits" if resource.startswith("limits.") else "requests"
+    what = resource.split(".")[-1]
+    total = 0.0
+    for c in template_spec.get("containers", []) or []:
+        r = c.get("resources") or {}
+        v = (r.get(kind) or {}).get(what)
+        if v is None and kind == "requests":
+            v = (r.get("limits") or {}).get(what)     # sans « requests », Kubernetes prend la limite
+        if v is not None:
+            total += cpu_millis(v) if what == "cpu" else mem_bytes(v)
+    return total
+
+
+def _surge(dep):
+    sp = dep.get("spec") or {}
+    strat = sp.get("strategy") or {}
+    if strat.get("type") == "Recreate":
+        return 0
+    replicas = sp.get("replicas", 1) or 0
+    if not replicas:
+        return 0
+    s = (strat.get("rollingUpdate") or {}).get("maxSurge", "25%")
+    if isinstance(s, str) and s.endswith("%"):
+        try:
+            return math.ceil(replicas * float(s[:-1]) / 100)
+        except ValueError:
+            return 1
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _since(ts):
+    a = age(ts)
+    return f"il y a {a}" if a else ""
+
+
+def health_findings(data, now=None):
+    """Problèmes constatés dans un namespace, triés par gravité. Chaque constat : niveau (critical | warning |
+    info), titre, preuves, objet concerné (type du catalogue + nom) pour le lien vers la console, et, pour un
+    plantage, de quoi ouvrir les logs du conteneur qui a planté. Pure lecture des listes déjà téléchargées."""
+    now = now or time.time()
+    out = []
+
+    def add(level, title, details, res, name, **extra):
+        out.append(dict(level=level, title=title, details=[d for d in details if d], res=res, name=name, **extra))
+
+    metrics = data.get("metrics") or {}
+    # ---------------------------------------------------------------- pods
+    for p in data.get("pods", []):
+        md, st, sp = p.get("metadata", {}), p.get("status", {}), p.get("spec", {})
+        name = md.get("name", "")
+        if st.get("phase") == "Succeeded":
+            continue
+        limits = {c.get("name"): ((c.get("resources") or {}).get("limits") or {}).get("memory")
+                  for c in sp.get("containers", []) or []}
+        images = {c.get("name"): c.get("image", "") for c in sp.get("containers", []) or []}
+        flagged = False
+        for cs in (st.get("initContainerStatuses") or []) + (st.get("containerStatuses") or []):
+            cname = cs.get("name", "")
+            state, last = cs.get("state") or {}, cs.get("lastState") or {}
+            waiting = state.get("waiting") or {}
+            term = state.get("terminated") or last.get("terminated") or {}
+            restarts = cs.get("restartCount", 0)
+            reason = waiting.get("reason", "")
+            mem_used = (metrics.get(name) or (None, None))[1]
+            lim = limits.get(cname)
+            mem_line = (f"Limite mémoire : {human_bytes(mem_bytes(lim))}" if lim else "Aucune limite mémoire") + \
+                (f" · consommation actuelle : {human_bytes(mem_used)}" if mem_used else "")
+            if reason in _IMAGE_REASONS:
+                add("critical", f"Pod {name} : image introuvable",
+                    [f"Image : {cs.get('image') or images.get(cname, '')}", _clip(waiting.get("message", ""), 200)],
+                    "pods", name)
+                flagged = True
+            elif reason in _START_REASONS:
+                add("critical", f"Pod {name} : le conteneur {cname} ne démarre pas",
+                    [reason, _clip(waiting.get("message", ""), 220)], "pods", name)
+                flagged = True
+            elif term.get("reason") == "OOMKilled":
+                recent = (now - (parse_time(term.get("finishedAt")) or _dt.datetime.fromtimestamp(0, _dt.timezone.utc))
+                          .timestamp()) < 3600
+                add("critical" if recent or reason == "CrashLoopBackOff" else "warning",
+                    f"Pod {name} : tué faute de mémoire", [
+                        f"Conteneur {cname} arrêté par manque de mémoire (OOMKilled) {_since(term.get('finishedAt'))}"
+                        f" · {restarts} redémarrage{'s' if restarts > 1 else ''}", mem_line],
+                    "pods", name, logs=(p, cname))
+                flagged = True
+            elif reason == "CrashLoopBackOff":
+                add("critical", f"Pod {name} : plante en boucle", [
+                    f"Conteneur {cname} : {restarts} redémarrages",
+                    (f"Dernier arrêt : {term.get('reason', '?')} (code {term.get('exitCode', '?')}) "
+                     f"{_since(term.get('finishedAt'))}") if term else ""],
+                    "pods", name, logs=(p, cname))
+                flagged = True
+            elif last.get("terminated") and restarts and \
+                    (now - ((parse_time(last["terminated"].get("finishedAt")) or
+                             _dt.datetime.fromtimestamp(0, _dt.timezone.utc)).timestamp())) < 3600:
+                lt = last["terminated"]
+                add("warning", f"Pod {name} : a redémarré récemment", [
+                    f"Conteneur {cname} : {lt.get('reason', '?')} (code {lt.get('exitCode', '?')}) "
+                    f"{_since(lt.get('finishedAt'))} · {restarts} redémarrage{'s' if restarts > 1 else ''}"],
+                    "pods", name, logs=(p, cname))
+                flagged = True
+        if flagged:
+            continue
+        if st.get("phase") == "Pending":
+            cond = next((c for c in st.get("conditions", []) or []
+                         if c.get("type") == "PodScheduled" and c.get("status") == "False"), None)
+            waited = age_seconds(md.get("creationTimestamp"))
+            if cond:
+                add("critical" if waited > 900 else "warning", f"Pod {name} : en attente de place",
+                    [f"En attente depuis {age(md.get('creationTimestamp'))}",
+                     _clip(cond.get("message") or cond.get("reason", ""), 220)], "pods", name)
+            elif waited > 600:
+                add("warning", f"Pod {name} : bloqué au démarrage",
+                    [f"En attente depuis {age(md.get('creationTimestamp'))}"], "pods", name)
+        elif st.get("phase") == "Failed" and not any(o.get("kind") == "Job" for o in md.get("ownerReferences", []) or []):
+            add("warning", f"Pod {name} : en échec" + (" (expulsé du nœud)" if st.get("reason") == "Evicted" else ""),
+                [_clip(st.get("message") or st.get("reason", ""), 220)], "pods", name)
+        if mem_bytes_total(sp) and metrics.get(name):
+            lim, used = mem_bytes_total(sp), metrics[name][1]
+            if used >= 0.9 * lim:
+                add("info", f"Pod {name} : mémoire à {used / lim:.0%} de sa limite",
+                    [f"{human_bytes(used)} utilisés sur {human_bytes(lim)}. Au-delà de la limite, le pod est tué "
+                     "(OOMKilled)."], "pods", name)
+    # ---------------------------------------------------------------- deployments, statefulsets
+    for kind, res in (("Deployment", "deployments"), ("StatefulSet", "statefulsets")):
+        for d in data.get(res, []):
+            name = d.get("metadata", {}).get("name", "")
+            want = (d.get("spec") or {}).get("replicas", 1)
+            st = d.get("status") or {}
+            ready = st.get("readyReplicas", 0) or 0
+            stuck = next((c for c in st.get("conditions", []) or [] if c.get("type") == "Progressing"
+                          and c.get("status") == "False" and c.get("reason") == "ProgressDeadlineExceeded"), None)
+            if stuck:
+                add("critical", f"{kind} {name} : déploiement bloqué",
+                    [f"{ready}/{want} pods prêts · délai de déploiement dépassé", _clip(stuck.get("message", ""), 200)],
+                    res, name)
+            elif want and ready == 0:
+                add("critical", f"{kind} {name} : aucun pod prêt", [f"0/{want} pods prêts"], res, name)
+            elif want and ready < want:
+                add("warning", f"{kind} {name} : {ready}/{want} pods prêts", [], res, name)
+    # ---------------------------------------------------------------- quotas (commandés par Terraform)
+    for q in data.get("quotas", []):
+        qname = q.get("metadata", {}).get("name", "")
+        hard = (q.get("status") or {}).get("hard") or (q.get("spec") or {}).get("hard") or {}
+        used = (q.get("status") or {}).get("used") or {}
+        for r, hv in hard.items():
+            h, u = _qty(r, hv), _qty(r, used.get(r, "0"))
+            if h <= 0:
+                continue
+            if u >= h:
+                add("critical", f"Quota plein : {QUOTA_LABEL.get(r, r)}",
+                    [f"{_fmt_qty(r, u)} utilisés sur {_fmt_qty(r, h)} commandés (quota « {qname} »). "
+                     "Plus aucun pod ne peut être créé ou mis à jour."], "resourcequotas", qname)
+            elif u >= 0.9 * h:
+                add("warning", f"Quota presque plein : {QUOTA_LABEL.get(r, r)}",
+                    [f"{_fmt_qty(r, u)} utilisés sur {_fmt_qty(r, h)} commandés (quota « {qname} »)"],
+                    "resourcequotas", qname)
+        blocked = 0
+        for d in data.get("deployments", []):
+            n = _surge(d)
+            if not n or blocked >= 3:
+                continue
+            tpl = ((d.get("spec") or {}).get("template") or {}).get("spec") or {}
+            for r, hv in hard.items():
+                if r not in QUOTA_LABEL or r in ("requests.storage", "persistentvolumeclaims"):
+                    continue
+                need = n * _pod_need(tpl, r)
+                free = _qty(r, hv) - _qty(r, used.get(r, "0"))
+                if need > 0 and need > free:
+                    dname = d.get("metadata", {}).get("name", "")
+                    add("warning", f"La prochaine mise à jour de {dname} sera bloquée par le quota", [
+                        f"Pendant la mise à jour, il faut {n} pod{'s' if n > 1 else ''} de plus, soit "
+                        f"{_fmt_qty(r, need)} de {QUOTA_LABEL[r]} ; il reste {_fmt_qty(r, max(free, 0))} sur "
+                        f"{_fmt_qty(r, _qty(r, hv))} commandés (quota « {qname} »)."], "resourcequotas", qname)
+                    blocked += 1
+                    break
+    # ---------------------------------------------------------------- routes : certificats
+    for rt in data.get("routes", []):
+        tls = (rt.get("spec") or {}).get("tls") or {}
+        exp = cert_not_after(tls.get("certificate", ""))
+        if exp is None:
+            continue
+        days = (exp - now) / 86400
+        name = rt.get("metadata", {}).get("name", "")
+        when = _dt.datetime.fromtimestamp(exp).strftime("%d/%m/%Y")
+        if days < 0:
+            add("critical", f"Route {name} : certificat expiré", [f"Expiré le {when} · {rt['spec'].get('host', '')}"],
+                "routes", name)
+        elif days < 30:
+            add("warning", f"Route {name} : certificat qui expire dans {int(days)} jour{'s' if int(days) > 1 else ''}",
+                [f"Expiration le {when} · {rt['spec'].get('host', '')}"], "routes", name)
+    # ---------------------------------------------------------------- services sans pod prêt
+    eps = {e.get("metadata", {}).get("name"): e for e in data.get("endpoints", []) or []}
+    if data.get("endpoints") is not None:
+        routed = {(r.get("spec") or {}).get("to", {}).get("name"): (r.get("spec") or {}).get("host", "")
+                  for r in data.get("routes", [])}
+        for s in data.get("services", []):
+            sp = s.get("spec") or {}
+            name = s.get("metadata", {}).get("name", "")
+            if not sp.get("selector") or sp.get("type") == "ExternalName":
+                continue
+            subsets = (eps.get(name) or {}).get("subsets") or []
+            ready = sum(len(ss.get("addresses") or []) for ss in subsets)
+            if ready:
+                continue
+            notready = sum(len(ss.get("notReadyAddresses") or []) for ss in subsets)
+            host = routed.get(name)
+            add("critical" if host else "warning", f"Service {name} : aucun pod prêt derrière", [
+                (f"{notready} pod{'s' if notready > 1 else ''} non prêt{'s' if notready > 1 else ''}" if notready
+                 else "Aucun pod ne correspond au sélecteur " +
+                 ", ".join(f"{k}={v}" for k, v in sp["selector"].items())),
+                f"La route {host} ne répond plus" if host else ""], "services", name)
+    # ---------------------------------------------------------------- jobs en échec (dernières 24 h)
+    failed_jobs = 0
+    for j in data.get("jobs", []):
+        c = next((c for c in (j.get("status") or {}).get("conditions", []) or []
+                  if c.get("type") == "Failed" and c.get("status") == "True"), None)
+        if c and age_seconds(c.get("lastTransitionTime")) < 86400 and failed_jobs < 5:
+            name = j.get("metadata", {}).get("name", "")
+            add("warning", f"Job {name} : en échec", [f"{c.get('reason', '')} {_since(c.get('lastTransitionTime'))}",
+                                                       _clip(c.get("message", ""), 200)], "jobs", name)
+            failed_jobs += 1
+    # ---------------------------------------------------------------- événements récents (dernière heure)
+    seen = set()
+    for e in sorted(data.get("events", []), key=lambda e: e.get("lastTimestamp") or e.get("eventTime") or "",
+                    reverse=True):
+        if e.get("type") != "Warning":
+            continue
+        when = e.get("lastTimestamp") or e.get("eventTime") or e.get("metadata", {}).get("creationTimestamp")
+        if age_seconds(when) > 3600:
+            continue
+        reason, obj = e.get("reason", ""), e.get("involvedObject") or {}
+        key = (reason, obj.get("kind"), obj.get("name"))
+        if key in seen:
+            continue
+        msg = e.get("message", "")
+        res = {"Pod": "pods", "ReplicaSet": "replicasets", "Deployment": "deployments", "StatefulSet": "statefulsets",
+               "PersistentVolumeClaim": "pvc"}.get(obj.get("kind"), "events")
+        if reason == "FailedCreate" and "quota" in msg:
+            add("critical", f"{obj.get('kind')} {obj.get('name')} : pods non créés (quota dépassé)",
+                [_clip(msg, 240)], res, obj.get("name", ""))
+        elif reason in ("FailedMount", "FailedAttachVolume"):
+            add("critical", f"{obj.get('kind')} {obj.get('name')} : volume non monté", [_clip(msg, 240)],
+                res, obj.get("name", ""))
+        elif reason == "Unhealthy":
+            add("warning", f"{obj.get('kind')} {obj.get('name')} : sonde en échec",
+                [f"{e.get('count', 1)} fois, dernière {_since(when)}", _clip(msg, 220)], res, obj.get("name", ""))
+        else:
+            continue
+        seen.add(key)
+    out.sort(key=lambda f: SEV_ORDER[f["level"]])
+    return out
+
+
+# ================================================================== GreenOps
+GREEN_MARGIN = 0.20                                   # marge ajoutée au besoin calculé
+_GREEN_STEP = {"cpu": 500.0, "mem": float(1 << 30)}   # arrondi des valeurs proposées : 0,5 cœur, 1 Gio
+_GREEN_MIN_GAIN = {"cpu": 500.0, "mem": float(1 << 30)}
+
+
+def _dim(resource):
+    if resource in _CPU_RES:
+        return "cpu"
+    if resource in ("memory", "requests.memory", "limits.memory") or "storage" in resource:
+        return "mem"
+    return "count"
+
+
+def _k8s_qty(resource, v):
+    """Valeur à écrire dans Terraform : « 4 » ou « 1500m » pour le CPU, « 9Gi » pour la mémoire, entier sinon."""
+    d = _dim(resource)
+    if d == "cpu":
+        return f"{v / 1000:g}" if v % 1000 == 0 else f"{v:.0f}m"
+    if d == "mem":
+        return f"{v / (1 << 30):g}Gi"
+    return f"{v:.0f}"
+
+
+def greenops_report(data, margin=GREEN_MARGIN):
+    """GreenOps d'un namespace. Pour chaque ligne du quota (commandé par Terraform) : besoin calculé à partir de la
+    définition des applis (pods au maximum de l'autoscaling, place pour la mise à jour du plus gros, cronjobs,
+    volumes, + marge), réservé (exact, donné par le quota), consommé (photo du moment, métriques). En déduit ce qui
+    peut être rendu sans risque, ou ce qui manque. Rien que des listes déjà lues."""
+    notes = []
+    hpa_max = {}
+    if data.get("hpa") is None:
+        notes.append("Autoscaling non lisible avec tes droits : le maximum de pods retenu est le nombre de réplicas "
+                     "actuel.")
+    for h in data.get("hpa") or []:
+        ref = (h.get("spec") or {}).get("scaleTargetRef") or {}
+        hpa_max[(ref.get("kind"), ref.get("name"))] = (h.get("spec") or {}).get("maxReplicas", 1)
+    workloads = []
+    for res, kind in (("deployments", "Deployment"), ("statefulsets", "StatefulSet"),
+                      ("deploymentconfigs", "DeploymentConfig")):
+        for o in data.get(res) or []:
+            sp = o.get("spec") or {}
+            name = o.get("metadata", {}).get("name", "")
+            tpl = (sp.get("template") or {}).get("spec") or {}
+            hmax = hpa_max.get((kind, name))
+            pods = hmax if hmax is not None else (sp.get("replicas", 1) or 0)
+            if not pods:
+                continue
+            surge = _surge(o) if kind == "Deployment" else (1 if kind == "DeploymentConfig" else 0)
+            workloads.append({"kind": kind, "name": name, "pods": pods, "surge": surge, "tpl": tpl, "times": 1,
+                              "source": "autoscaling (max)" if hmax is not None else "réplicas"})
+    for cj in data.get("cronjobs") or []:
+        js = ((cj.get("spec") or {}).get("jobTemplate") or {}).get("spec") or {}
+        workloads.append({"kind": "CronJob", "name": cj.get("metadata", {}).get("name", ""),
+                          "pods": js.get("parallelism", 1) or 1, "surge": 0, "times": 1,
+                          "tpl": (js.get("template") or {}).get("spec") or {}, "source": "pendant l'exécution"})
+    for p in data.get("pods") or []:
+        md = p.get("metadata", {})
+        if not md.get("ownerReferences") and (p.get("status") or {}).get("phase") not in ("Succeeded", "Failed"):
+            workloads.append({"kind": "Pod", "name": md.get("name", ""), "pods": 1, "surge": 0, "times": 1,
+                              "tpl": p.get("spec") or {}, "source": "pod seul"})
+    if data.get("daemonsets"):
+        notes.append(f"{len(data['daemonsets'])} daemonset(s) non compté(s) : leur nombre de pods dépend des nœuds.")
+    pvcs = data.get("pvc") or []
+    quotas = data.get("quotas")
+    if quotas is None:
+        notes.append("Quota non lisible avec tes droits : impossible de comparer avec ce qui est commandé.")
+        quotas = []
+    hard, used, qname = {}, {}, {}
+    for q in quotas:
+        st = q.get("status") or {}
+        for r, v in (st.get("hard") or (q.get("spec") or {}).get("hard") or {}).items():
+            if r.startswith("count/"):
+                continue
+            hv = _qty(r, v)
+            if r not in hard or hv < hard[r]:        # plusieurs quotas : le plus strict s'applique
+                hard[r], qname[r] = hv, q.get("metadata", {}).get("name", "")
+                used[r] = _qty(r, (st.get("used") or {}).get(r, "0"))
+    resources = list(hard) or ["requests.cpu", "requests.memory", "pods"]
+    metrics = data.get("metrics")
+    if metrics is None:
+        notes.append("Consommation non disponible (métriques non lisibles).")
+    rows = []
+    for r in resources:
+        d = _dim(r)
+        if r in ("requests.storage",) or r.endswith(".storage") and "ephemeral" not in r:
+            need = sum(mem_bytes(((pv.get("spec") or {}).get("resources") or {}).get("requests", {}).get("storage", "0"))
+                       for pv in pvcs)
+            detail = f"{len(pvcs)} volume(s) demandé(s)"
+        elif r == "persistentvolumeclaims":
+            need, detail = float(len(pvcs)), f"{len(pvcs)} volume(s)"
+        elif r in QUOTA_LABEL or r in ("cpu", "memory"):
+            base = sum(w["pods"] * _pod_need(w["tpl"], r) for w in workloads)
+            bump = max([w["surge"] * _pod_need(w["tpl"], r) for w in workloads] or [0])
+            need, detail = base + bump, "pods au maximum + mise à jour du plus gros"
+            if r in used and used[r] + bump > need:   # jamais sous ce qui est déjà réservé (+ une mise à jour)
+                need, detail = used[r] + bump, "réservé aujourd'hui + mise à jour du plus gros"
+        else:
+            continue
+        need_m = need * (1 + margin)
+        h = hard.get(r)
+        u = used.get(r, sum(_pod_need(p.get("spec") or {}, r) for p in data.get("pods") or []
+                            if (p.get("status") or {}).get("phase") == "Running") if r != "pods" else None)
+        usage = None
+        if metrics is not None and d in ("cpu", "mem") and r.split(".")[0] in ("requests", "cpu", "memory"):
+            usage = sum(m[0 if d == "cpu" else 1] for m in metrics.values())
+        step = _GREEN_STEP.get(d, 1.0)
+        proposed = max(step, math.ceil(need_m / step) * step) if need_m else step
+        row = {"res": r, "label": QUOTA_LABEL.get(r, r), "quota": qname.get(r, ""), "hard": h, "need": need_m,
+               "need_raw": need, "used": u, "usage": usage, "proposed": None, "gain": 0.0, "level": "ok",
+               "verdict": "", "detail": detail, "dim": d}
+        if h is None:
+            row["verdict"] = "pas de quota sur cette ressource"
+            row["level"] = "off"
+        elif need_m > h:
+            row.update(proposed=proposed, level="err", verdict=f"trop bas : il manque {_fmt_qty(r, need_m - h)}")
+        elif d != "count" and h - proposed >= max(0.1 * h, _GREEN_MIN_GAIN.get(d, 1)):
+            row.update(proposed=proposed, gain=h - proposed, level="ok",
+                       verdict=f"rendable sans risque : {_fmt_qty(r, h - proposed)}")
+        else:
+            row["verdict"] = "bien dimensionné"
+        if usage is not None and u and usage < 0.3 * u:
+            row["piste"] = (f"les pods réservent {u / max(usage, 1):.0f} fois ce qu'ils consomment en ce moment "
+                            "(photo du moment, à confirmer sur plusieurs semaines)")
+        rows.append(row)
+    wl = [{"kind": w["kind"], "name": w["name"], "pods": w["pods"], "surge": w["surge"], "source": w["source"],
+           "cpu": _pod_need(w["tpl"], "requests.cpu"), "mem": _pod_need(w["tpl"], "requests.memory")}
+          for w in workloads]
+    return {"rows": rows, "workloads": wl, "notes": notes, "has_quota": bool(hard), "margin": margin}
+
+
+def greenops_terraform(report, ns, cluster):
+    """Texte prêt pour la demande de modification du quota (Terraform)."""
+    changes = [r for r in report["rows"] if r.get("proposed") is not None and r.get("hard") is not None]
+    lines = [f"Demande de modification du quota du namespace {ns} (cluster {cluster}) — relevé le "
+             f"{time.strftime('%d/%m/%Y à %H:%M')}", ""]
+    if not changes:
+        lines.append("Aucune modification proposée : le quota correspond au besoin calculé.")
+    for quota in sorted({r["quota"] for r in changes}):
+        lines.append(f"Quota « {quota} » :")
+        for r in (x for x in changes if x["quota"] == quota):
+            sens = "baisse" if r["proposed"] < r["hard"] else "hausse"
+            lines.append(f"  {r['res']} : {_k8s_qty(r['res'], r['hard'])} → {_k8s_qty(r['res'], r['proposed'])}"
+                         f"   ({sens} ; besoin calculé {_fmt_qty(r['res'], r['need_raw'])} + marge "
+                         f"{report['margin']:.0%})")
+    if report["workloads"]:
+        lines += ["", "Détail du calcul (pods au maximum, réservation par pod) :"]
+        for w in report["workloads"]:
+            lines.append(f"  - {w['kind']} {w['name']} : {w['pods']} pod(s) ({w['source']})"
+                         + (f" + {w['surge']} pendant la mise à jour" if w["surge"] else "")
+                         + f" × {_fmt_qty('requests.cpu', w['cpu'])}, {_fmt_qty('requests.memory', w['mem'])}")
+    for n in report["notes"]:
+        lines.append(f"  Note : {n}")
+    lines += ["", f"Relevé par {APP_NAME} {VERSION} (lecture seule)."]
+    return "\n".join(lines)
+
+
+def mem_bytes_total(pod_spec):
+    """Somme des limites mémoire des conteneurs, si tous en ont une (sinon 0)."""
+    total = 0.0
+    for c in pod_spec.get("containers", []) or []:
+        lim = ((c.get("resources") or {}).get("limits") or {}).get("memory")
+        if not lim:
+            return 0.0
+        total += mem_bytes(lim)
+    return total
+
+
+def health_report(findings, ns, cluster, link=None, contacts=None):
+    """Texte propre à coller dans un ticket."""
+    n = {k: sum(1 for f in findings if f["level"] == k) for k in SEV_LABEL}
+    lines = [f"Santé du namespace {ns} — cluster {cluster} — relevé le {time.strftime('%d/%m/%Y à %H:%M')}",
+             f"{n['critical']} critique(s), {n['warning']} alerte(s), {n['info']} risque(s)"]
+    if contacts:
+        lines.append("Qui contacter : " + " · ".join(f"{k} : {v}" for k, v in contacts))
+    lines.append("")
+    if not findings:
+        lines.append("Rien à signaler.")
+    for f in findings:
+        lines.append(f"[{SEV_LABEL[f['level']].upper()}] {f['title']}")
+        lines += [f"  - {d}" for d in f["details"]]
+        url = link(f) if link else ""
+        if url:
+            lines.append(f"  - Console : {url}")
+    lines += ["", f"Relevé par {APP_NAME} {VERSION} (lecture seule)."]
+    return "\n".join(lines)
 
 
 # ================================================================== Helm
@@ -2012,8 +3263,10 @@ class DemoKube:
                     st = 'CrashLoopBackOff'
                 if ns == 'batch-nuit' and i == 0 and self.cluster['state'] == 'warning':
                     st = 'Pending'
+                if ns == 'boutique-api' and name == 'api' and i == 1:
+                    st = 'OOMKilled'
                 pods_status.append(st)
-            ready = sum(1 for s in pods_status if s == 'Running')
+            ready = sum(1 for s in pods_status if s in ('Running', 'OOMKilled'))
             tpl = {'metadata': {'labels': labels},
                    'spec': {'containers': [{'name': name, 'image': image, 'ports': [{'containerPort': port}],
                                             'resources': {'requests': {'cpu': f'{rng.choice([50, 100, 250, 500])}m',
@@ -2092,6 +3345,14 @@ class DemoKube:
         self._add('networkpolicies', ns, {'kind': 'NetworkPolicy', 'apiVersion': 'networking.k8s.io/v1',
                                           'metadata': self._meta('deny-other-namespaces', ns),
                                           'spec': {'podSelector': {}, 'policyTypes': ['Ingress']}})
+        quota_mem = {'paiement': ('6Gi', '5632Mi'), 'boutique-api': ('16Gi', '9Gi')}.get(ns)
+        if quota_mem:
+            hard = {'requests.cpu': '8', 'requests.memory': quota_mem[0], 'pods': '40'}
+            self._add('resourcequotas', ns, {'kind': 'ResourceQuota', 'apiVersion': 'v1',
+                                             'metadata': self._meta('quota-terraform', ns),
+                                             'spec': {'hard': hard},
+                                             'status': {'hard': hard, 'used': {'requests.cpu': '2', 'pods': '9',
+                                                                               'requests.memory': quota_mem[1]}}})
         if ns == 'boutique-api':
             labels = {'app': 'redis'}
             for i in range(2):
@@ -2156,6 +3417,9 @@ class DemoKube:
                           state={'waiting': {'reason': 'CrashLoopBackOff',
                                              'message': 'back-off 5m0s restarting failed container'}},
                           lastState={'terminated': {'reason': 'Error', 'exitCode': 1}})
+            elif state == 'OOMKilled' and c is spec['containers'][0]:
+                cs.update(restartCount=3, state={'running': {'startedAt': _ts(19)}},
+                          lastState={'terminated': {'reason': 'OOMKilled', 'exitCode': 137, 'finishedAt': _ts(20)}})
             elif state in ('Completed', 'Error'):
                 cs.update(ready=False, state={'terminated': {'reason': state, 'exitCode': 0 if state == 'Completed' else 2}})
             elif state == 'Pending':
@@ -2167,7 +3431,8 @@ class DemoKube:
         phase = {'Completed': 'Succeeded', 'Error': 'Failed', 'Pending': 'Pending'}.get(state, 'Running')
         status = {'phase': phase, 'podIP': f'172.30.{rng.randint(0, 255)}.{rng.randint(2, 254)}',
                   'hostIP': node, 'startTime': _ts(minutes), 'containerStatuses': css,
-                  'conditions': [{'type': 'Ready', 'status': 'True' if state == 'Running' else 'False'}]}
+                  'conditions': [{'type': 'Ready', 'status': 'True' if state in ('Running', 'OOMKilled')
+                                  else 'False'}]}
         if state == 'Pending':
             status['conditions'] = [{'type': 'PodScheduled', 'status': 'False', 'reason': 'Unschedulable',
                                      'message': '0/3 nodes are available: 3 Insufficient memory.'}]
@@ -2249,24 +3514,78 @@ class DemoKube:
     def has(self, group, plural):
         return any(r['group'] == group and r['name'] == plural for r in self.discovery())
 
+    def _endpoints(self, ns):
+        """Endpoints calculés comme le ferait Kubernetes : pods prêts qui correspondent au sélecteur du service."""
+        out = []
+        for s in self.store.get(('services', ns), []):
+            sel = s['spec'].get('selector') or {}
+            ready, notready = [], []
+            for p in self.store.get(('pods', ns), []):
+                labels = p['metadata'].get('labels', {})
+                if not sel or any(labels.get(k) != v for k, v in sel.items()) or p['status']['phase'] != 'Running':
+                    continue
+                ok = all(c.get('ready') for c in p['status'].get('containerStatuses') or [])
+                (ready if ok else notready).append({'ip': p['status'].get('podIP', '')})
+            sub = {}
+            if ready:
+                sub['addresses'] = ready
+            if notready:
+                sub['notReadyAddresses'] = notready
+            out.append({'kind': 'Endpoints', 'apiVersion': 'v1', 'metadata': self._meta(s['metadata']['name'], ns),
+                        'subsets': [sub] if sub else []})
+        return out
+
     def list(self, res, ns=None, selector=None):
         self._lat()
         if res['group'].endswith('openshift.io') and self.flavor != 'openshift':
             raise KubeError('HTTP 404 : the server could not find the requested resource', 404)
+        if res['name'] == 'endpoints' and ns:
+            return self._endpoints(ns)
         if res['namespaced'] and ns is None:
             items = [o for (pl, n), lst in self.store.items() if pl == res['name'] for o in lst]
         else:
             items = list(self.store.get((res['name'], ns if res['namespaced'] else None), []))
         if selector:
-            k, _, v = selector.partition('=')
-            items = [o for o in items if o['metadata'].get('labels', {}).get(k) == v]
+            pairs = [s.partition('=') for s in selector.split(',') if s]
+            items = [o for o in items if all(o['metadata'].get('labels', {}).get(k) == v for k, _, v in pairs)]
+        elif res['name'] == 'secrets' and not res['group']:      # comme sur un vrai cluster : sans les valeurs
+            return [{'kind': 'Secret', 'apiVersion': 'v1', 'metadata': dict(o['metadata']), 'type': o.get('type', ''),
+                     '_keys': len(o.get('data') or {})} for o in items]
         return [dict(o) for o in items]
 
     def get(self, res, ns, name):
-        for o in self.list(res, ns):
+        self._lat()
+        for o in self.store.get((res['name'], ns if res['namespaced'] else None), []):
             if o['metadata']['name'] == name:
-                return o
+                return mask_secret(o) if o.get('kind') == 'Secret' else json.loads(json.dumps(o))
         raise KubeError(f'HTTP 404 : {res["name"]} "{name}" not found', 404)
+
+    # mêmes services que KubeClient (sans réseau, donc sans limiteur ni cache)
+    def forget(self, ns=None):
+        pass
+
+    def cached_len(self, res, ns=None):
+        return None
+
+    def count(self, res, ns=None):
+        return len(self.list(res, ns))
+
+    def requests_last_minute(self):
+        return None
+
+    def list_meta(self, res, ns=None, selector=None):
+        return [{'metadata': {k: v for k, v in o['metadata'].items() if k != 'annotations'}}
+                for o in self.list(res, ns, selector)]
+
+    def fetched_at(self, res, ns=None):
+        return None
+
+    def project_info(self, ns):
+        self._lat()
+        team = {'paiement': 'paiement', 'boutique-api': 'boutique', 'boutique-front': 'boutique'}.get(ns, 'plateforme')
+        return {'name': ns, 'labels': {'team': team, 'app-code': {'paiement': 'AP20417', 'boutique': 'AP31588'}.get(team, 'AP10002')},
+                'annotations': {'openshift.io/requester': f'equipe-{team}@banque.example',
+                                'openshift.io/display-name': ns.replace('-', ' ').capitalize()}}
 
     def version(self):
         return 'v' + self.cluster['version'].split('_')[0]
@@ -2308,18 +3627,25 @@ class DemoKube:
             out.append(f'{ts} {lvl:5} [{pod.split("-")[0]}] {msg}')
         return out
 
+    @staticmethod
+    def _stamp(line, timestamps):
+        """Comme Kubernetes avec timestamps=true : l'horodatage RFC 3339 en tête de ligne."""
+        if not timestamps or len(line) < 19 or not line[:4].isdigit():
+            return line
+        return line[:10] + 'T' + line[11:19] + '.000000000Z ' + line
+
     def logs(self, ns, pod, container=None, tail=500, timestamps=False, previous=False):
         self._lat()
         n = min(tail or 1000, 1000)
-        return '\n'.join(self.log_lines(pod, n)) + '\n'
+        return '\n'.join(self._stamp(ln, timestamps) for ln in self.log_lines(pod, n)) + '\n'
 
-    def logs_follow(self, ns, pod, container, tail, timestamps, stop: threading.Event, on_line):
-        for ln in self.log_lines(pod, min(tail or 200, 1000)):
-            on_line(ln + '\n')
+    def logs_follow(self, ns, pod, container, tail, timestamps, stop: threading.Event, on_line, since_time=None):
+        for ln in self.log_lines(pod, min(tail or 200, 1000)) if not since_time else []:
+            on_line(self._stamp(ln, timestamps) + '\n')
         k = 0
         while not stop.wait(random.uniform(0.4, 1.6)):
             k += 1
-            on_line(self.log_lines(pod + str(k), 1, time.time())[0] + '\n')
+            on_line(self._stamp(self.log_lines(pod + str(k), 1, time.time())[0], timestamps) + '\n')
 
     user = "démo"
 
@@ -2524,7 +3850,6 @@ QLabel#failed { color: @danger; }
 QStatusBar { background: @body; color: @text; border-top: 1px solid @line; }
 QStatusBar::item { border: none; }
 QStatusBar QLabel { color: @text2; padding: 0 6px; }
-QLabel#badgeDemo { background: #C239B3; color: white; border-radius: 3px; padding: 1px 8px; font-weight: 600; }
 QLabel#badgeRO { background: #E6ECF4; color: #34495E; border-radius: 3px; padding: 1px 8px; }
 QMenu { background: @menu; border: 1px solid #D9D9D9; border-radius: 8px; padding: 4px; }
 QMenu::item { padding: 6px 32px 6px 10px; border-radius: 4px; margin: 1px 0; color: @text; }
@@ -2557,6 +3882,22 @@ QPushButton:default { background: @accent; color: white; border: 1px solid #0054
 QPushButton:default:hover { background: #1A6FC2; }
 QPushButton:disabled { color: @disabled; }
 QPushButton#small { padding: 2px 8px; min-width: 0; }
+QFrame#healthPanel { background: @body; border: 1px solid @border; border-radius: 8px; }
+QFrame#healthRow { background: transparent; border-top: 1px solid @line; }
+QLabel#healthTitle { font-size: 15px; font-weight: 600; }
+QLabel#healthOk { color: #0F7B0F; font-weight: 600; }
+QLabel#sevCritical { background: #FDE7E9; color: #A4262C; border-radius: 3px; padding: 1px 6px; font-weight: 600; }
+QLabel#sevWarning { background: #FFF4CE; color: #7A4F01; border-radius: 3px; padding: 1px 6px; font-weight: 600; }
+QLabel#sevInfo { background: #E6ECF4; color: #34495E; border-radius: 3px; padding: 1px 6px; font-weight: 600; }
+QLabel#findTitle { font-weight: 600; }
+QLabel#findDetail { color: @text2; }
+QPushButton#link { border: none; background: transparent; color: @accent; padding: 2px 4px; min-width: 0; }
+QPushButton#link:hover { text-decoration: underline; }
+QLabel#ovTitle { font-size: 22px; font-weight: 600; }
+QFrame#linksBar { background: @body; border-bottom: 1px solid @line; }
+QToolButton#linkBtn { padding: 2px 6px; border-radius: 4px; }
+QToolButton#linkBtn:hover { background: @hover; }
+QLabel#ovSub { color: @text2; }
 QCheckBox::indicator, QRadioButton::indicator { width: 15px; height: 15px; }
 """
 
@@ -2864,6 +4205,36 @@ SHAPES = {
     "fav": [("p", [(8 + (7.0 if i % 2 == 0 else 3.0) * math.cos(-math.pi / 2 + i * math.pi / 5),
                     8.6 + (7.0 if i % 2 == 0 else 3.0) * math.sin(-math.pi / 2 + i * math.pi / 5))
                    for i in range(10)], "#f2a600")],
+    "history": [("c", 8, 8, 7.2, "#6b69d6"), ("o", 8, 8, 5.2, 0.9, _W), ("r", 7.4, 4, 8.6, 8.6, _W),
+                ("r", 7.4, 7.4, 11.5, 8.6, _W)],
+    "review": [("r", 1, 1, 15, 15, "#0f7b0f"), ("p", [(3.5, 8.5), (5, 7), (7, 9), (11.5, 4.5), (13, 6), (7, 12)], _W)],
+    # liens d'un dossier : une icône par type d'outil (dessins maison, pas les logos des marques)
+    "lk_ci": [("l", [(2.5, 8), (13.5, 8)], 1.6, "#ca5010"), ("c", 3, 8, 2.3, "#ca5010"), ("c", 8, 8, 2.3, "#ca5010"),
+              ("c", 13, 8, 2.3, "#ca5010")],
+    "lk_code": [("l", [(5.5, 4), (1.8, 8), (5.5, 12)], 1.7, "#5d5d5d"),
+                ("l", [(10.5, 4), (14.2, 8), (10.5, 12)], 1.7, "#5d5d5d"), ("l", [(9.2, 3), (6.8, 13)], 1.4, "#5d5d5d")],
+    "lk_argo": [("a", 8, 8, 5.4, 60, 280, 1.9, "#00a3a3"), ("p", [(9.6, 0.6), (14.2, 2.6), (10.4, 5.8)], "#00a3a3")],
+    "lk_vault": [("c", 5, 8, 3.9, "#c19c00"), ("c", 5, 8, 1.5, _W), ("r", 8, 7.1, 15, 8.9, "#c19c00"),
+                 ("r", 12.2, 8.9, 13.6, 12, "#c19c00"), ("r", 9.8, 8.9, 11.1, 11.2, "#c19c00")],
+    "lk_dyna": [("l", [(1, 9), (4.4, 9), (6.4, 3.4), (9.6, 13.2), (11.6, 7.6), (15, 7.6)], 1.8, "#6b2fa3")],
+    "lk_jira": [("r", 1.5, 2, 5, 14, "#2b6cd8"), ("r", 6.3, 2, 9.7, 10.5, "#2b6cd8"), ("r", 11, 2, 14.5, 7, "#2b6cd8")],
+    "lk_ticket": [("r", 1, 4, 15, 12, "#0063b1"), ("c", 1, 8, 1.7, _W), ("c", 15, 8, 1.7, _W),
+                  ("l", [(10.2, 5.2), (10.2, 10.8)], 0.9, _W)],
+    "lk_mon": [("l", [(1.6, 11.6), (5, 7.6), (8.2, 9.8), (14.4, 3.4)], 1.7, "#0f7b0f"), ("r", 1, 13.4, 15, 14.6, "#0f7b0f")],
+    "lk_logs": [("r", 2, 2.6, 14, 4.2, "#2b88d8"), ("r", 2, 5.9, 11, 7.5, "#2b88d8"), ("r", 2, 9.2, 14, 10.8, "#2b88d8"),
+                ("r", 2, 12.5, 9, 14.1, "#2b88d8")],
+    "lk_doc": [("r", 2.5, 1.5, 13.5, 14.5, "#8764b8"), ("r", 4.2, 1.5, 5.2, 14.5, _W), ("r", 6.8, 4.5, 11.8, 5.6, _W),
+               ("r", 6.8, 7.4, 11.8, 8.5, _W)],
+    "lk_infra": [("p", [(8, 1.2), (14.6, 4.8), (8, 8.4), (1.4, 4.8)], "#a98ae0"),
+                 ("p", [(1.4, 4.8), (8, 8.4), (8, 15.2), (1.4, 11.6)], "#7a4ec2"),
+                 ("p", [(14.6, 4.8), (14.6, 11.6), (8, 15.2), (8, 8.4)], "#5b37a0")],
+    "lk_quality": [("p", [(8, 1), (14, 3.4), (13.2, 9.8), (8, 15), (2.8, 9.8), (2, 3.4)], "#107c41"),
+                   ("l", [(5, 8), (7.2, 10.2), (11, 5.6)], 1.5, _W)],
+    "lk_devops": [("o", 4.9, 8, 3.3, 1.8, "#038387"), ("o", 11.1, 8, 3.3, 1.8, "#038387")],
+    "lk_link": [("o", 5.4, 10.6, 3, 1.6, "#5d5d5d"), ("o", 10.6, 5.4, 3, 1.6, "#5d5d5d"),
+                ("l", [(6.6, 9.4), (9.4, 6.6)], 1.6, "#5d5d5d")],
+    "green": [("p", [(13.8, 2.2), (13.2, 9.5), (8.8, 13.8), (4, 13.2), (3.6, 8.8), (7.8, 4)], "#0f7b0f"),
+              ("l", [(2.2, 14.2), (10.2, 6.2)], 1.3, _W)],
     "ok": [("c", 8, 8, 4.2, "#0aac23")],
     "warn": [("c", 8, 8, 4.2, "#e8a200")],
     "err": [("c", 8, 8, 4.2, "#dc3c3d")],
@@ -2889,6 +4260,18 @@ class Icons:
                 p.setPen(pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QPointF(s[1], s[2]), s[3], s[3])
+                continue
+            if kind in ("l", "a"):                      # ligne brisée, ou arc de cercle
+                pen = QPen(QColor(color), s[-2])
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                if kind == "l":
+                    p.drawPolyline(QPolygonF([QPointF(x, y) for x, y in s[1]]))
+                else:
+                    cx, cy, r, start, span = s[1:6]
+                    p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r), int(start * 16), int(span * 16))
                 continue
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(color))
@@ -3049,6 +4432,7 @@ class ListView(QWidget):
     activated = Signal()
     menu_requested = Signal(QPoint)
     counts_changed = Signal()
+    view_moved = Signal()                  # défilement ou redimensionnement : d'autres lignes sont visibles
 
     def __init__(self):
         super().__init__()
@@ -3056,6 +4440,7 @@ class ListView(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         self.tree = QTreeWidget()
         self.tree.setObjectName("list")
+        self.tree.verticalScrollBar().valueChanged.connect(lambda _v: self.view_moved.emit())
         self.tree.setRootIsDecorated(False)
         self.tree.setUniformRowHeights(True)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -3102,8 +4487,8 @@ class ListView(QWidget):
         for i, (_t, w, anchor) in enumerate(columns):
             hdr.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
             self.tree.setColumnWidth(i, w)
-            if anchor == "e":
-                self.tree.headerItem().setTextAlignment(i, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.tree.headerItem().setTextAlignment(i, (Qt.AlignmentFlag.AlignRight if anchor == "e" else
+                                                        Qt.AlignmentFlag.AlignLeft) | Qt.AlignmentFlag.AlignVCenter)
 
     def set_rows(self, rows, empty_text="Ce dossier est vide."):
         """rows : [{'id','values':[...], 'icon', 'level', 'obj', 'sort':[...]}]"""
@@ -3157,12 +4542,26 @@ class ListView(QWidget):
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
         self.empty.setGeometry(0, 40, self.tree.viewport().width(), 60)
+        self.view_moved.emit()
+
+    def visible_ids(self):
+        """Identifiants des lignes visibles à l'écran (pour ne compter que ce que l'on voit)."""
+        vp = self.tree.viewport().rect()
+        out = []
+        for i in range(self.tree.topLevelItemCount()):
+            it = self.tree.topLevelItem(i)
+            r = self.tree.visualItemRect(it)
+            if r.isValid() and r.intersects(vp):
+                out.append(it.data(0, Qt.ItemDataRole.UserRole))
+        return out
 
     def update_row(self, row):
         it = self.items.get(row["id"])
         if it is None:
             return
         color = LEVEL_COLOR.get(row.get("level") or "ok")
+        if row.get("icon"):
+            it.setIcon(0, Icons.get(row["icon"]))
         for i, v in enumerate(row["values"]):
             it.setText(i, str(v))
             it.setForeground(i, QBrush(QColor(color or C["text"])))
@@ -3252,11 +4651,13 @@ class _Draw:
             self.p.setPen(QPen(QColor(color), 1))
             self.p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
 
-    def text(self, x, y, text, color, font, anchor="nw"):
+    def text(self, x, y, text, color, font, anchor="nw", max_w=None):
         if not self.p:
             return
         f = self.fonts[font]
         fm = QFontMetricsF(f)
+        if max_w is not None:
+            text = fm.elidedText(str(text), Qt.TextElideMode.ElideRight, max(10.0, max_w))
         w, h = fm.horizontalAdvance(str(text)), fm.height()
         if anchor in ("w", "e", "center"):
             y -= h / 2
@@ -3295,7 +4696,8 @@ def stat_tile(d, x, y, w, h, label, value, sub="", level=None):
     if sub:
         if level:
             d.ellipse(x + 16, y + h - 24, x + 26, y + h - 14, VIZ[level])
-        d.text(x + (32 if level else 16), y + h - 19, sub, VIZ["ink2"], "small", "w")
+        d.text(x + (32 if level else 16), y + h - 19, sub, VIZ["ink2"], "small", "w",
+               max_w=w - (48 if level else 32))
 
 
 def hbar_chart(d, x, y, w, items, fmt=str, color=None, label_w=None, bar_h=14, gap=10, unit=""):
@@ -3420,31 +4822,769 @@ class _OverviewCanvas(QWidget):
             action()
 
 
-class OverviewView(QScrollArea):
-    """Tableau de bord d'un namespace : tuiles, états des pods, réplicas, CPU/mémoire, objets par type."""
 
-    def __init__(self, on_helm):
+class LinksBar(QFrame):
+    """Liens du dossier d'application de ce que l'on regarde : un bouton par lien, avec l'icône de son type."""
+
+    def __init__(self, on_open):
+        super().__init__()
+        self.setObjectName("linksBar")
+        self.on_open = on_open
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(12, 4, 12, 4)
+        self.lay.setSpacing(4)
+        self.folder = ""
+        self.hide()
+
+    def show_links(self, folder, links):
+        drop_layout_items(self.lay)
+        self.folder = folder
+        if not links:
+            self.hide()
+            return
+        lab = QLabel(f"Liens de « {folder} » :")
+        lab.setObjectName("ovSub")
+        self.lay.addWidget(lab)
+        for ln in links:
+            kind = link_type(ln)
+            b = QToolButton()
+            b.setObjectName("linkBtn")
+            b.setIcon(Icons.get(LINK_TYPE[kind][1]))
+            b.setText(ln.get("name") or LINK_TYPE[kind][0])
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.setAutoRaise(True)
+            b.setToolTip(f"{LINK_TYPE[kind][0]}\n{ln.get('url', '')}")
+            b.clicked.connect(lambda _c=False, ln=ln: self.on_open(ln))
+            self.lay.addWidget(b)
+        self.lay.addStretch(1)
+        self.show()
+
+
+def _alpha(hex_color, a):
+    """« #RRGGBB » + opacité (0–1) -> couleur Qt « #AARRGGBB »."""
+    return f"#{int(a * 255):02x}{hex_color.lstrip('#')}"
+
+
+GREEN_SERIES = {"reserved": VIZ["series"][0], "usage": VIZ["series"][1]}
+
+
+def bullet_row(d, x, y, w, r):
+    """Une ligne du quota en « bullet chart » : piste = commandé ; barre = réservé ; barre fine = consommé ;
+    trait = nécessaire (calculé) ; zone verte = rendable sans risque ; zone rouge = ce qui manque."""
+    res = r["res"]
+    f = (lambda v: _fmt_qty(res, v))
+    label_w, right_w = 150, 190
+    px, pw = x + label_w, max(80, w - label_w - right_w)
+    vals = [v for v in (r["hard"], r["need"], r["used"], r["usage"]) if v]
+    vmax = max(vals or [1]) * 1.04
+    sx = (lambda v: px + pw * min(v, vmax) / vmax)
+    track_h, bar_h, use_h = 26, 14, 6
+    cy = y + 18                                       # place pour l'étiquette « nécessaire »
+    d.text(x, cy + track_h / 2, r["label"], VIZ["ink"], "small_bold", "w", max_w=label_w - 10)
+    if r["hard"]:
+        d.rect(px, cy, sx(r["hard"]), cy + track_h, VIZ["grid"], radius=4)
+        if r.get("gain"):
+            d.rect(sx(r["proposed"]), cy, sx(r["hard"]), cy + track_h, _alpha(VIZ["good"], 0.22), radius=4)
+            d.rect(sx(r["proposed"]), cy + track_h - 3, sx(r["hard"]), cy + track_h, VIZ["good"])
+        elif r["need"] > r["hard"]:
+            d.rect(sx(r["hard"]), cy, sx(r["need"]), cy + track_h, _alpha(VIZ["critical"], 0.22), radius=4)
+            d.rect(sx(r["hard"]), cy + track_h - 3, sx(r["need"]), cy + track_h, VIZ["critical"])
+    else:
+        d.line(px, cy + track_h, px + pw, cy + track_h, VIZ["grid"])
+    by = cy + (track_h - bar_h) / 2
+    if r["used"]:
+        bar_end(d, px, by, max(px + 2, sx(r["used"])), by + bar_h, GREEN_SERIES["reserved"])
+    if r["usage"]:
+        uy = cy + (track_h - use_h) / 2
+        ux = max(px + 2, sx(r["usage"]))
+        d.rect(px - 1, uy - 2, ux + 2, uy + use_h + 2, VIZ["surface"], radius=4)   # anneau de 2 px (surface)
+        bar_end(d, px, uy, ux, uy + use_h, GREEN_SERIES["usage"], r=3)
+    nx = sx(r["need"])
+    d.rect(nx - 1, cy - 5, nx + 1, cy + track_h + 5, VIZ["ink"])          # trait du besoin calculé
+    lab = f"nécessaire {f(r['need'])}"
+    lw = d.measure("small", lab)
+    lx = min(max(px, nx - lw / 2), px + pw - lw)
+    d.text(lx, cy - 20, lab, VIZ["ink"], "small")
+    # à droite : le commandé et le constat
+    rx = px + pw + 14
+    if r["hard"]:
+        d.text(rx, cy + 4, f"commandé {f(r['hard'])}", VIZ["ink"], "small")
+    else:
+        d.text(rx, cy + 4, "pas de quota", VIZ["ink2"], "small")
+    if r.get("gain"):
+        d.ellipse(rx, cy + 24, rx + 8, cy + 32, VIZ["good"])
+        d.text(rx + 13, cy + 28, f"rendable {f(r['gain'])}", VIZ["ink"], "small", "w", max_w=right_w - 20)
+    elif r["hard"] and r["need"] > r["hard"]:
+        d.ellipse(rx, cy + 24, rx + 8, cy + 32, VIZ["critical"])
+        d.text(rx + 13, cy + 28, f"manque {f(r['need'] - r['hard'])}", VIZ["ink"], "small", "w", max_w=right_w - 20)
+    tip = (f"{r['label']}\nCommandé (quota) : {f(r['hard']) if r['hard'] else '—'}\n"
+           f"Nécessaire (calculé, marge comprise) : {f(r['need'])}\n"
+           f"Réservé par les pods : {f(r['used']) if r['used'] is not None else '—'}\n"
+           f"Consommé en ce moment : {f(r['usage']) if r['usage'] is not None else '—'}\n{r['verdict']}" +
+           (f" (proposé : {_k8s_qty(res, r['proposed'])})" if r.get("proposed") is not None else ""))
+    d.hit(x, y, x + w, cy + track_h + 8, tip)
+    return cy + track_h + 22
+
+
+def green_legend(d, x, y, w):
+    items = [("track", "Commandé (quota)"), ("reserved", "Réservé"), ("usage", "Consommé (maintenant)"),
+             ("need", "Nécessaire (calculé)"), ("good", "Rendable sans risque"), ("critical", "Manquant")]
+    cx = x
+    for key, label in items:
+        if key == "track":
+            d.rect(cx, y + 3, cx + 18, y + 13, VIZ["grid"], radius=3)
+        elif key in GREEN_SERIES:
+            h = 10 if key == "reserved" else 5
+            d.rect(cx, y + 8 - h / 2, cx + 18, y + 8 + h / 2, GREEN_SERIES[key], radius=2)
+        elif key == "need":
+            d.rect(cx + 8, y, cx + 10, y + 16, VIZ["ink"])
+        else:
+            d.rect(cx, y + 3, cx + 18, y + 13, _alpha(VIZ[key], 0.22), radius=3)
+            d.rect(cx, y + 11, cx + 18, y + 13, VIZ[key])
+        d.text(cx + 24, y + 8, label, VIZ["ink2"], "small", "w")
+        cx += 24 + d.measure("small", label) + 18
+        if cx > x + w - 120:
+            break
+    return y + 26
+
+
+class GreenOpsView(QScrollArea):
+    """GreenOps d'un namespace : graphiques (commandé / nécessaire / réservé / consommé, besoin par appli),
+    puis les tableaux avec les valeurs exactes."""
+
+    def __init__(self, on_copy):
+        super().__init__()
+        self.on_copy = on_copy
+        self.report = None
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        page = QWidget()
+        page.setObjectName("gPage")
+        page.setStyleSheet(f"QWidget#gPage {{ background: {C['page']}; }}")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 14, 20, 16)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        self.title = QLabel("")
+        self.title.setObjectName("ovTitle")
+        self.copy_btn = QPushButton("Copier pour la demande Terraform")
+        self.copy_btn.setToolTip("Texte prêt à coller : valeurs actuelles et proposées du quota, avec le détail du calcul.")
+        self.copy_btn.clicked.connect(lambda: self.on_copy())
+        head.addWidget(self.title)
+        head.addStretch(1)
+        head.addWidget(self.copy_btn)
+        lay.addLayout(head)
+        self.summary = QLabel("")
+        self.summary.setObjectName("findTitle")
+        self.summary.setWordWrap(True)
+        lay.addWidget(self.summary)
+        self.notes = QLabel("")
+        self.notes.setObjectName("ovSub")
+        self.notes.setWordWrap(True)
+        lay.addWidget(self.notes)
+        self.canvas = _OverviewCanvas(self)
+        lay.addWidget(self.canvas)
+        self.pistes = QLabel("")
+        self.pistes.setObjectName("ovSub")
+        self.pistes.setWordWrap(True)
+        lay.addWidget(self.pistes)
+        t1 = QLabel("Valeurs exactes")
+        t1.setObjectName("healthTitle")
+        lay.addWidget(t1)
+        self.dims = ListView()
+        self.dims.configure_columns([("Ressource", 170, "w"), ("Commandé", 120, "e"), ("Nécessaire", 120, "e"),
+                                     ("Réservé", 110, "e"), ("Consommé", 110, "e"), ("Constat", 520, "w")])
+        lay.addWidget(self.dims)
+        self.loads = ListView()
+        self.loads.configure_columns([("Appli", 230, "w"), ("Pods au maximum", 150, "w"),
+                                      ("+ pendant sa mise à jour", 170, "e"), ("CPU / pod", 100, "e"),
+                                      ("Mémoire / pod", 120, "e"), ("Total CPU", 100, "e"), ("Total mémoire", 120, "e")])
+        lay.addWidget(self.loads)
+        self.setWidget(page)
+
+    # ---- graphiques
+    def draw(self, d, W):
+        rep_ = self.report
+        if not rep_:
+            return 40
+        y = 6
+        card_h = 0
+        rows = [r for r in rep_["rows"] if r["dim"] in ("cpu", "mem", "count") and (r["hard"] or r["need"])]
+        card_h = 92 + 66 * len(rows)
+        card(d, 0, y, W, card_h, "Commandé, nécessaire, réservé, consommé",
+             "Une ligne par ressource du quota ; survole une ligne pour toutes les valeurs.")
+        ly = green_legend(d, 16, y + 58, W - 32)
+        cy = ly + 4
+        for r in rows:
+            cy = bullet_row(d, 16, cy, W - 32, r)
+        y += card_h + 16
+        loads = rep_["workloads"]
+        if loads:
+            colw = (W - 16) / 2
+            mem = sorted(((f"{w['name']}", w["mem"] * w["pods"], f"{w['kind']} {w['name']} : {w['pods']} pod(s) × "
+                           f"{_fmt_qty('requests.memory', w['mem'])}") for w in loads), key=lambda i: -i[1])[:8]
+            cpu = sorted(((f"{w['name']}", w["cpu"] * w["pods"], f"{w['kind']} {w['name']} : {w['pods']} pod(s) × "
+                           f"{_fmt_qty('requests.cpu', w['cpu'])}") for w in loads), key=lambda i: -i[1])[:8]
+            h = 70 + max(len(mem), 1) * 24 + 10
+            card(d, 0, y, colw, h, "Mémoire nécessaire par appli", "pods au maximum × réservation par pod")
+            hbar_chart(d, 16, y + 68, colw - 32, mem, lambda v: _fmt_qty("requests.memory", v),
+                       color=GREEN_SERIES["reserved"])
+            card(d, colw + 16, y, colw, h, "CPU nécessaire par appli", "pods au maximum × réservation par pod")
+            hbar_chart(d, colw + 32, y + 68, colw - 32, cpu, lambda v: _fmt_qty("requests.cpu", v),
+                       color=GREEN_SERIES["reserved"])
+            y += h
+        return y + 6
+
+    def show_data(self, ns, report):
+        self.report = report
+        self.title.setText(f"GreenOps — {ns}")
+        rows = []
+        for i, r in enumerate(report["rows"]):
+            f = (lambda v, r=r: "—" if v is None else _fmt_qty(r["res"], v))
+            verdict = r["verdict"]
+            if r.get("proposed") is not None:
+                verdict += f" (proposé : {_k8s_qty(r['res'], r['proposed'])})"
+            rows.append({"id": f"g{i}", "icon": {"err": "err", "off": "off"}.get(r["level"], "ok"),
+                         "level": "warn" if r["gain"] else r["level"],
+                         "values": [r["label"], f(r["hard"]), f(r["need"]), f(r["used"]), f(r["usage"]), verdict],
+                         "sort": [r["label"], r["hard"] or 0, r["need"], r["used"] or 0, r["usage"] or 0, verdict]})
+        self.dims.set_rows(rows, "Rien à calculer : aucune appli dans ce namespace.")
+        self.dims.setFixedHeight(44 + 28 * max(3, len(rows)))
+        loads = []
+        for i, w in enumerate(report["workloads"]):
+            loads.append({"id": f"w{i}", "icon": "deploy", "level": "ok",
+                          "values": [f"{w['kind']} {w['name']}", f"{w['pods']} ({w['source']})", w["surge"] or "—",
+                                     _fmt_qty("requests.cpu", w["cpu"]), _fmt_qty("requests.memory", w["mem"]),
+                                     _fmt_qty("requests.cpu", w["cpu"] * w["pods"]),
+                                     _fmt_qty("requests.memory", w["mem"] * w["pods"])],
+                          "sort": [w["name"], w["pods"], w["surge"], w["cpu"], w["mem"], w["cpu"] * w["pods"],
+                                   w["mem"] * w["pods"]]})
+        self.loads.set_rows(loads, "Aucune appli.")
+        self.loads.setFixedHeight(44 + 28 * max(2, min(len(loads), 15)))
+        pistes = [f"{r['label']} : {r['piste']}" for r in report["rows"] if r.get("piste")]
+        self.pistes.setText("Pistes (à vérifier) — " + " · ".join(pistes) if pistes else "")
+        self.pistes.setVisible(bool(pistes))
+        gains = [f"{_fmt_qty(r['res'], r['gain'])} de {r['label']}" for r in report["rows"] if r["gain"]]
+        short = [f"{r['label']} ({r['verdict'].split(': ', 1)[-1]})" for r in report["rows"] if r["level"] == "err"]
+        parts = []
+        if gains:
+            parts.append("Rendable sans risque : " + ", ".join(gains) + ".")
+        if short:
+            parts.append("Quota trop bas : " + ", ".join(short) + ".")
+        if not report["has_quota"]:
+            parts.append("Pas de quota lisible sur ce namespace : seul le besoin est calculé.")
+        self.summary.setText(" ".join(parts) or "Le quota correspond au besoin calculé.")
+        self.notes.setText(" ".join([f"Besoin = pods au maximum (autoscaling sinon réplicas) + place pour mettre à "
+                                     "jour la plus grosse appli + cronjobs + volumes, jamais moins que ce qui est "
+                                     f"réservé aujourd'hui, avec {report['margin']:.0%} de marge. La consommation est "
+                                     "une photo du moment."] + report["notes"]))
+        self.copy_btn.setEnabled(any(r.get("proposed") is not None for r in report["rows"]))
+        self.canvas.relayout()
+
+
+class ReviewView(QWidget):
+    """Revue avant mise en prod : règles vérifiées sur la définition des objets, désactivables une par une."""
+    LEVEL = {"err": ("À corriger", "err"), "warn": ("À vérifier", "warn"), "info": ("Conseil", "off")}
+
+    def __init__(self, on_console, on_rule):
+        super().__init__()
+        self.on_console, self.on_rule = on_console, on_rule
+        self.findings, self.rules = [], {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 0)
+        lay.setSpacing(6)
+        self.title = QLabel("")
+        self.title.setObjectName("healthTitle")
+        self.env = QLabel("")
+        self.env.setObjectName("ovSub")
+        lay.addWidget(self.title)
+        lay.addWidget(self.env)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(QLabel("Règles :"))
+        self.boxes = {}
+        for rule, label in REVIEW_RULES:
+            b = QCheckBox(label)
+            b.toggled.connect(lambda on, r=rule: self._toggle(r, on))
+            self.boxes[rule] = b
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.summary = QLabel("")
+        lay.addWidget(self.summary)
+        self.list = ListView()
+        self.list.configure_columns([("Niveau", 100, "w"), ("Règle", 250, "w"), ("Objet", 230, "w"),
+                                     ("Détail", 560, "w")])
+        self.list.activated.connect(self._open)
+        lay.addWidget(self.list, 1)
+
+    def show_data(self, ns, env, findings, rules):
+        self.findings, self.rules = findings, dict(rules)
+        self.title.setText(f"Revue avant mise en prod — {ns}")
+        self.env.setText(f"Environnement : {env} (indiqué sur le favori)" if env else
+                         "Environnement non indiqué : considéré comme de la prod (clic droit sur le favori "
+                         "› Environnement pour le changer).")
+        for rule, b in self.boxes.items():
+            b.blockSignals(True)
+            b.setChecked(self.rules.get(rule, True))
+            b.blockSignals(False)
+        self._render()
+
+    def _toggle(self, rule, on):
+        self.rules[rule] = on
+        self.on_rule(rule, on)
+        self._render()
+
+    def _render(self):
+        shown = [f for f in self.findings if self.rules.get(f["rule"], True)]
+        rows = []
+        for i, f in enumerate(shown):
+            text, icon = self.LEVEL[f["level"]]
+            rows.append({"id": f"r{i}", "values": [text, REVIEW_LABEL[f["rule"]], f"{f['kind']} {f['name']}",
+                                                   f["detail"]],
+                         "sort": [{"err": 0, "warn": 1, "info": 2}[f["level"]], REVIEW_LABEL[f["rule"]],
+                                  f"{f['kind']} {f['name']}", f["detail"]],
+                         "icon": icon, "level": icon, "finding": f})
+        self.list.set_rows(rows, "Rien à signaler pour les règles actives.")
+        n = {k: sum(1 for f in shown if f["level"] == k) for k in self.LEVEL}
+        self.summary.setText("Tout est conforme aux règles actives." if not shown else
+                             " · ".join(x for x in (f"{n['err']} à corriger" if n["err"] else "",
+                                                    f"{n['warn']} à vérifier" if n["warn"] else "",
+                                                    f"{n['info']} conseil{'s' if n['info'] > 1 else ''}"
+                                                    if n["info"] else "") if x) +
+                             "   (double-clic : ouvrir l'objet dans la console OpenShift pour corriger)")
+
+    def _open(self):
+        sel = self.list.selected()
+        if sel:
+            self.on_console(sel[0]["finding"])
+
+
+class ChangesView(QWidget):
+    """« Qu'est-ce qui a changé ? » : chronologie du namespace, et photos à comparer avec l'état actuel."""
+    PERIODS = [("Dernières 24 h", 86400), ("7 derniers jours", 7 * 86400), ("30 derniers jours", 30 * 86400),
+               ("Tout", 0)]
+
+    def __init__(self, on_console, on_snapshot, on_compare, on_delete=None):
+        super().__init__()
+        self.on_console, self.on_snapshot, self.on_compare = on_console, on_snapshot, on_compare
+        self.on_delete = on_delete or (lambda path, label: None)
+        self.timeline = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 0)
+        lay.setSpacing(6)
+        self.title = QLabel("")
+        self.title.setObjectName("healthTitle")
+        lay.addWidget(self.title)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.period = QComboBox()
+        self.period.addItems([p for p, _ in self.PERIODS])
+        self.period.setCurrentIndex(1)
+        self.period.currentIndexChanged.connect(lambda _i: self._render())
+        bar.addWidget(QLabel("Période :"))
+        bar.addWidget(self.period)
+        bar.addStretch(1)
+        self.snap_btn = QPushButton("Prendre une photo")
+        self.snap_btn.setToolTip("Enregistre sur ce Mac la définition des objets du namespace (sans aucune valeur "
+                                 "de secret), pour la comparer plus tard. Idéal juste avant une livraison.")
+        self.snap_btn.clicked.connect(lambda: self.on_snapshot())
+        self.photos = QComboBox()
+        self.photos.setMinimumWidth(200)
+        self.cmp_btn = QPushButton("Comparer avec maintenant")
+        self.cmp_btn.clicked.connect(lambda: self.on_compare(self.photos.currentData()))
+        self.del_btn = QPushButton("Supprimer…")
+        self.del_btn.setToolTip("Effacer cette photo de ce Mac (une confirmation est demandée).")
+        self.del_btn.clicked.connect(lambda: self.on_delete(self.photos.currentData(), self.photos.currentText()))
+        bar.addWidget(self.snap_btn)
+        bar.addWidget(self.photos)
+        bar.addWidget(self.cmp_btn)
+        bar.addWidget(self.del_btn)
+        lay.addLayout(bar)
+        self.list = ListView()
+        self.list.configure_columns([("Quand", 120, "w"), ("Quoi", 150, "w"), ("Objet", 260, "w"),
+                                     ("Détail", 560, "w")])
+        self.list.activated.connect(self._open)
+        lay.addWidget(self.list, 1)
+        note = QLabel("Kubernetes ne garde ses événements que quelques heures : pour remonter plus loin ou tout voir "
+                      "champ par champ, prends une photo avant une livraison et compare-la après.")
+        note.setObjectName("ovSub")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+
+    def show_data(self, ns, timeline, photos):
+        self.title.setText(f"Changements — {ns}")
+        self.timeline = timeline
+        self.set_photos(photos)
+        self._render()
+
+    def set_photos(self, photos):
+        self.photos.clear()
+        for path, label in photos:
+            self.photos.addItem(label, path)
+        self.cmp_btn.setEnabled(bool(photos))
+        self.del_btn.setEnabled(bool(photos))
+        if not photos:
+            self.photos.addItem("aucune photo")
+        self.photos.setEnabled(bool(photos))
+
+    def _render(self):
+        span = self.PERIODS[self.period.currentIndex()][1]
+        since = time.time() - span if span else 0
+        rows = []
+        for i, e in enumerate(x for x in self.timeline if x["t"] >= since):
+            icon = {"Nouvelle version": "deploy", "Création": "ok", "Helm": "helm", "Modification": "config",
+                    "Redémarrage": "warn", "Alerte": "warn", "Mise à l'échelle": "deploy",
+                    "Pods créés": "pod"}.get(e["what"], "history")
+            rows.append({"id": f"c{i}", "values": [time.strftime("%d/%m %H:%M", time.localtime(e["t"])), e["what"],
+                                                   f"{e['kind']} {e['name']}", e["detail"]],
+                         "sort": [e["t"], e["what"], e["name"], e["detail"]], "icon": icon, "level": "ok",
+                         "change": e})
+        self.list.sort_col, self.list.sort_rev = 0, True        # le plus récent en haut
+        self.list.set_rows(rows, "Aucun changement visible sur cette période.")
+
+    def _open(self):
+        sel = self.list.selected()
+        if sel:
+            self.on_console(sel[0]["change"])
+
+
+class MergedLogsTab(QWidget):
+    """Logs de tous les pods d'une charge de travail, mélangés dans l'ordre du temps, une couleur par pod.
+    MAX_PODS pods au plus (le reste est indiqué), une requête par pod, suivi en direct au choix."""
+    MAX_PODS = 5
+    MAX_LINES = 5000
+    COLORS = ["#2b88d8", "#c239b3", "#0f7b0f", "#ca5010", "#8764b8"]
+    ERR = re.compile(r"error|exception|fatal|panic|traceback|\bERR\b|level=err|\bE\d{4} |severe|critical", re.I)
+
+    def __init__(self, app, kube, ns, kind, name, selector, pods):
+        super().__init__()
+        self.app, self.kube, self.ns, self.kind, self.name, self.selector = app, kube, ns, kind, name, selector
+        self.total = len(pods)
+        self.pods = sorted(pods, key=lambda p: p["metadata"]["name"])[:self.MAX_PODS]
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(4)
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        info = QLabel(f"{kind} {name} : {len(self.pods)} pod{'s' if len(self.pods) > 1 else ''}" +
+                      (f" sur {self.total} (les {self.MAX_PODS} premiers)" if self.total > self.MAX_PODS else ""))
+        bar.addWidget(info)
+        self.container = QComboBox()
+        names = [c["name"] for c in (self.pods[0].get("spec", {}).get("containers", []) if self.pods else [])]
+        self.container.addItems(names or ["—"])
+        self.tail = QComboBox()
+        self.tail.addItems(["100", "500", "2000"])
+        self.tail.setCurrentText("500")
+        self.follow = QCheckBox("Suivre")
+        self.errors = QCheckBox("Erreurs seulement")
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Rechercher dans les logs")
+        self.filter.setClearButtonEnabled(True)
+        for w in (QLabel("Conteneur :"), self.container, QLabel("Lignes par pod :"), self.tail, self.follow,
+                  self.errors):
+            bar.addWidget(w)
+        bar.addWidget(self.filter, 1)
+        lay.addLayout(bar)
+        legend = QHBoxLayout()
+        legend.setSpacing(12)
+        for i, p in enumerate(self.pods):
+            lab = QLabel(f"■ {p['metadata']['name']}")
+            lab.setStyleSheet(f"color: {self.COLORS[i]};")
+            legend.addWidget(lab)
+        legend.addStretch(1)
+        lay.addLayout(legend)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setFont(mono_font(12))
+        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        lay.addWidget(self.text, 1)
+        self.status = QLabel("")
+        self.status.setObjectName("ovSub")
+        lay.addWidget(self.status)
+        self.lines = []                     # (horodatage, n° du pod, texte)
+        self.q = queue.Queue()
+        self.stop = threading.Event()
+        self._seq = 0
+        self.pump = QTimer(self)
+        self.pump.setInterval(250)
+        self.pump.timeout.connect(self._drain)
+        self.pump.start()
+        self.container.currentIndexChanged.connect(lambda _i: self.reload())
+        self.tail.currentIndexChanged.connect(lambda _i: self.reload())
+        self.follow.toggled.connect(lambda _on: self.reload())
+        self.errors.toggled.connect(lambda _on: self._render())
+        self.filter.textChanged.connect(lambda _t: self._render())
+        self.reload()
+
+    @staticmethod
+    def _split(line):
+        line = line.rstrip("\n")
+        ts, _, msg = line.partition(" ")
+        return (ts, msg) if ts[:4].isdigit() and "T" in ts else ("", line)
+
+    def reload(self):
+        self.stop.set()
+        self.stop = threading.Event()
+        self._seq += 1
+        seq, stop = self._seq, self.stop
+        self.lines = []
+        self.text.clear()
+        self.status.setText("Chargement…")
+        container = self.container.currentText()
+        tail = int(self.tail.currentText())
+        follow = self.follow.isChecked()
+
+        def fetch(i, pod):
+            last = ""
+            try:
+                txt = self.kube.logs(self.ns, pod, container, tail, timestamps=True)
+                for line in txt.splitlines():
+                    self.q.put((seq, i, line))
+                    last = self._split(line)[0] or last
+            except KubeError as exc:
+                self.q.put((seq, i, f"[logs illisibles : {exc}]"))
+            self.q.put((seq, i, None))
+            if follow and not stop.is_set():
+                # suite en direct : seulement les lignes écrites depuis la dernière reçue (pas de doublon)
+                since = last[:19] + "Z" if last else time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+                def on_line(line, last=last):
+                    if self._split(line)[0] > last:
+                        self.q.put((seq, i, line))
+                try:
+                    self.kube.logs_follow(self.ns, pod, container, 0, True, stop, on_line, since_time=since)
+                except KubeError as exc:
+                    self.q.put((seq, i, f"[suivi impossible : {exc}]"))
+        self._waiting = len(self.pods)
+        for i, p in enumerate(self.pods):
+            threading.Thread(target=fetch, args=(i, p["metadata"]["name"]), daemon=True).start()
+
+    def _drain(self):
+        added = False
+        while True:
+            try:
+                seq, i, line = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if seq != self._seq:
+                continue
+            if line is None:
+                self._waiting -= 1
+                if self._waiting == 0:
+                    self.lines.sort(key=lambda x: x[0])
+                    added = True
+                continue
+            ts, msg = self._split(line)
+            self.lines.append((ts, i, msg))
+            added = True
+        if len(self.lines) > self.MAX_LINES:
+            self.lines = self.lines[-self.MAX_LINES:]
+        if added:
+            self._render()
+
+    def visible_lines(self):
+        q = self.filter.text().strip().lower()
+        out = []
+        for ts, i, msg in self.lines:
+            if self.errors.isChecked() and not self.ERR.search(msg):
+                continue
+            if q and q not in msg.lower():
+                continue
+            out.append((ts, i, msg))
+        return out
+
+    def _render(self):
+        shown = self.visible_lines()[-3000:]
+        sb = self.text.verticalScrollBar()
+        at_end = sb.value() >= sb.maximum() - 4
+        self.text.setUpdatesEnabled(False)
+        self.text.clear()
+        html = []
+        for ts, i, msg in shown:
+            short = self.pods[i]["metadata"]["name"][-5:] if i < len(self.pods) else "?"
+            html.append(f'<span style="color:{self.COLORS[i % len(self.COLORS)]}">[{short}]</span> '
+                        f'<span style="color:{C["text2"]}">{ts[11:23]}</span> {html_escape(msg)}')
+        self.text.appendHtml("<br>".join(html) if html else "")
+        self.text.setUpdatesEnabled(True)
+        if at_end:
+            sb.setValue(sb.maximum())
+        waiting = getattr(self, "_waiting", 0)
+        self.status.setText((f"Chargement de {waiting} pod(s)… · " if waiting > 0 else "") +
+                            f"{len(shown)} ligne(s) affichée(s) sur {len(self.lines)}" +
+                            (" · suivi en direct" if self.follow.isChecked() else ""))
+
+    def oc_command(self, openshift=True):
+        oc = "oc" if openshift else "kubectl"
+        return (f"{oc} logs -n {self.ns} -l {self.selector} --prefix -c {self.container.currentText()} "
+                f"--tail={self.tail.currentText()} --max-log-requests={self.MAX_PODS}" +
+                (" -f" if self.follow.isChecked() else ""))
+
+    def close_tab(self):
+        self.stop.set()
+        self.pump.stop()
+
+class HealthPanel(QFrame):
+    """Panneau « Santé » : les problèmes constatés, du plus grave au moins grave, avec leur preuve,
+    le lien vers la console (où l'on corrige) et, pour un plantage, les logs du conteneur qui a planté."""
+    MAX_ROWS = 8
+    SEV_NAME = {"critical": "sevCritical", "warning": "sevWarning", "info": "sevInfo"}
+
+    def __init__(self, on_console, on_logs, on_copy):
+        super().__init__()
+        self.setObjectName("healthPanel")
+        self.on_console, self.on_logs, self.on_copy = on_console, on_logs, on_copy
+        self.findings, self.expanded = [], False
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 12, 16, 10)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        title = QLabel("Santé")
+        title.setObjectName("healthTitle")
+        self.summary = QLabel("")
+        self.copy_btn = QPushButton("Copier pour le ticket")
+        self.copy_btn.setObjectName("small")
+        self.copy_btn.setToolTip("Copie un résumé en texte (problèmes, preuves, liens vers la console) à coller "
+                                 "dans un ticket ou un message.")
+        self.copy_btn.clicked.connect(lambda: self.on_copy())
+        head.addWidget(title)
+        head.addWidget(self.summary)
+        head.addStretch(1)
+        head.addWidget(self.copy_btn)
+        lay.addLayout(head)
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(0)
+        lay.addLayout(self.rows)
+        self.more = QPushButton("")
+        self.more.setObjectName("link")
+        self.more.clicked.connect(self._toggle)
+        lay.addWidget(self.more, 0, Qt.AlignmentFlag.AlignLeft)
+
+    def show_findings(self, findings):
+        self.findings, self.expanded = list(findings or []), False
+        self._render()
+
+    def _toggle(self):
+        self.expanded = not self.expanded
+        self._render()
+
+    def _render(self):
+        drop_layout_items(self.rows)
+        n = {k: sum(1 for f in self.findings if f["level"] == k) for k in SEV_LABEL}
+        if not self.findings:
+            self.summary.setObjectName("healthOk")
+            self.summary.setText("✓ Rien à signaler")
+        else:
+            self.summary.setObjectName("")
+            parts = [f"{n['critical']} critique{'s' if n['critical'] > 1 else ''}" if n["critical"] else "",
+                     f"{n['warning']} alerte{'s' if n['warning'] > 1 else ''}" if n["warning"] else "",
+                     f"{n['info']} risque{'s' if n['info'] > 1 else ''}" if n["info"] else ""]
+            self.summary.setText(" · ".join(x for x in parts if x))
+        self.summary.style().unpolish(self.summary)
+        self.summary.style().polish(self.summary)
+        shown = self.findings if self.expanded else self.findings[:self.MAX_ROWS]
+        for f in shown:
+            self.rows.addWidget(self._row(f))
+        extra = len(self.findings) - self.MAX_ROWS
+        self.more.setVisible(extra > 0)
+        self.more.setText("Réduire" if self.expanded else f"Afficher les {extra} autres")
+
+    def _row(self, f):
+        row = QFrame()
+        row.setObjectName("healthRow")
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 6, 0, 6)
+        h.setSpacing(10)
+        sev = QLabel(SEV_LABEL[f["level"]])
+        sev.setObjectName(self.SEV_NAME[f["level"]])
+        sev.setFixedWidth(62)
+        sev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h.addWidget(sev, 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        title = QLabel(f["title"])
+        title.setObjectName("findTitle")
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        title.setWordWrap(True)
+        col.addWidget(title)
+        for d in f["details"]:
+            lab = QLabel(d)
+            lab.setObjectName("findDetail")
+            lab.setTextFormat(Qt.TextFormat.PlainText)
+            lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            col.addWidget(lab)
+        h.addLayout(col, 1)
+        if f.get("logs"):
+            b = QPushButton("Logs du plantage")
+            b.setObjectName("link")
+            b.setToolTip("Logs du conteneur avant son dernier arrêt (une seule requête, au clic).")
+            b.clicked.connect(lambda _c=False, f=f: self.on_logs(f))
+            h.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        b = QPushButton("Console ↗")
+        b.setObjectName("link")
+        b.setToolTip("Ouvrir cet objet dans la console OpenShift (c'est là que l'on corrige).")
+        b.clicked.connect(lambda _c=False, f=f: self.on_console(f))
+        h.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+        return row
+
+
+class OverviewView(QScrollArea):
+    """Tableau de bord d'un namespace : panneau Santé, puis tuiles, états des pods, réplicas, CPU/mémoire,
+    objets par type."""
+
+    def __init__(self, on_helm, on_console=None, on_logs=None, on_copy=None):
         super().__init__()
         self.on_helm = on_helm
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
+        page = QWidget()
+        page.setObjectName("ovPage")
+        page.setStyleSheet(f"QWidget#ovPage {{ background: {C['page']}; }}")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 18, 20, 0)
+        lay.setSpacing(4)
+        self.title = QLabel("")
+        self.title.setObjectName("ovTitle")
+        self.title.setTextFormat(Qt.TextFormat.PlainText)
+        self.sub = QLabel("")
+        self.sub.setObjectName("ovSub")
+        self.contacts = QLabel("")
+        self.contacts.setObjectName("ovSub")
+        self.contacts.setTextFormat(Qt.TextFormat.PlainText)
+        self.contacts.setWordWrap(True)
+        self.contacts.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.title)
+        lay.addWidget(self.sub)
+        lay.addWidget(self.contacts)
+        lay.addSpacing(8)
+        self.health = HealthPanel(on_console or (lambda f: None), on_logs or (lambda f: None),
+                                  on_copy or (lambda: None))
+        lay.addWidget(self.health)
         self.canvas = _OverviewCanvas(self)
-        self.setWidget(self.canvas)
+        lay.addWidget(self.canvas)
+        lay.addStretch(1)
+        self.page = page
+        self.setWidget(page)
         self.data = None
 
     def show_data(self, data):
         self.data = data
+        self.title.setText(f"Vue d'ensemble — {data['ns']}")
+        self.sub.setText(f"{data['cluster']} · {data['flavor']} · données lues à {data['time']}")
+        contacts = data.get("contacts") or []
+        self.contacts.setText("Qui contacter ?  " + "  ·  ".join(f"{k} : {v}" for k, v in contacts))
+        self.contacts.setVisible(bool(contacts))
+        self.health.show_findings(data.get("health", []))
         self.canvas.relayout()
 
     def draw(self, d, W):
         data = self.data
         if not data:
             return 100
-        pad, gap = 20, 16
-        y = pad
-        d.text(pad, y, f"Vue d'ensemble — {data['ns']}", VIZ["ink"], "h1")
-        d.text(pad, y + 32, f"{data['cluster']} · {data['flavor']} · actualisé à {data['time']}", VIZ["ink2"], "small")
-        y += 62
+        pad, gap = 0, 16
+        y = 14
         pods = data["pods"]
         counts = {"good": 0, "warning": 0, "critical": 0, "neutral": 0}
         restarts = 0
@@ -3793,7 +5933,7 @@ class LogHighlighter(QSyntaxHighlighter):
 class LogsTab(QWidget):
     MAX_LINES = 200000
 
-    def __init__(self, app, kube, ns, pod_obj, container=None):
+    def __init__(self, app, kube, ns, pod_obj, container=None, previous=False):
         super().__init__()
         self.app, self.kube, self.ns = app, kube, ns
         self.pod = pod_obj["metadata"]["name"]
@@ -3826,6 +5966,7 @@ class LogsTab(QWidget):
         self.wrap = om.addAction("Retour à la ligne")
         for a in (self.ts, self.prev, self.wrap):
             a.setCheckable(True)
+        self.prev.setChecked(bool(previous))           # « Logs du plantage » : le conteneur d'avant l'arrêt
         style_menu(om)
         opts.setMenu(om)
         bl.addWidget(opts)
@@ -4155,6 +6296,71 @@ def _hint(text):
     lab.setObjectName("hint")
     lab.setWordWrap(True)
     return lab
+
+
+class LinkDialog(QDialog):
+    """Nom, adresse et type d'un lien (type reconnu tout seul d'après l'adresse, modifiable)."""
+
+    def __init__(self, parent, title, link=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(520)
+        link = link or {}
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name = QLineEdit(link.get("name", ""))
+        self.name.setPlaceholderText("ex. : Pipeline de livraison (facultatif)")
+        self.url = QLineEdit(link.get("url", ""))
+        self.url.setPlaceholderText("https://…")
+        self.kind = QComboBox()
+        self.kind.addItem("Automatique (d'après l'adresse)", "")
+        for key, label, icon, _w in LINK_TYPES:
+            self.kind.addItem(Icons.get(icon), label, key)
+        i = self.kind.findData(link.get("type", ""))
+        self.kind.setCurrentIndex(max(0, i))
+        self.detected = QLabel("")
+        self.detected.setObjectName("ovSub")
+        self.error = QLabel("")
+        self.error.setStyleSheet("color: #A4262C;")
+        self.error.setWordWrap(True)
+        form.addRow("Nom :", self.name)
+        form.addRow("Adresse :", self.url)
+        form.addRow("Type :", self.kind)
+        form.addRow("", self.detected)
+        lay.addLayout(form)
+        lay.addWidget(self.error)
+        note = QLabel("Le lien s'ouvre dans ton navigateur, avec ta connexion habituelle. Pas de jeton ni de mot de "
+                      "passe dans l'adresse.")
+        note.setObjectName("ovSub")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.url.textChanged.connect(lambda _t: self._update())
+        self.kind.currentIndexChanged.connect(lambda _i: self._update())
+        self._update()
+
+    def _update(self):
+        kind = self.kind.currentData() or detect_link_type(self.url.text())
+        self.detected.setText(f"Icône : {LINK_TYPE[kind][0]}" + ("" if self.kind.currentData() else " (reconnu)"))
+
+    def value(self):
+        return {"name": " ".join(self.name.text().split())[:60], "url": self.url.text().strip(),
+                "type": self.kind.currentData() or ""}
+
+    def _ok(self):
+        err = check_link(self.url.text())
+        if err:
+            self.error.setText(err)
+            return
+        self.accept()
+
+    @classmethod
+    def ask(cls, parent, title, link=None):
+        dlg = cls(parent, title, link)
+        return dlg.value() if dlg.exec() == QDialog.DialogCode.Accepted else None
 
 
 def split_namespaces(text):
@@ -4518,6 +6724,7 @@ class PaaSWindow(QMainWindow):
         self.act_private = A("Utiliser le point d'accès privé du cluster", self.toggle_private, (), checkable=True)
         self.act_reconnect = A("Reconnecter le cluster", self.reconnect)
         self.act_copy_cli = A("Copier la commande de connexion (CLI)", self.copy_cli, (), "copy")
+        self.act_copy_oc = A("Copier la commande oc de cette vue", self.copy_oc, ["Ctrl+Shift+C"], "copy")
         self.act_shortcuts = A("Raccourcis clavier", self.show_shortcuts)
         self.act_demo = A("Mode démonstration", self.toggle_demo, (), checkable=True)
         self.act_lock = A("Verrou réseau et destinations autorisées…", self.show_lock)
@@ -4548,7 +6755,7 @@ class PaaSWindow(QMainWindow):
         menu("Cluster", [self.act_logs, self.act_yaml, None, self.act_console, self.act_console_yaml,
                          self.act_terminal, self.act_cluster_console, self.act_portal, None,
                          self.act_private, self.act_reconnect,
-                         self.act_copy_cli])
+                         self.act_copy_cli, self.act_copy_oc])
         menu("Aide", [self.act_shortcuts, None, self.act_demo, None, self.act_lock, self.act_about])
 
     def _build_commandbar(self):
@@ -4654,6 +6861,10 @@ class PaaSWindow(QMainWindow):
         self.nav.setMinimumWidth(180)
         self.nav.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.nav.customContextMenuRequested.connect(self._nav_menu)
+        self.nav.setDragEnabled(True)                  # glisser un favori ou un namespace sur un dossier
+        self.nav.setAcceptDrops(True)
+        self.nav.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.nav.viewport().installEventFilter(self)
         self.nav.itemExpanded.connect(lambda it: self._expand(it.data(0, Qt.ItemDataRole.UserRole)))
         self.nav.currentItemChanged.connect(self._nav_current)
         self.nav.itemClicked.connect(self._nav_clicked)
@@ -4701,6 +6912,11 @@ class PaaSWindow(QMainWindow):
         self.stack.setObjectName("page")
         self.listview = ListView()
         self.listview.selection_changed.connect(self._selection_changed)
+        self._count_timer = QTimer(self)               # « Tous les objets » : compter ce qui défile à l'écran
+        self._count_timer.setSingleShot(True)
+        self._count_timer.setInterval(300)
+        self._count_timer.timeout.connect(self._count_visible)
+        self.listview.view_moved.connect(self._count_timer.start)
         self.listview.activated.connect(self._list_open)
         self.listview.menu_requested.connect(self._list_menu)
         self.listview.counts_changed.connect(self.update_status_counts)
@@ -4709,13 +6925,26 @@ class PaaSWindow(QMainWindow):
         up.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         up.triggered.connect(self.go_up)
         self.listview.tree.addAction(up)
-        self.overview = OverviewView(self.open_helm_tab)
+        self.overview = OverviewView(self.open_helm_tab, on_console=self._health_console,
+                                     on_logs=self._health_logs, on_copy=self.copy_health)
         self.topology = TopologyView(self.open_yaml_by_kind)
+        self.review = ReviewView(self._health_console, self._review_rule)
+        self.greenops = GreenOpsView(self.copy_terraform)
+        self.changes = ChangesView(self._change_console, self.take_snapshot, self.compare_snapshot,
+                                   self.delete_snapshot)
         self.message = QWidget()
         self.message.setObjectName("page")
-        for w in (self.listview, self.overview, self.topology, self.message):
+        for w in (self.listview, self.overview, self.topology, self.review, self.changes, self.greenops,
+                  self.message):
             self.stack.addWidget(w)
-        self.tabs.addTab(self.stack, Icons.get("folder"), "Explorateur")
+        self.links_bar = LinksBar(self.open_user_link)
+        explorer = QWidget()
+        ev = QVBoxLayout(explorer)
+        ev.setContentsMargins(0, 0, 0, 0)
+        ev.setSpacing(0)
+        ev.addWidget(self.links_bar)
+        ev.addWidget(self.stack, 1)
+        self.tabs.addTab(explorer, Icons.get("folder"), "Explorateur")
         for side in (QTabBar.ButtonPosition.LeftSide, QTabBar.ButtonPosition.RightSide):
             self.tabs.tabBar().setTabButton(0, side, None)
         self.split.addWidget(self.tabs)
@@ -4736,14 +6965,19 @@ class PaaSWindow(QMainWindow):
         self.st_msg = QLabel("")
         sb.addWidget(self.st_count)
         sb.addWidget(self.st_msg, 1)
-        self.st_demo = QLabel("MODE DÉMO")
-        self.st_demo.setObjectName("badgeDemo")
-        self.st_demo.hide()
         self.st_conn = QLabel("Non connecté")
+        self.st_req = QLabel("")
+        self.st_req.setToolTip(f"Requêtes envoyées à ce cluster dans la dernière minute. Limite de l'outil : "
+                               f"{RATE_PER_S} par seconde (pointes à {RATE_BURST}), {MAX_PARALLEL} à la fois, "
+                               "rien en tâche de fond.")
         self.st_ver = QLabel(f"v{VERSION}")
         self.st_ver.setToolTip(version_details())
-        for w in (self.st_demo, self.st_conn, self.st_ver):
+        for w in (self.st_conn, self.st_req, self.st_ver):
             sb.addPermanentWidget(w)
+        self._req_timer = QTimer(self)                 # simple relecture du compteur : aucune requête réseau
+        self._req_timer.setInterval(2000)
+        self._req_timer.timeout.connect(self._update_req_counter)
+        self._req_timer.start()
 
     def _restore_geometry(self):
         geo = self.config.settings.get("windowGeometry") or ""
@@ -4805,6 +7039,8 @@ class PaaSWindow(QMainWindow):
             if index is None:
                 self.nav.addTopLevelItem(it)
             else:
+                if index == 0 and iid != "FAVS" and "FAVS" in self.nav_items:
+                    index = 1                          # les favoris restent tout en haut
                 self.nav.insertTopLevelItem(index, it)
         else:
             parent.addChild(it)
@@ -4868,6 +7104,12 @@ class PaaSWindow(QMainWindow):
 
     def _nav_clicked(self, item, _col):
         if self._syncing:
+            return
+        iid = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+        if iid.startswith("LNK" + SEP):              # lien d'un dossier : ouvert dans le navigateur
+            ln = self._link_from_iid(iid)
+            if ln:
+                self.open_user_link(ln)
             return
         loc = self._loc_from_iid(item.data(0, Qt.ItemDataRole.UserRole) or "")
         if loc and loc != self.loc:
@@ -4977,6 +7219,14 @@ class PaaSWindow(QMainWindow):
         self.config.data["accounts"] = [a for a in self.config.accounts if a["name"] not in (meta["name"], old_name)]
         self.config.data["accounts"].append(meta)
         self.account_meta.pop(old_name, None)
+        if old_name and old_name != meta["name"]:          # les favoris suivent la connexion renommée
+            for f in self.config.data.get("favorites", []):
+                if f.get("acc") == old_name:
+                    f["acc"] = meta["name"]
+        if meta.get("kind") == "cluster":
+            for f in self.config.data.get("favorites", []):
+                if f.get("acc") == meta["name"]:
+                    f["server"] = meta.get("server", "")
         self._save()
         self._register_account(meta)
         if self._is_direct(meta):
@@ -5062,16 +7312,14 @@ class PaaSWindow(QMainWindow):
         iid = f"A{SEP}{DEMO_NAME}"
         if on:
             self.accounts[DEMO_NAME] = DemoAccount()
-            if iid not in self.nav_items:
-                self._nav_add(None, iid, f"{DEMO_NAME} (données simulées)", "account", index=0,
-                              placeholder="Chargement…", color="#A4239A")
-            self.st_demo.show()
+            if iid not in self.nav_items:          # discrète : en bas de l'arbre, en gris
+                self._nav_add(None, iid, f"{DEMO_NAME} (données simulées)", "account",
+                              placeholder="Chargement…", color=C["text2"])
             self.nav_items[iid].setExpanded(True)
             self.navigate({"view": "account", "acc": DEMO_NAME})
             self.flash("Mode démonstration : données simulées, aucune connexion.")
         else:
             self._forget_account(DEMO_NAME)
-            self.st_demo.hide()
             for i in reversed(range(1, self.tabs.count())):
                 if getattr(self.tabs.widget(i), "demo_tab", False):
                     self.close_tab(i)
@@ -5092,8 +7340,11 @@ class PaaSWindow(QMainWindow):
             return f"RV{SEP}{acc}{SEP}{cid}{SEP}{loc['res']['key']}"
         if v == "list":
             return f"V{SEP}{acc}{SEP}{cid}{SEP}{ns}{SEP}{loc['res']['key']}"
-        if v in ("overview", "topology", "helm", "all"):
+        if v in ("overview", "topology", "helm", "all", "review", "changes", "greenops"):
             return f"V{SEP}{acc}{SEP}{cid}{SEP}{ns}{SEP}{v}"
+        if v == "folder":
+            names = [d["name"] for d in self.config.data.get("folders", [])]
+            return f"FOLD{SEP}{names.index(loc['folder'])}" if loc.get("folder") in names else None
         return None
 
     def _loc_from_iid(self, iid):
@@ -5104,6 +7355,9 @@ class PaaSWindow(QMainWindow):
         if t == "FAV" and len(p) == 2 and p[1].isdigit():
             favs = self.config.data.get("favorites", [])
             return self._fav_loc(favs[int(p[1])]) if int(p[1]) < len(favs) else None
+        if t == "FOLD" and len(p) == 2 and p[1].isdigit():
+            folders = self.config.data.get("folders", [])
+            return {"view": "folder", "folder": folders[int(p[1])]["name"]} if int(p[1]) < len(folders) else None
         if t == "A" and len(p) == 2:
             return {"view": "account", "acc": p[1]}
         if t == "C" and len(p) == 3:
@@ -5115,7 +7369,7 @@ class PaaSWindow(QMainWindow):
         if t == "N" and len(p) == 4:
             return {"view": "overview", "acc": p[1], "cid": p[2], "ns": p[3]}
         if t == "V" and len(p) == 5:
-            if p[4] in ("overview", "topology", "helm", "all"):
+            if p[4] in ("overview", "topology", "helm", "all", "review", "changes", "greenops"):
                 return {"view": p[4], "acc": p[1], "cid": p[2], "ns": p[3]}
             if p[4] in CATALOG_BY_KEY:
                 return {"view": "list", "acc": p[1], "cid": p[2], "ns": p[3], "res": CATALOG_BY_KEY[p[4]]}
@@ -5193,6 +7447,15 @@ class PaaSWindow(QMainWindow):
 
     def refresh(self):
         loc = self.loc
+        kube = self.kubes.get((loc.get("acc"), loc.get("cid")))
+        if kube is not None:                           # « Actualiser » relit vraiment le cluster
+            kube.forget(loc.get("ns"))
+        if loc.get("view") == "folder":
+            favs = self.config.data.get("favorites", [])
+            for i in self._fav_members(loc.get("folder")):
+                k = self.kubes.get((favs[i].get("acc"), favs[i].get("cid")))
+                if k is not None and favs[i].get("ns"):
+                    k.forget(favs[i]["ns"])
         if loc.get("cid") and loc["view"] == "cluster":
             self.namespaces.pop((loc["acc"], loc["cid"]), None)
         if loc["view"] == "account":
@@ -5220,8 +7483,11 @@ class PaaSWindow(QMainWindow):
         v = loc.get("view")
         if v == "list":
             return loc["res"]["label"]
+        if v == "folder":
+            return loc.get("folder", "")
         return {"overview": "Vue d'ensemble", "topology": "Topologie", "helm": "Charts Helm",
-                "all": "Tous les objets", "clusterres": "Ressources du cluster"}.get(v, "")
+                "all": "Tous les objets", "clusterres": "Ressources du cluster", "review": "Revue avant mise en prod",
+                "changes": "Changements", "greenops": "GreenOps"}.get(v, "")
 
     def _render_crumbs(self):
         drop_layout_items(self.crumb_lay)
@@ -5252,6 +7518,7 @@ class PaaSWindow(QMainWindow):
             self.crumb_lay.addWidget(b)
         self.crumb_lay.addStretch(1)
         what = {"list": label, "topology": "la topologie", "account": "les clusters", "cluster": "les namespaces",
+                "folder": "le dossier", "review": "la revue", "changes": "les changements", "greenops": "GreenOps",
                 "all": "les types", "home": "les connexions", "helm": "les charts", "clusterres": "les ressources"}.get(
             loc["view"], "")
         self.search.setPlaceholderText(f"Rechercher dans {what}" if what else "Rechercher")
@@ -5281,19 +7548,26 @@ class PaaSWindow(QMainWindow):
             self.act_private.setChecked(bool(self.config.cluster_pref(loc["cid"]).get("private", False)))
             self.act_private.blockSignals(False)
         elif loc.get("acc"):
-            self.st_conn.setText(f"Compte : {loc['acc']}")
+            self.st_conn.setText(f"Compte : {loc['acc']}" + (" (données simulées)" if loc["acc"] == DEMO_NAME else ""))
         else:
             self.st_conn.setText("Non connecté")
         cl = self.clusters.get((loc.get("acc"), loc.get("cid")), {})
         self.act_private.setEnabled(bool(cl.get("private")) and loc.get("acc") != DEMO_NAME)
         self.act_reconnect.setEnabled(bool(loc.get("cid")))
         self.act_copy_cli.setEnabled(bool(loc.get("cid")))
+        self.act_copy_oc.setEnabled(bool(loc.get("cid")))
 
 
+
+    def _update_req_counter(self):
+        kube = self.kubes.get((self.loc.get("acc"), self.loc.get("cid")))
+        n = kube.requests_last_minute() if kube is not None else None
+        self.st_req.setText("" if n is None else f"{n} requête{'s' if n > 1 else ''}/min")
 
     # ------------------------------------------------------------------ pages
     def _show(self, widget):
         self.stack.setCurrentWidget(widget)
+        self._update_links_bar()
         self.tabs.setCurrentIndex(0)
         self.update_status_counts()
 
@@ -5566,6 +7840,9 @@ class PaaSWindow(QMainWindow):
                 r = CATALOG_BY_KEY[k]
                 self._nav_add(giid, base + k, r["label"], r["icon"])
         self._nav_add(niid, base + "events", "Événements", "event")
+        self._nav_add(niid, base + "changes", "Changements", "history")
+        self._nav_add(niid, base + "review", "Revue avant mise en prod", "review")
+        self._nav_add(niid, base + "greenops", "GreenOps", "green")
         self._nav_add(niid, base + "all", "Tous les objets", "all")
 
     def toggle_system(self, on):
@@ -5643,8 +7920,7 @@ class PaaSWindow(QMainWindow):
                                    "le compte IBM Cloud entier. Pour essayer sans rien connecter : Aide › Mode "
                                    "démonstration.",
                                    "welcome", [("Nouvelle connexion à un cluster…", self.add_connection),
-                                               ("Ajouter un compte IBM Cloud…", self.add_account),
-                                               ("Essayer le mode démonstration", lambda: self.act_demo.setChecked(True))])
+                                               ("Ajouter un compte IBM Cloud…", self.add_account)])
             return
         if v == "account":
             acc = loc["acc"]
@@ -5679,6 +7955,9 @@ class PaaSWindow(QMainWindow):
                                        ("Point d'accès privé", c["private"] or "—")]})
             self.listview.set_rows(rows, "Aucun cluster Kubernetes ou OpenShift dans ce compte.")
             self._show(self.listview)
+            return
+        if v == "folder":
+            self._load_folder(seq, loc)
             return
         key = (loc["acc"], loc["cid"])
         if key not in self.kubes:
@@ -5725,6 +8004,12 @@ class PaaSWindow(QMainWindow):
             self._load_helm(seq, kube, loc)
         elif v == "all":
             self._load_all(seq, kube, loc)
+        elif v == "review":
+            self._load_review(seq, kube, loc)
+        elif v == "changes":
+            self._load_changes(seq, kube, loc)
+        elif v == "greenops":
+            self._load_greenops(seq, kube, loc)
 
     def _reopen_account(self, name):
         """Nouvelle session IBM Cloud (nouveau code) pour ce compte."""
@@ -5780,7 +8065,7 @@ class PaaSWindow(QMainWindow):
         self.bg(lambda: kube.list(res, ns), ok, err)
 
     @staticmethod
-    def _parallel_lists(kube, keys, ns):
+    def _parallel_lists(kube, keys, ns, failed=None):
         out, lock, todo = {}, threading.Lock(), list(keys)
 
         def worker():
@@ -5793,9 +8078,11 @@ class PaaSWindow(QMainWindow):
                     items = kube.list(CATALOG_BY_KEY[k], ns)
                 except KubeError:
                     items = []
+                    if failed is not None:
+                        failed.add(k)
                 with lock:
                     out[k] = items
-        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(8, len(keys)))]
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(MAX_PARALLEL, len(keys)))]
         for t in threads:
             t.start()
         for t in threads:
@@ -5810,15 +8097,30 @@ class PaaSWindow(QMainWindow):
             out = {"ns": ns, "cluster": cl.get("name", ""),
                    "flavor": "OpenShift" if cl.get("type") == "openshift" else "Kubernetes",
                    "time": time.strftime("%H:%M:%S")}
-            keys = [k for g in NAV_GROUPS for k in g[2]] + ["events"]
+            keys = [k for g in NAV_GROUPS for k in g[2]] + ["events", "endpoints"]
             keys = [k for k in keys if not (k in OPENSHIFT_ONLY and cl.get("type") != "openshift")]
-            lists = self._parallel_lists(kube, keys, ns)
+            failed = set()
+            lists = self._parallel_lists(kube, keys, ns, failed)
             out.update(pods=lists.get("pods", []), deployments=lists.get("deployments", []),
                        statefulsets=lists.get("statefulsets", []), services=lists.get("services", []),
                        routes=lists.get("routes", []) + lists.get("ingresses", []))
-            out["helm"] = helm_releases(lists.get("secrets", []))
-            out["counts"] = {CATALOG_BY_KEY[k]["label"]: len(v) for k, v in lists.items()}
+            has_helm = any(s.get("type") == "helm.sh/release.v1" for s in lists.get("secrets", []))
+            out["helm"] = helm_releases(kube.list(CATALOG_BY_KEY["secrets"], ns, "owner=helm")) if has_helm else []
+            out["counts"] = {CATALOG_BY_KEY[k]["label"]: len(v) for k, v in lists.items() if k != "endpoints"}
+            stamps = [s for s in (kube.fetched_at(CATALOG_BY_KEY[k], ns) for k in lists) if s]
+            if stamps:                                 # heure réelle de lecture (listes gardées 30 s au plus)
+                out["time"] = time.strftime("%H:%M:%S", time.localtime(min(stamps)))
             out["metrics"] = kube.pod_metrics(ns)
+            try:
+                out["contacts"] = contacts_from(kube.project_info(ns))
+            except KubeError:
+                out["contacts"] = []
+            out["health"] = health_findings({
+                "pods": out["pods"], "deployments": out["deployments"], "statefulsets": out["statefulsets"],
+                "jobs": lists.get("jobs", []), "events": lists.get("events", []),
+                "quotas": lists.get("resourcequotas", []), "services": out["services"],
+                "endpoints": None if "endpoints" in failed else lists.get("endpoints", []),
+                "routes": lists.get("routes", []), "metrics": out["metrics"]})
             return out
 
         def ok(data):
@@ -5829,6 +8131,179 @@ class PaaSWindow(QMainWindow):
         def err(e):
             self._load_error(seq, "Vue d'ensemble indisponible", e)
         self.bg(work, ok, err)
+
+    def _review_rule(self, rule, on):
+        self.config.data.setdefault("reviewRules", {})[rule] = bool(on)
+        self._save()
+
+    def _load_review(self, seq, kube, loc):
+        ns = loc["ns"]
+        cl = self.clusters.get((loc["acc"], loc["cid"]), {})
+        env = self.env_for(loc["acc"], loc["cid"], ns)
+
+        def work():
+            keys = ["deployments", "statefulsets", "daemonsets", "deploymentconfigs", "hpa", "services", "endpoints"]
+            keys = [k for k in keys if not (k in OPENSHIFT_ONLY and cl.get("type") != "openshift")]
+            failed = set()
+            lists = self._parallel_lists(kube, keys, ns, failed)
+            if "endpoints" in failed:
+                lists["endpoints"] = None
+            return review_findings(lists, env)
+
+        def ok(findings):
+            if seq != self._load_seq:
+                return
+            self.review.show_data(ns, env, findings, self.config.data.get("reviewRules", {}))
+            self._show(self.review)
+        self.bg(work, ok, lambda e: self._load_error(seq, "Revue impossible", e))
+
+    def _load_greenops(self, seq, kube, loc):
+        ns = loc["ns"]
+        cl = self.clusters.get((loc["acc"], loc["cid"]), {})
+
+        def work():
+            keys = ["deployments", "statefulsets", "deploymentconfigs", "daemonsets", "cronjobs", "hpa", "pvc",
+                    "resourcequotas", "pods"]
+            keys = [k for k in keys if not (k in OPENSHIFT_ONLY and cl.get("type") != "openshift")]
+            failed = set()
+            lists = self._parallel_lists(kube, keys, ns, failed)
+            data = dict(lists, quotas=None if "resourcequotas" in failed else lists.get("resourcequotas", []),
+                        hpa=None if "hpa" in failed else lists.get("hpa", []), metrics=kube.pod_metrics(ns))
+            return greenops_report(data)
+
+        def ok(report):
+            if seq != self._load_seq:
+                return
+            self.greenops.show_data(ns, report)
+            self._show(self.greenops)
+        self.bg(work, ok, lambda e: self._load_error(seq, "GreenOps impossible", e))
+
+    def copy_terraform(self):
+        rep_ = self.greenops.report
+        if not rep_:
+            return
+        cl = self.clusters.get((self.loc.get("acc"), self.loc.get("cid")), {})
+        QApplication.clipboard().setText(greenops_terraform(rep_, self.loc.get("ns", ""), cl.get("name", "")))
+        self.flash("Texte copié : colle-le dans la demande de modification Terraform.")
+
+    def _load_changes(self, seq, kube, loc):
+        ns = loc["ns"]
+
+        def work():
+            lists = self._parallel_lists(kube, ["replicasets", "configmaps", "pods", "events"], ns)
+            try:
+                lists["helm_meta"] = kube.list_meta(CATALOG_BY_KEY["secrets"], ns, "owner=helm")
+            except KubeError:
+                lists["helm_meta"] = []
+            return change_timeline(lists)
+
+        def ok(timeline):
+            if seq != self._load_seq:
+                return
+            self.changes.show_data(ns, timeline, self._photos(loc))
+            self._show(self.changes)
+        self.bg(work, ok, lambda e: self._load_error(seq, "Chronologie impossible", e))
+
+    def _change_console(self, e):
+        if e.get("kind") == "Release":
+            base = self._console_base()
+            if base:
+                self.open_url(console_link(base, "helm", self.loc.get("ns"), name=e["name"]))
+            return
+        self._health_console(e)
+
+    # ---- photos d'un namespace (enregistrées sur ce Mac, jamais de valeur de secret)
+    def _photo_dir(self):
+        return os.path.join(self.config.dir, "photos")
+
+    @staticmethod
+    def _safe(s):
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", str(s or ""))[:60]
+
+    def _photos(self, loc):
+        prefix = f"{self._safe(loc['acc'])}__{self._safe(loc['cid'])}__{self._safe(loc['ns'])}__"
+        try:
+            files = sorted((f for f in os.listdir(self._photo_dir()) if f.startswith(prefix) and f.endswith(".json")),
+                           reverse=True)
+        except OSError:
+            return []
+        out = []
+        for f in files:
+            stamp = f[len(prefix):-5]
+            try:
+                label = time.strftime("photo du %d/%m/%Y à %H:%M", time.strptime(stamp, "%Y%m%d-%H%M%S"))
+            except ValueError:
+                label = f
+            out.append((os.path.join(self._photo_dir(), f), label))
+        return out
+
+    def _snapshot_now(self, kube, loc, fresh=False):
+        cl = self.clusters.get((loc["acc"], loc["cid"]), {})
+        keys = [k for k in SNAPSHOT_KEYS if not (k in OPENSHIFT_ONLY and cl.get("type") != "openshift")]
+        if fresh:
+            kube.forget(loc["ns"])
+        failed = set()
+        lists = self._parallel_lists(kube, keys, loc["ns"], failed)
+        return {k: {o["metadata"]["name"]: snapshot_object(o) for o in v} for k, v in lists.items()
+                if k not in failed}
+
+    def take_snapshot(self):
+        loc, kube = dict(self.loc), self._kube()
+        if kube is None or not loc.get("ns"):
+            return
+        cl = self.clusters.get((loc["acc"], loc["cid"]), {})
+
+        def work():
+            objs = self._snapshot_now(kube, loc, fresh=True)
+            os.makedirs(self._photo_dir(), exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            path = os.path.join(self._photo_dir(), f"{self._safe(loc['acc'])}__{self._safe(loc['cid'])}__"
+                                                   f"{self._safe(loc['ns'])}__{stamp}.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"acc": loc["acc"], "cid": loc["cid"], "ns": loc["ns"], "cluster": cl.get("name", ""),
+                           "taken": time.strftime("%d/%m/%Y à %H:%M"), "app": f"{APP_NAME} {VERSION}",
+                           "objects": objs}, fh, ensure_ascii=False, indent=1)
+            return sum(len(v) for v in objs.values())
+
+        def ok(n):
+            self.flash(f"Photo enregistrée : {n} objets (sans aucune valeur de secret).", 6000)
+            if self.loc == loc and self.stack.currentWidget() is self.changes:
+                self.changes.set_photos(self._photos(loc))
+        self.bg(work, ok, lambda e: QMessageBox.warning(self, APP_NAME, f"Photo impossible :\n\n{e}"))
+
+    def delete_snapshot(self, path, label=""):
+        folder = os.path.realpath(self._photo_dir())
+        if not path or not os.path.realpath(path).startswith(folder + os.sep) or not path.endswith(".json"):
+            return
+        if not confirm(self, "Supprimer la photo", f"Supprimer la {label or 'photo'} ?\n\nLe fichier est effacé de "
+                       "ce Mac ; les autres photos sont gardées.", "Supprimer"):
+            return
+        try:
+            os.remove(path)
+        except OSError as exc:
+            QMessageBox.warning(self, APP_NAME, f"Suppression impossible :\n\n{exc}")
+            return
+        self.flash("Photo supprimée.")
+        if self.stack.currentWidget() is self.changes and self.loc.get("ns"):
+            self.changes.set_photos(self._photos(self.loc))
+
+    def compare_snapshot(self, path):
+        loc, kube = dict(self.loc), self._kube()
+        if kube is None or not path:
+            return
+        cl = self.clusters.get((loc["acc"], loc["cid"]), {})
+
+        def work():
+            with open(path, encoding="utf-8") as fh:
+                old = json.load(fh)
+            new = self._snapshot_now(kube, loc, fresh=True)
+            return compare_report(compare_snapshots(old.get("objects", {}), new), loc["ns"], old.get("taken", "?"),
+                                  cl.get("name", ""))
+
+        def ok(report):
+            tab = TextTab(self, report, f"comparaison_{loc['ns']}.txt", yaml_highlight=False)
+            self._add_tab(tab, f"Comparaison · {loc['ns']}", "history")
+        self.bg(work, ok, lambda e: QMessageBox.warning(self, APP_NAME, f"Comparaison impossible :\n\n{e}"))
 
     def _load_topology(self, seq, kube, loc):
         ns = loc["ns"]
@@ -5908,32 +8383,63 @@ class PaaSWindow(QMainWindow):
         self.bg(kube.discovery, ok, err)
 
     def _count_all(self, seq, kube, ns, rows):
+        """Compte les objets des types affichés à l'écran seulement (puis au fil du défilement), une petite
+        requête par type (« limit=1 »), 2 à la fois, en passant par le limiteur. Les listes déjà lues : sans requête."""
         relay = _Relay()
         self._relays = [r for r in self._relays if r is not None][-3:] + [relay]
         relay.done.connect(lambda row, n: self._set_count(seq, row, n), Qt.ConnectionType.QueuedConnection)
-        lock = threading.Lock()
-        pending = list(rows)
+        st = {"seq": seq, "kube": kube, "ns": ns, "relay": relay, "rows": {r["id"]: r for r in rows},
+              "queue": [], "done": set(), "workers": 0, "lock": threading.Lock()}
+        self._counting = st
+        for r in rows:
+            n = kube.cached_len(r["goto_res"], ns)
+            if n is not None:
+                st["done"].add(r["id"])
+                self._set_count(seq, r, n)
+        QTimer.singleShot(150, self._count_visible)
+
+    def _count_visible(self):
+        st = getattr(self, "_counting", None)
+        if not st or st["seq"] != self._load_seq or self.stack.currentWidget() is not self.listview:
+            return
+        with st["lock"]:
+            for rid in self.listview.visible_ids():
+                if rid in st["rows"] and rid not in st["done"]:
+                    st["done"].add(rid)
+                    st["queue"].append(st["rows"][rid])
+            start = max(0, min(2 - st["workers"], len(st["queue"])))
+            st["workers"] += start
 
         def worker():
             while True:
-                with lock:
-                    if not pending or seq != self._load_seq:
+                with st["lock"]:
+                    if not st["queue"] or st["seq"] != self._load_seq:
+                        st["workers"] -= 1
                         return
-                    row = pending.pop()
+                    row = st["queue"].pop(0)
                 try:
-                    n = len(kube.list(row["goto_res"], ns))
+                    n = st["kube"].count(row["goto_res"], st["ns"])
+                except KubeError as exc:
+                    n = -1
+                    if exc.status in (401, 429):           # session finie ou cluster saturé : on arrête là
+                        with st["lock"]:
+                            st["queue"].clear()
                 except Exception:  # noqa: BLE001
                     n = -1
-                relay.done.emit(row, n)
-        for _ in range(6):
+                st["relay"].done.emit(row, n)
+        for _ in range(start):
             threading.Thread(target=worker, daemon=True).start()
 
     def _set_count(self, seq, row, n):
         if seq != self._load_seq:
             return
-        row["values"][2] = n if n >= 0 else "refusé"
-        row["sort"][2] = n
-        row["level"] = "off" if n == 0 else ("warn" if n < 0 else "ok")
+        if isinstance(n, str):                          # « 500+ » : le cluster n'a pas donné le total
+            num = int(n.rstrip("+") or 0)
+            row["values"][2], row["sort"][2], row["level"] = n, num, "ok"
+        else:
+            row["values"][2] = n if n >= 0 else "refusé"
+            row["sort"][2] = n
+            row["level"] = "off" if n == 0 else ("warn" if n < 0 else "ok")
         self.listview.update_row(row)
 
     # ------------------------------------------------------------------ interaction
@@ -5944,6 +8450,13 @@ class PaaSWindow(QMainWindow):
             self.listview.set_filter(txt)
         elif w is self.topology:
             self.topology.set_filter(txt)
+        elif w is self.review:
+            self.review.list.set_filter(txt)
+        elif w is self.changes:
+            self.changes.list.set_filter(txt)
+        elif w is self.greenops:
+            self.greenops.dims.set_filter(txt)
+            self.greenops.loads.set_filter(txt)
         self.update_status_counts()
 
     def focus_search(self):
@@ -5952,7 +8465,7 @@ class PaaSWindow(QMainWindow):
             tab.search.setFocus()
             tab.search.selectAll()
             return
-        if isinstance(tab, LogsTab):
+        if isinstance(tab, (LogsTab, MergedLogsTab)):
             tab.filter.setFocus()
             tab.filter.selectAll()
             return
@@ -5983,7 +8496,8 @@ class PaaSWindow(QMainWindow):
         in_cluster = bool(loc.get("cid"))
         states = {
             self.act_terminal: one and kinds == {"Pod"},
-            self.act_logs: one and kinds == {"Pod"},
+            self.act_logs: one and bool(kinds & {"Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet",
+                                                 "DeploymentConfig", "Job"}),
             self.act_yaml: one,
             self.act_console: in_cluster,
             self.act_console_yaml: one,
@@ -6012,6 +8526,13 @@ class PaaSWindow(QMainWindow):
             return
         r = sel[0]
         loc = self.loc
+        if loc["view"] == "folder":
+            if r.get("loc"):
+                self.navigate(r["loc"])
+            return
+        if r.get("goto_loc"):
+            self.navigate(r["goto_loc"])
+            return
         if loc["view"] == "home":
             if self._is_direct(self.account_meta.get(r["id"])):
                 self.navigate({"view": "cluster", "acc": r["id"], "cid": DirectAccount.CID})
@@ -6059,6 +8580,9 @@ class PaaSWindow(QMainWindow):
                         sub2.addAction(c, lambda c=c: self.open_logs(obj, c))
                 else:
                     m.addAction(self.act_logs)
+            elif one and kinds & {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "DeploymentConfig", "Job"}:
+                m.addAction(Glyphs.get("logs"), f"Logs de tous les pods ({MergedLogsTab.MAX_PODS} au plus)",
+                            lambda: self.open_merged_logs(objs[0]["obj"]))
             if one:
                 m.addAction(self.act_yaml)
             m.addSeparator()
@@ -6074,6 +8598,7 @@ class PaaSWindow(QMainWindow):
             m.addSeparator()
             m.addAction(Glyphs.get("copy"), "Copier le nom",
                         lambda: self._copy("\n".join(r["obj"]["metadata"]["name"] for r in objs)))
+            m.addAction(self.act_copy_oc)
             if self.loc["view"] == "cluster" and one:
                 ns = objs[0]["obj"]["metadata"]["name"]
                 loc_ns = {"view": "overview", "acc": self.loc["acc"], "cid": self.loc["cid"], "ns": ns}
@@ -6094,7 +8619,6 @@ class PaaSWindow(QMainWindow):
         m = QMenu(self)
         if it is None:
             m.addAction(self.act_add)
-            m.addAction(self.act_demo)
             popup(m, gpos)
             return
         iid = it.data(0, Qt.ItemDataRole.UserRole) or ""
@@ -6102,14 +8626,41 @@ class PaaSWindow(QMainWindow):
         kind = str(iid).split(SEP)[0]
         if loc:
             m.addAction("Ouvrir", lambda: self.navigate(loc))
+        if kind == "FAVS":
+            m.addAction(Glyphs.get("folder"), "Nouveau dossier d'application…", lambda: self.new_folder())
+        if kind == "LNK":
+            k, j = (int(x) for x in str(iid).split(SEP)[1:3])
+            ln = self._link_from_iid(iid)
+            m.addAction(Glyphs.get("external"), "Ouvrir dans le navigateur", lambda: self.open_user_link(ln))
+            m.addAction(Glyphs.get("copy"), "Copier l'adresse", lambda: self._copy(ln.get("url", "")))
+            m.addAction("Modifier le lien…", lambda: self.edit_link(k, j))
+            m.addAction("Retirer le lien…", lambda: self.remove_link(k, j))
+        if kind == "FOLD":
+            k = int(str(iid).split(SEP)[1])
+            m.addAction(Glyphs.get("external"), "Ajouter un lien…", lambda: self.add_link(k))
+            m.addAction("Renommer le dossier…", lambda: self.rename_folder(k))
+            m.addAction("Code AP…", lambda: self.set_folder_code(k))
+            m.addAction("Supprimer le dossier…", lambda: self.delete_folder(k))
         if kind == "FAV":
             i = int(str(iid).split(SEP)[1])
+            fav = self.config.data["favorites"][i]
             m.addAction("Renommer…", lambda: self.rename_favorite(i))
+            sub = m.addMenu("Environnement")
+            for env in [""] + ENVS:
+                a = sub.addAction(env or "non indiqué", lambda env=env: self.set_favorite_env(i, env))
+                a.setCheckable(True)
+                a.setChecked(fav.get("env", "") == env)
+            style_menu(sub)
+            self._folder_menu(m, lambda n: self.move_favorite(i, n), fav.get("folder", ""),
+                              lambda: self.new_folder(fav_index=i))
             m.addAction(Glyphs.get("star"), "Retirer des favoris", lambda: self.remove_favorite(i))
         elif loc and loc.get("cid") and kind in ("N", "V", "C"):
             in_fav = self._fav_index(self._fav_key(loc)) is not None
             m.addAction(Glyphs.get("starfill" if in_fav else "star"),
                         "Retirer des favoris" if in_fav else "Ajouter aux favoris", lambda: self.toggle_favorite(loc))
+            if kind == "N":
+                self._folder_menu(m, lambda n: self.add_to_folder(loc, n) if n else None, None,
+                                  lambda: self.new_folder(loc=loc))
         if loc and loc.get("cid") and kind in ("N", "V", "C", "FAV"):
             m.addAction(Glyphs.get("external"), "Ouvrir dans la console OpenShift",
                         lambda: (self.navigate(loc) if self.loc != loc else None, self.open_console()))
@@ -6153,6 +8704,28 @@ class PaaSWindow(QMainWindow):
         if cl:
             self._copy(self._cli_for(cl))
 
+    def oc_for_view(self):
+        """Commande oc équivalente à l'onglet ou à la vue affichée (sélection comprise)."""
+        loc = self.loc
+        cl = self.clusters.get((loc.get("acc"), loc.get("cid")), {})
+        openshift = cl.get("type", "openshift") == "openshift"
+        tab = self.tabs.currentWidget()
+        if isinstance(tab, LogsTab):
+            return oc_command("logs", tab.ns, openshift=openshift, logs=(
+                tab.pod, tab.container.currentText(), tab.prev.isChecked(), tab.follow.isChecked()))
+        if isinstance(tab, MergedLogsTab):
+            return tab.oc_command(openshift)
+        names = [r["obj"]["metadata"]["name"] for r in self._sel_objects()] if loc.get("view") == "list" else []
+        return oc_command(loc.get("view"), loc.get("ns"), loc.get("res"), names, openshift)
+
+    def copy_oc(self):
+        cmd = self.oc_for_view()
+        if cmd:
+            QApplication.clipboard().setText(cmd)
+            self.flash(f"Copié : {cmd}", 6000)
+        else:
+            self.flash("Pas de commande oc pour cette vue.")
+
     # ------------------------------------------------------------------ édition (copier / coller)
 
 
@@ -6187,6 +8760,34 @@ class PaaSWindow(QMainWindow):
         objs = self._sel_objects()
         if len(objs) == 1 and objs[0]["res"]["kind"] == "Pod":
             self.open_logs(objs[0]["obj"])
+        elif len(objs) == 1:
+            self.open_merged_logs(objs[0]["obj"])
+
+    def open_merged_logs(self, obj):
+        """Logs de tous les pods d'une charge de travail (5 au plus), mélangés dans l'ordre du temps."""
+        kube = self._kube()
+        if kube is None:
+            return
+        sp = obj.get("spec") or {}
+        sel = sp.get("selector") or {}
+        labels = sel.get("matchLabels", sel) if isinstance(sel, dict) else {}
+        labels = {k: v for k, v in labels.items() if isinstance(v, str)}
+        if not labels:
+            self.flash("Pas de sélecteur simple sur cet objet : ouvre les logs pod par pod.")
+            return
+        selector = ",".join(f"{k}={v}" for k, v in sorted(labels.items()))
+        ns = obj["metadata"].get("namespace") or self.loc.get("ns")
+        kind, name = obj.get("kind", ""), obj["metadata"]["name"]
+
+        def ok(pods):
+            pods = [p for p in pods if (p.get("status") or {}).get("phase") != "Succeeded"] or pods
+            if not pods:
+                self.flash(f"Aucun pod pour {kind} {name}.")
+                return
+            tab = MergedLogsTab(self, kube, ns, kind, name, selector, pods)
+            self._add_tab(tab, f"Logs · {name[:28]} ({min(len(pods), MergedLogsTab.MAX_PODS)} pods)", "logs")
+        self.bg(lambda: kube.list(CATALOG_BY_KEY["pods"], ns, selector), ok,
+                lambda e: self.flash(f"Pods illisibles : {e}", 8000))
 
     def action_yaml(self):
         objs = self._sel_objects()
@@ -6215,7 +8816,11 @@ class PaaSWindow(QMainWindow):
         w.deleteLater()
 
     def eventFilter(self, obj, ev):
-        if obj is self.tabs.tabBar() and ev.type() == QEvent.Type.MouseButtonRelease \
+        nav = getattr(self, "nav", None)
+        if nav is not None and obj is nav.viewport():
+            return self._nav_drop_filter(ev)
+        tabs = getattr(self, "tabs", None)
+        if tabs is not None and obj is tabs.tabBar() and ev.type() == QEvent.Type.MouseButtonRelease \
                 and ev.button() == Qt.MouseButton.MiddleButton:
             self.close_tab(obj.tabAt(ev.position().toPoint()))
             return True
@@ -6232,12 +8837,34 @@ class PaaSWindow(QMainWindow):
                     lambda: [self.close_tab(j) for j in reversed(range(1, self.tabs.count())) if j != i])
         popup(m, bar.mapToGlobal(pos))
 
-    def open_logs(self, pod_obj, container=None):
+    def open_logs(self, pod_obj, container=None, previous=False):
         kube = self._kube()
         if kube is None:
             return
-        tab = LogsTab(self, kube, pod_obj["metadata"]["namespace"], pod_obj, container)
-        self._add_tab(tab, f"Logs · {pod_obj['metadata']['name'][:28]}", "logs")
+        tab = LogsTab(self, kube, pod_obj["metadata"].get("namespace") or self.loc.get("ns"), pod_obj, container,
+                      previous)
+        self._add_tab(tab, f"{'Plantage' if previous else 'Logs'} · {pod_obj['metadata']['name'][:28]}", "logs")
+
+    # ------------------------------------------------------------------ panneau Santé
+    def _health_obj(self, f):
+        return {"metadata": {"name": f["name"], "namespace": self.loc.get("ns")}}
+
+    def _health_console(self, f):
+        self.open_console(obj=self._health_obj(f), res=CATALOG_BY_KEY[f["res"]], page=f.get("page", ""))
+
+    def _health_logs(self, f):
+        pod, container = f["logs"]
+        self.open_logs(pod, container, previous=True)
+
+    def copy_health(self):
+        data = self.overview.data or {}
+        base = self._console_base()
+
+        def link(f):
+            return console_link(base, res=CATALOG_BY_KEY[f["res"]], ns=data.get("ns"), name=f["name"]) if base else ""
+        QApplication.clipboard().setText(health_report(data.get("health", []), data.get("ns", ""),
+                                                       data.get("cluster", ""), link, data.get("contacts")))
+        self.flash("Résumé copié : colle-le dans le ticket.")
 
     def open_yaml(self, res, ns, name, obj=None):
         kube = self._kube()
@@ -6325,7 +8952,7 @@ class PaaSWindow(QMainWindow):
     @staticmethod
     def _fav_key(loc):
         if not loc or not loc.get("cid") or loc.get("view") not in ("cluster", "overview", "list", "topology",
-                                                                     "helm", "all"):
+                                                                     "helm", "all", "review", "changes", "greenops"):
             return None
         return (loc.get("acc"), loc.get("cid"), loc.get("ns") or "", loc.get("view"),
                 (loc.get("res") or {}).get("key", "") if loc.get("view") == "list" else "")
@@ -6338,8 +8965,13 @@ class PaaSWindow(QMainWindow):
                 return i
         return None
 
-    @staticmethod
-    def _fav_loc(f):
+    def _fav_loc(self, f):
+        if f.get("acc") not in self.account_meta and f.get("acc") != DEMO_NAME and f.get("server"):
+            for name, meta in self.account_meta.items():     # connexion renommée ou recréée : même serveur
+                if self._is_direct(meta) and meta.get("server", "").rstrip("/") == f["server"].rstrip("/"):
+                    f["acc"] = name
+                    self._save()
+                    break
         loc = {"view": f.get("view", "overview"), "acc": f.get("acc"), "cid": f.get("cid")}
         if f.get("ns"):
             loc["ns"] = f["ns"]
@@ -6353,7 +8985,8 @@ class PaaSWindow(QMainWindow):
     def _fav_default_label(self, loc):
         if loc.get("ns"):
             extra = {"list": (loc.get("res") or {}).get("label", ""), "topology": "Topologie", "helm": "Charts Helm",
-                     "all": "Tous les objets"}.get(loc["view"], "")
+                     "all": "Tous les objets", "review": "Revue", "changes": "Changements",
+                     "greenops": "GreenOps"}.get(loc["view"], "")
             return loc["ns"] + (f" · {extra}" if extra else "")
         return self.clusters.get((loc.get("acc"), loc.get("cid")), {}).get("name") or loc.get("acc", "")
 
@@ -6369,7 +9002,10 @@ class PaaSWindow(QMainWindow):
             self.flash(f"Retiré des favoris : {removed.get('label')}")
         else:
             label = self._fav_default_label(loc)
-            favs.append({"acc": key[0], "cid": key[1], "ns": key[2], "view": key[3], "res": key[4], "label": label})
+            meta = self.account_meta.get(key[0], {})
+            favs.append({"acc": key[0], "cid": key[1], "ns": key[2], "view": key[3], "res": key[4], "label": label,
+                         "folder": "", "env": "",
+                         "server": meta.get("server", "") if self._is_direct(meta) else ""})
             self.flash(f"Ajouté aux favoris : {label} (clic droit sur le favori › Renommer pour lui donner un nom "
                        "parlant)", 8000)
         self._save()
@@ -6396,31 +9032,373 @@ class PaaSWindow(QMainWindow):
             self._render_favorites()
             self._update_commands()
 
+    def _fav_text(self, f):
+        label = f.get("label") or f.get("ns") or f.get("acc")
+        text = label if not f.get("ns") or f["ns"] in label else f"{label}  ({f['ns']})"
+        return text + (f"  · {f['env']}" if f.get("env") else "")
+
+    def _fav_members(self, folder):
+        favs = self.config.data.get("favorites", [])
+        return sorted((i for i, f in enumerate(favs) if f.get("folder", "") == folder),
+                      key=lambda i: (ENV_ORDER.get(favs[i].get("env", ""), 3), self._fav_text(favs[i]).lower()))
+
     def _render_favorites(self):
         expanded = self.nav_items["FAVS"].isExpanded() if "FAVS" in self.nav_items else True
+        folders = self.config.data.setdefault("folders", [])
+        closed = {d["name"] for k, d in enumerate(folders)
+                  if f"FOLD{SEP}{k}" in self.nav_items and not self.nav_items[f"FOLD{SEP}{k}"].isExpanded()}
         self._nav_remove("FAVS")
         favs = self.config.data.get("favorites", [])
         root = self._nav_add(None, "FAVS", "Favoris", "fav", index=0)
-        root.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        root.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsDropEnabled)
         root.setFont(0, ui_font(13, True))
-        if not favs:
+        if not favs and not folders:
             hint = self._nav_add("FAVS", f"FAVS{SEP}aide", "Clic droit sur un namespace › Ajouter aux favoris")
             hint.setFlags(Qt.ItemFlag.ItemIsEnabled)
             hint.setForeground(0, QBrush(QColor(C["text2"])))
+        names = [d["name"] for d in folders]
+        for k, d in enumerate(folders):
+            fiid = f"FOLD{SEP}{k}"
+            fit = self._nav_add("FAVS", fiid, d["name"] + (f"  · {d['code']}" if d.get("code") else ""), "folder")
+            fit.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDropEnabled)
+            members = self._fav_members(d["name"])
+            fit.setToolTip(0, "Dossier d'application" + (f" · code AP {d['code']}" if d.get("code") else "") +
+                           f" · {len(members)} favori{'s' if len(members) > 1 else ''}")
+            for i in members:
+                self._fav_item(fiid, i, favs[i])
+            for j, ln in enumerate(d.get("links", [])):
+                kind = link_type(ln)
+                lit = self._nav_add(fiid, f"LNK{SEP}{k}{SEP}{j}", ln.get("name") or LINK_TYPE[kind][0],
+                                    LINK_TYPE[kind][1])
+                lit.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                lit.setToolTip(0, f"{LINK_TYPE[kind][0]} · {ln.get('url', '')}")
+            fit.setExpanded(d["name"] not in closed)
         for i, f in enumerate(favs):
-            label = f.get("label") or f.get("ns") or f.get("acc")
-            text = label if not f.get("ns") or f["ns"] in label else f"{label}  ({f['ns']})"
-            icon = {"topology": "topology", "helm": "helm", "all": "all", "cluster": "openshift"}.get(
-                f.get("view"), "folder")
-            if f.get("view") == "list":
-                icon = (CATALOG_BY_KEY.get(f.get("res", "")) or {}).get("icon", "doc")
-            it = self._nav_add("FAVS", f"FAV{SEP}{i}", text, icon)
-            cl = self.clusters.get((f.get("acc"), f.get("cid")), {})
-            it.setToolTip(0, " › ".join(x for x in (f.get("acc"), cl.get("name") if cl.get("name") != f.get("acc")
-                                                    else "", f.get("ns")) if x))
+            if f.get("folder", "") not in names:
+                self._fav_item("FAVS", i, f)
         root.setExpanded(expanded)
         if self.nav_search.text() if hasattr(self, "nav_search") else "":
             self._filter_nav(self.nav_search.text())
+
+    def _fav_item(self, parent, i, f):
+        icon = {"topology": "topology", "helm": "helm", "all": "all", "cluster": "openshift", "review": "review",
+                "changes": "history", "greenops": "green"}.get(f.get("view"),
+                                                               "folder" if not f.get("folder") else "overview")
+        if f.get("view") == "list":
+            icon = (CATALOG_BY_KEY.get(f.get("res", "")) or {}).get("icon", "doc")
+        it = self._nav_add(parent, f"FAV{SEP}{i}", self._fav_text(f), icon)
+        it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled)
+        cl = self.clusters.get((f.get("acc"), f.get("cid")), {})
+        it.setToolTip(0, " › ".join(x for x in (f.get("acc"), cl.get("name") if cl.get("name") != f.get("acc")
+                                                else "", f.get("ns")) if x))
+        return it
+
+    # ------------------------------------------------------------------ dossiers d'application
+    # ---- liens d'un dossier (GitLab CI, ArgoCD, Vault, Dynatrace, Jira, Espace DevOps…)
+    def _link_from_iid(self, iid):
+        try:
+            k, j = (int(x) for x in str(iid).split(SEP)[1:3])
+            return self.config.data["folders"][k]["links"][j]
+        except (ValueError, IndexError, KeyError):
+            return None
+
+    def _folder_of_loc(self, loc):
+        """Dossier d'application lié à ce que l'on regarde : le dossier lui-même, ou celui d'un favori du namespace."""
+        folders = self.config.data.get("folders", [])
+        if loc.get("view") == "folder":
+            return next((d for d in folders if d["name"] == loc.get("folder")), None)
+        if loc.get("ns"):
+            for f in self.config.data.get("favorites", []):
+                if (f.get("acc"), f.get("cid"), f.get("ns")) == (loc.get("acc"), loc.get("cid"), loc.get("ns")) \
+                        and f.get("folder"):
+                    return next((d for d in folders if d["name"] == f["folder"]), None)
+        return None
+
+    def _update_links_bar(self):
+        d = self._folder_of_loc(self.loc)
+        self.links_bar.show_links(d["name"] if d else "", (d or {}).get("links", []))
+
+    def open_user_link(self, ln):
+        url = (ln or {}).get("url", "")
+        err = check_link(url)
+        if err:
+            QMessageBox.warning(self, APP_NAME, f"Lien non ouvert :\n\n{err}")
+            return
+        now = time.monotonic()
+        if getattr(self, "_last_link", (None, 0))[0] == url and now - self._last_link[1] < 1.5:
+            return                                     # double-clic : une seule ouverture
+        self._last_link = (url, now)
+        QDesktopServices.openUrl(QUrl(url))
+        self.flash(f"Ouvert dans le navigateur : {url}", 5000)
+
+    def add_link(self, k, link=None):
+        folders = self.config.data.get("folders", [])
+        if not 0 <= k < len(folders):
+            return
+        link = link or LinkDialog.ask(self, f"Ajouter un lien à « {folders[k]['name']} »")
+        if not link:
+            return
+        folders[k].setdefault("links", []).append(link)
+        self._save()
+        self._render_favorites()
+        self._update_links_bar()
+
+    def edit_link(self, k, j, link=None):
+        try:
+            old = self.config.data["folders"][k]["links"][j]
+        except (IndexError, KeyError):
+            return
+        link = link or LinkDialog.ask(self, "Modifier le lien", old)
+        if not link:
+            return
+        self.config.data["folders"][k]["links"][j] = link
+        self._save()
+        self._render_favorites()
+        self._update_links_bar()
+
+    def remove_link(self, k, j):
+        try:
+            ln = self.config.data["folders"][k]["links"][j]
+        except (IndexError, KeyError):
+            return
+        if not confirm(self, "Retirer le lien", f"Retirer le lien « {ln.get('name') or ln.get('url')} » du dossier "
+                       f"« {self.config.data['folders'][k]['name']} » ?", "Retirer"):
+            return
+        self.config.data["folders"][k]["links"].pop(j)
+        self._save()
+        self._render_favorites()
+        self._update_links_bar()
+
+    def _folder_index(self, name):
+        names = [d["name"] for d in self.config.data.get("folders", [])]
+        return names.index(name) if name in names else None
+
+    def new_folder(self, fav_index=None, loc=None):
+        name, ok = QInputDialog.getText(self, "Nouveau dossier d'application",
+                                        "Nom de l'application (le dossier regroupe ses namespaces) :",
+                                        QLineEdit.EchoMode.Normal, "")
+        name = " ".join((name or "").split())[:60]
+        if not ok or not name:
+            return None
+        folders = self.config.data.setdefault("folders", [])
+        if self._folder_index(name) is None:
+            folders.append({"name": name, "code": ""})
+        if fav_index is not None:
+            self.move_favorite(fav_index, name)
+        elif loc is not None:
+            self.add_to_folder(loc, name)
+        else:
+            self._save()
+            self._render_favorites()
+        return name
+
+    def rename_folder(self, k):
+        folders = self.config.data.get("folders", [])
+        if not 0 <= k < len(folders):
+            return
+        old = folders[k]["name"]
+        name, ok = QInputDialog.getText(self, "Renommer le dossier", "Nom de l'application :",
+                                        QLineEdit.EchoMode.Normal, old)
+        name = " ".join((name or "").split())[:60]
+        if not ok or not name or name == old or self._folder_index(name) is not None:
+            return
+        folders[k]["name"] = name
+        for f in self.config.data.get("favorites", []):
+            if f.get("folder") == old:
+                f["folder"] = name
+        if self.loc.get("view") == "folder" and self.loc.get("folder") == old:
+            self.loc = {"view": "folder", "folder": name}
+        self._save()
+        self._render_favorites()
+
+    def set_folder_code(self, k):
+        folders = self.config.data.get("folders", [])
+        if not 0 <= k < len(folders):
+            return
+        code, ok = QInputDialog.getText(self, "Code AP", f"Code AP de « {folders[k]['name']} » (facultatif) :",
+                                        QLineEdit.EchoMode.Normal, folders[k].get("code", ""))
+        if ok:
+            folders[k]["code"] = " ".join((code or "").split())[:30]
+            self._save()
+            self._render_favorites()
+
+    def delete_folder(self, k):
+        folders = self.config.data.get("folders", [])
+        if not 0 <= k < len(folders):
+            return
+        name = folders[k]["name"]
+        if not confirm(self, "Supprimer le dossier", f"Supprimer le dossier « {name} » ?\n\nSes favoris sont gardés : "
+                       "ils repassent hors dossier.", "Supprimer le dossier"):
+            return
+        for f in self.config.data.get("favorites", []):
+            if f.get("folder") == name:
+                f["folder"] = ""
+        folders.pop(k)
+        self._save()
+        self._render_favorites()
+        if self.loc.get("view") == "folder" and self.loc.get("folder") == name:
+            self.navigate({"view": "home"})
+
+    def move_favorite(self, i, folder):
+        favs = self.config.data.get("favorites", [])
+        if not 0 <= i < len(favs):
+            return
+        favs[i]["folder"] = folder or ""
+        self._save()
+        self._render_favorites()
+        self.flash(f"« {favs[i].get('label')} » rangé dans « {folder} »." if folder else
+                   f"« {favs[i].get('label')} » sorti de son dossier.")
+        if self.loc.get("view") == "folder":
+            self.load_view()
+
+    def set_favorite_env(self, i, env):
+        favs = self.config.data.get("favorites", [])
+        if 0 <= i < len(favs):
+            favs[i]["env"] = env if env in ENVS else ""
+            self._save()
+            self._render_favorites()
+            if self.loc.get("view") in ("folder", "review"):
+                self.load_view()
+
+    def add_to_folder(self, loc, folder):
+        """Met un namespace (ou une vue) dans un dossier : le favori est créé s'il n'existe pas."""
+        if self._fav_index(self._fav_key(loc)) is None:
+            self.toggle_favorite(loc)
+        i = self._fav_index(self._fav_key(loc))
+        if i is not None:
+            self.move_favorite(i, folder)
+
+    def env_for(self, acc, cid, ns):
+        """Environnement indiqué sur un favori de ce namespace (dev, hors-prod, prod), ou « »."""
+        for f in self.config.data.get("favorites", []):
+            if (f.get("acc"), f.get("cid"), f.get("ns")) == (acc, cid, ns) and f.get("env"):
+                return f["env"]
+        return ""
+
+    def _folder_menu(self, m, on_pick, current=None, new=None):
+        sub = m.addMenu(Glyphs.get("folder"), "Ranger dans le dossier")
+        for d in self.config.data.get("folders", []):
+            a = sub.addAction(d["name"] + (f"  · {d['code']}" if d.get("code") else ""),
+                              lambda n=d["name"]: on_pick(n))
+            a.setCheckable(True)
+            a.setChecked(d["name"] == current)
+        if self.config.data.get("folders"):
+            sub.addSeparator()
+        sub.addAction("Nouveau dossier…", new)
+        if current:
+            sub.addAction("Sortir du dossier", lambda: on_pick(""))
+        style_menu(sub)
+
+    def _drop_folder(self, src_iid, tgt_iid):
+        """Glisser src sur tgt : dossier de destination (« » = hors dossier), ou None si ce dépôt n'a pas de sens.
+        On glisse un favori (FAV) ou un namespace (N) ; on dépose sur un dossier, sur « Favoris » ou sur un favori."""
+        skind, tkind = str(src_iid).split(SEP)[0], str(tgt_iid or "").split(SEP)[0]
+        if skind not in ("FAV", "N"):
+            return None
+        folder = None
+        if tkind == "FOLD":
+            folder = (self._loc_from_iid(tgt_iid) or {}).get("folder")
+        elif tkind == "FAVS":
+            folder = ""
+        elif tkind == "FAV":
+            folder = self.config.data["favorites"][int(str(tgt_iid).split(SEP)[1])].get("folder", "")
+        if folder is None or (skind == "N" and not folder):
+            return None
+        return folder
+
+    def _drop(self, src_iid, folder):
+        if str(src_iid).startswith("FAV" + SEP):
+            self.move_favorite(int(str(src_iid).split(SEP)[1]), folder)
+        else:
+            self.add_to_folder(self._loc_from_iid(src_iid), folder)
+
+    def _nav_drop_filter(self, ev):
+        """Glisser-déposer dans l'arbre : un favori ou un namespace sur un dossier (ou sur « Favoris »)."""
+        if ev.type() not in (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop):
+            return False
+        src = self.nav.currentItem()
+        if src is None or ev.source() is not self.nav:
+            ev.ignore()
+            return True
+        siid = str(src.data(0, Qt.ItemDataRole.UserRole) or "")
+        if ev.type() == QEvent.Type.DragEnter:
+            if siid.split(SEP)[0] in ("FAV", "N"):
+                ev.acceptProposedAction()
+            else:
+                ev.ignore()
+            return True
+        tgt = self.nav.itemAt(ev.position().toPoint())
+        folder = self._drop_folder(siid, tgt.data(0, Qt.ItemDataRole.UserRole) if tgt is not None else "")
+        if folder is None:
+            ev.ignore()
+            return True
+        ev.acceptProposedAction()
+        if ev.type() == QEvent.Type.Drop:
+            QTimer.singleShot(0, lambda: self._drop(siid, folder))
+        return True
+
+    def _load_folder(self, seq, loc):
+        k = self._folder_index(loc.get("folder"))
+        if k is None:
+            self._show_message("Dossier introuvable", "Il a peut-être été renommé ou supprimé.", "folder")
+            return
+        folder = self.config.data["folders"][k]
+        favs = self.config.data.get("favorites", [])
+        self._shown_loc = loc
+        rows, todo, demo_pending = [], [], set()
+        for i in self._fav_members(folder["name"]):
+            f = favs[i]
+            floc = self._fav_loc(f)
+            cl = self.clusters.get((f.get("acc"), f.get("cid")), {})
+            kube = self.kubes.get((f.get("acc"), f.get("cid")))
+            state = ("vérification…" if kube is not None else "connexion à ouvrir (double-clic)") if f.get("ns") \
+                else "—"
+            row = {"id": f"fav{i}", "loc": floc, "icon": "off", "level": "off", "kind_label": "Favori",
+                   "values": [f.get("env") or "—", f.get("label", ""), f.get("ns", ""), cl.get("name", f.get("acc", "")),
+                              state, ""],
+                   "props": [("Connexion", f.get("acc", "")), ("Namespace", f.get("ns", "") or "—"),
+                             ("Environnement", f.get("env") or "non indiqué")]}
+            rows.append(row)
+            if kube is not None and f.get("ns"):
+                todo.append((row, kube, f["ns"]))
+            elif f.get("acc") == DEMO_NAME and DEMO_NAME in self.accounts and f.get("ns"):
+                demo_pending.add((f["acc"], f["cid"]))     # démo : connexion sans code, on la fait tout de suite
+        self.listview.configure_columns([("Environnement", 110, "w"), ("Favori", 220, "w"), ("Namespace", 150, "w"),
+                                         ("Cluster", 170, "w"), ("État", 280, "w"), ("Versions déployées", 380, "w")])
+        self.listview.set_rows(rows, f"Le dossier « {folder['name']} » est vide : glisse un namespace ou un favori "
+                                     "dessus, ou clic droit › Ranger dans le dossier.")
+        self._show(self.listview)
+        for acc, cid in demo_pending:
+            if (acc, cid) in self.clusters:
+                self._connect(acc, cid, lambda kube: self.loc == loc and self.load_view())
+        if not todo:
+            return
+        relay = _Relay()
+        self._relays = [r for r in self._relays if r is not None][-3:] + [relay]
+        relay.done.connect(lambda row, res: self._folder_row_done(seq, row, res), Qt.ConnectionType.QueuedConnection)
+        lock = threading.Lock()
+
+        def worker():                                  # 2 requêtes par namespace connecté (pods, deployments)
+            while True:
+                with lock:
+                    if not todo or seq != self._load_seq:
+                        return
+                    row, kube, ns = todo.pop(0)
+                try:
+                    res = quick_state(kube.list(CATALOG_BY_KEY["pods"], ns), kube.list(CATALOG_BY_KEY["deployments"], ns))
+                except KubeError as exc:
+                    res = ("warn", f"illisible : {exc}", "")
+                relay.done.emit(row, res)
+        for _ in range(min(2, len(todo))):
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _folder_row_done(self, seq, row, res):
+        if seq != self._load_seq:
+            return
+        level, text, versions = res
+        row["values"][4], row["values"][5] = text, versions
+        row["level"] = row["icon"] = level
+        self.listview.update_row(row)
 
     # ------------------------------------------------------------------ recherche dans l'arbre
     def focus_nav_search(self):
@@ -6434,14 +9412,14 @@ class PaaSWindow(QMainWindow):
         def kind(it):
             return str(it.data(0, Qt.ItemDataRole.UserRole) or "").split(SEP)[0]
 
-        def walk(it):
+        def walk(it, inherited=False):
             k = kind(it)
-            own = bool(q) and k in ("N", "FAV", "C", "A") and (q in it.text(0).lower() or q in (it.toolTip(0) or
-                                                                                              "").lower())
+            own = bool(q) and k in ("N", "FAV", "C", "A", "FOLD", "LNK") and (q in it.text(0).lower() or
+                                                                       q in (it.toolTip(0) or "").lower())
             any_child = False
             for i in range(it.childCount()):
-                any_child = walk(it.child(i)) or any_child
-            visible = not q or own or any_child
+                any_child = walk(it.child(i), inherited or (own and k == "FOLD")) or any_child
+            visible = not q or own or any_child or inherited
             it.setHidden(not visible)
             if q and any_child:
                 it.setExpanded(True)
@@ -6460,7 +9438,7 @@ class PaaSWindow(QMainWindow):
 
         def walk(it):
             if not it.isHidden():
-                if str(it.data(0, Qt.ItemDataRole.UserRole) or "").split(SEP)[0] in ("FAV", "N"):
+                if str(it.data(0, Qt.ItemDataRole.UserRole) or "").split(SEP)[0] in ("FAV", "N", "FOLD"):
                     found.append(it)
                 for i in range(it.childCount()):
                     walk(it.child(i))
@@ -6484,11 +9462,14 @@ class PaaSWindow(QMainWindow):
 
     def show_shortcuts(self):
         k = (lambda s: QKeySequence(s).toString(QKeySequence.SequenceFormat.NativeText))
-        lines = [(k("F5"), "Actualiser"), (k("Ctrl+L"), "Logs du pod"), (k("Ctrl+Y"), "YAML de l'objet"),
+        lines = [(k("F5"), "Actualiser"),
+                 (k("Ctrl+L"), "Logs du pod, ou de tous les pods d'un deployment (5 au plus)"),
+                 (k("Ctrl+Y"), "YAML de l'objet"), (k("Ctrl+Shift+C"), "Copier la commande oc de cette vue"),
                  (k("Ctrl+Shift+O"), "Ouvrir dans la console OpenShift (pour modifier)"),
                  (k("Ctrl+T"), "Terminal du pod (console OpenShift)"),
-                 (k("Ctrl+D"), "Ajouter / retirer des favoris"), (k("Ctrl+P"), "Rechercher un namespace ou un favori"),
-                 (k("Ctrl+F"), "Rechercher dans la liste"), (f"{k('Ctrl+[')} / {k('Ctrl+]')}", "Précédent / Suivant"),
+                 (k("Ctrl+D"), "Ajouter / retirer des favoris"),
+                 (f"{k('Ctrl+P')} ou {k('Ctrl+K')}", "Rechercher un namespace, un favori, un dossier ou un lien"),
+                 (k("Ctrl+F"), "Rechercher dans la vue (liste, revue, changements, logs)"), (f"{k('Ctrl+[')} / {k('Ctrl+]')}", "Précédent / Suivant"),
                  (f"{k('Ctrl+Up')} ou {k('Backspace')}", "Dossier parent"), (k("Ctrl+W"), "Fermer l'onglet"),
                  (k("Meta+Tab") if IS_MAC else k("Ctrl+Tab"), "Onglet suivant"),
                  (k("Ctrl+Alt+P"), "Volet des détails")]

@@ -29,8 +29,8 @@ import time
 import unicodedata
 
 APP_NAME = "Bloc-notes Pro"
-VERSION = "1.4"          # à augmenter à chaque modification
-VERSION_DATE = "26/11/2026"
+VERSION = "1.5"          # à augmenter à chaque modification
+VERSION_DATE = "30/11/2026"
 ORG_NAME = "explorateur-maison"
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
@@ -50,8 +50,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "2aa09e8e0b938b0c"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "7486:3dbbe2b0,7e167596,506dbdc8,3ccd7dc3,aafa9145,b9a3f501,6aa403bb,492ac4de,b61df702,554df258,d6139074,1834bfeb,80f6846a,61528e83,def89c8e,993e3b18,bb873ce3,a4ab81f9,f7f4a5fe,fe8e8995,b154306c,8b26881c,f4f567db,040d1161,9f39d24f,467b343c,4aa1be4e,07c1647f,5ae368f4,7437c721"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "9bec7f850f2ea2e3"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "8109:b843d290,7e167596,506dbdc8,3ccd7dc3,aafa9145,b9a3f501,6aa403bb,4c73ec8d,ee29dac2,91c897e0,71d2d341,2c0471a8,21303b01,becf5a80,7d31d8d7,8b72c0c3,b4c27acf,1f767c5d,d7c1fa65,afcbe579,b61ea7d7,67dd7303,38fcad52,b34ac754,2698553a,127a0c29,94c340fa,34a8d27d,d40cc5ff,68fc198d,2eeb7586,b2a21c6f,72e61b0c"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -1882,12 +1882,13 @@ def detect_language(path, text):
 
 from bisect import bisect_left  # noqa: E402
 
-from PySide6.QtCore import (QByteArray, QFileSystemWatcher, QLockFile, QMimeData,  # noqa: E402
+from PySide6.QtCore import (QByteArray, QEvent, QFileSystemWatcher, QLockFile, QMimeData,  # noqa: E402
                             QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize,
                             QStandardPaths, Qt, QTimer, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QFontDatabase,  # noqa: E402
                            QFontMetricsF, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath,
-                           QPalette, QPen, QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextFormat, QTextOption)
+                           QPalette, QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat,
+                           QTextCursor, QTextFormat, QTextOption)
 from PySide6.QtWidgets import (QApplication, QCheckBox,  # noqa: E402
                                QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog,
                                QFontComboBox, QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
@@ -1935,13 +1936,15 @@ EDITOR_COLORS = {
                 badge_bg="#3C3C3C", badge_fg="#FFFFFF", special_bg="#E04040", special_fg="#FFFFFF",
                 smart="#B6F2B6", mark="#FFC680", brace="#C8F0C8", brace_bad="#FFB4B4", bookmark="#2B7BD8",
                 block="#ADD6FF", folded="#808080", added="#DDF7DD", removed="#FBDADA", changed="#FFF4C2",
-                blank="#F0F0F0", tabwarn="#FFC8C8"),
+                blank="#F0F0F0", tabwarn="#FFC8C8", changed_in="#FFD45C", added_in="#9FE09F",
+                removed_in="#F3A3A3", diff_frame="#C79A00"),
     True: dict(bg="#1E1E1E", fg="#D4D4D4", line="#2A2D2E", gutter="#1E1E1E", gutter_fg="#858585",
                gutter_cur="#C6C6C6", fold_bg="#1E1E1E", fold_fg="#7A7A7A", sel="#264F78", guide="#404040",
                badge_bg="#C8C8C8", badge_fg="#1E1E1E", special_bg="#D04848", special_fg="#FFFFFF",
                smart="#3A4F3A", mark="#7A4B12", brace="#3B514D", brace_bad="#6B2020", bookmark="#4CC2FF",
                block="#264F78", folded="#8A8A8A", added="#1F3B26", removed="#4B2224", changed="#4A4320",
-               blank="#262626", tabwarn="#5A2A2A"),
+               blank="#262626", tabwarn="#5A2A2A", changed_in="#937519", added_in="#2E6A3A",
+               removed_in="#7E3438", diff_frame="#D7B03A"),
 }
 SYNTAX_COLORS = {
     False: {"keyword": ("#0000FF", True), "builtin": ("#8000FF", False), "string": ("#808080", False),
@@ -3351,8 +3354,8 @@ class Editor(QPlainTextEdit):
             end_cur.movePosition(QTextCursor.MoveOperation.EndOfBlock)
             end_rect = self.cursorRect(end_cur)
             x = end_rect.left() + 3
-            if self.show_eol and block.next().isValid():
-                eol = self.eol_of(block)
+            eol = self.eol_of(block) if self.show_eol and block.next().isValid() else ""
+            if eol:
                 for part in (("CR",) if eol == "\r" else ("CR", "LF") if eol == "\r\n" else ("LF",)):
                     x += self._badge(p, x, end_rect.top(), line_h, part, Theme.ed("badge_bg"),
                                      Theme.ed("badge_fg")) + 1
@@ -3826,6 +3829,7 @@ PREFS = {
     "use_spaces": True, "session": True, "backups": True, "backup_count": 10, "auto_reload": False,
     "new_eol": "\r\n" if IS_WIN else "\n", "wrap": False, "show_ws": False, "show_eol": False,
     "guides": True, "numbers": True, "toolbar": True, "json_indent": "4", "docs_panel": False,
+    "cmp_ws": False, "cmp_case": False, "cmp_blank": False, "cmp_eol": True,
 }
 
 
@@ -4859,7 +4863,7 @@ class VersionsDialog(QDialog):
         if path:
             stamp = self.list.currentItem().text().split("   ")[0]
             self.win.show_compare(f"Copie du {stamp}", self._read(path), self.ed.display_name(),
-                                  self.ed.content(), self.ed.lang)
+                                  self.ed.content(), self.ed.lang, src_b=self.ed)
             self.accept()
 
 
@@ -4867,87 +4871,644 @@ class VersionsDialog(QDialog):
 # Comparer deux documents
 # ======================================================================================
 
-def align_diff(a_lines, b_lines):
-    """Lignes alignées pour l'affichage côte à côte : (gauche, droite, n° gauche, n° droit, état)."""
-    rows = []
-    sm = difflib.SequenceMatcher(None, a_lines, b_lines, autojunk=False)
+DIFF_TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]")
+DIFF_SPACES_RE = re.compile(r"\s+")
+DIFF_SIMILAR = 0.45             # en dessous, deux lignes ne sont pas « la même ligne modifiée »
+DIFF_PAIR_MAX = 10_000          # bloc modifié plus grand (lignes × lignes) : lignes mises en face dans l'ordre
+DIFF_INLINE_MAX = 2_000         # ligne plus longue : pas de détail dans la ligne
+DIFF_INLINE_ROWS = 50_000       # au-delà : pas de détail dans la ligne (trop de lignes modifiées)
+DIFF_BACKGROUND = 20_000        # au-delà de ce nombre de lignes : calcul en arrière-plan
+DIFF_OPTIONS = (
+    ("ws", "Ignorer les espaces", "Espaces et indentation ignorés : « a: 1 » et « a:1 » sont identiques."),
+    ("case", "Ignorer la casse", "Majuscules et minuscules considérées comme identiques."),
+    ("blank", "Ignorer les lignes vides", "Les lignes vides ajoutées ou retirées ne comptent pas."),
+    ("eol", "Ignorer les fins de ligne", "CRLF (Windows) et LF (Mac, Linux) considérées comme identiques. "
+                                          "Décoché : les fins de ligne sont affichées et comparées."),
+)
+DIFF_DEFAULTS = {"ws": False, "case": False, "blank": False, "eol": True}
+DIFF_CHANGES = ("changed", "added", "removed")
+EOL_NAMES = {"\r\n": "CRLF (Windows)", "\n": "LF (Mac, Linux)", "\r": "CR (ancien Mac)"}
+
+
+class DiffRow:
+    """Une ligne de la comparaison côte à côte.
+    left / right : texte (None = ligne de remplissage pour garder les deux côtés alignés) ;
+    nl / nr : numéros de ligne d'origine ; state : equal, changed, added, removed, ignored (ligne vide ignorée) ;
+    spans_l / spans_r : [(début, fin)] des caractères qui diffèrent ; eol_l / eol_r : fin de ligne d'origine."""
+    __slots__ = ("left", "right", "nl", "nr", "state", "spans_l", "spans_r", "eol_l", "eol_r")
+
+    def __init__(self, left, right, nl, nr, state, eol_l="", eol_r=""):
+        self.left, self.right, self.nl, self.nr, self.state = left, right, nl, nr, state
+        self.spans_l, self.spans_r = [], []
+        self.eol_l, self.eol_r = eol_l, eol_r
+
+    def as_tuple(self):
+        return (self.left, self.right, self.nl, self.nr, self.state)
+
+
+def diff_key(text, eol, opts):
+    """Ce qui est vraiment comparé pour une ligne, selon les options."""
+    key = DIFF_SPACES_RE.sub("", text) if opts.get("ws") else text
+    if opts.get("case"):
+        key = key.casefold()
+    if not opts.get("eol", True):
+        key += "\x00" + (eol or "")
+    return key
+
+
+def _similarity(a, b):
+    a, b = a[:400], b[:400]
+    if not a and not b:
+        return 1.0
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if sm.real_quick_ratio() < DIFF_SIMILAR or sm.quick_ratio() < DIFF_SIMILAR:
+        return 0.0
+    return sm.ratio()
+
+
+def pair_block(ka, kb):
+    """Bloc modifié : quelles lignes de gauche mettre en face de quelles lignes de droite.
+    Les lignes qui se ressemblent sont mises en face (meilleur alignement), les autres restent seules.
+    → [(i, j)] dans l'ordre, i ou j à None pour une ligne sans vis-à-vis."""
+    n, m = len(ka), len(kb)
+    positional = [(k if k < n else None, k if k < m else None) for k in range(max(n, m))]
+    if n == 0 or m == 0 or (n == 1 and m == 1) or n * m > DIFF_PAIR_MAX:
+        return positional
+    sim = [[_similarity(a, b) for b in kb] for a in ka]
+    best = [[0.0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        row, below = best[i], best[i + 1]
+        for j in range(m - 1, -1, -1):
+            v = max(below[j], row[j + 1])
+            if sim[i][j] >= DIFF_SIMILAR:
+                v = max(v, sim[i][j] + below[j + 1])
+            row[j] = v
+    if best[0][0] == 0.0:
+        return positional            # rien ne se ressemble : on garde l'ordre (lignes réécrites)
+    out, i, j = [], 0, 0
+    while i < n and j < m:
+        if sim[i][j] >= DIFF_SIMILAR and abs(best[i][j] - sim[i][j] - best[i + 1][j + 1]) < 1e-9:
+            out.append((i, j))
+            i, j = i + 1, j + 1
+        elif abs(best[i][j] - best[i + 1][j]) < 1e-9:
+            out.append((i, None))
+            i += 1
+        else:
+            out.append((None, j))
+            j += 1
+    return out + [(k, None) for k in range(i, n)] + [(None, k) for k in range(j, m)]
+
+
+def _merge_spans(spans, text):
+    """Plages triées, fusionnées quand elles se touchent ou ne sont séparées que par des espaces."""
+    out = []
+    for s, e in sorted(spans):
+        if out and (s <= out[-1][1] or not text[out[-1][1]:s].strip()):
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def inline_spans(a, b, opts=None):
+    """Ce qui diffère à l'intérieur de deux lignes mises en face, par mot (et par caractère dans un mot
+    retouché) : ([(début, fin)] à gauche, [(début, fin)] à droite)."""
+    opts = opts or {}
+    if len(a) > DIFF_INLINE_MAX or len(b) > DIFF_INLINE_MAX:
+        return [], []
+    ta = [(m.start(), m.end(), m.group()) for m in DIFF_TOKEN_RE.finditer(a)]
+    tb = [(m.start(), m.end(), m.group()) for m in DIFF_TOKEN_RE.finditer(b)]
+    if opts.get("ws"):
+        ta = [t for t in ta if not t[2].isspace()]
+        tb = [t for t in tb if not t[2].isspace()]
+
+    def fold(s):
+        return s.casefold() if opts.get("case") else s
+
+    sa, sb = [], []
+    sm = difflib.SequenceMatcher(None, [fold(t[2]) for t in ta], [fold(t[2]) for t in tb], autojunk=False)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
-            for k in range(i2 - i1):
-                rows.append((a_lines[i1 + k], b_lines[j1 + k], i1 + k + 1, j1 + k + 1, "equal"))
-        else:
-            n = max(i2 - i1, j2 - j1)
-            for k in range(n):
-                left = a_lines[i1 + k] if i1 + k < i2 else None
-                right = b_lines[j1 + k] if j1 + k < j2 else None
-                state = "changed" if left is not None and right is not None else ("removed" if right is None else "added")
-                rows.append((left, right, i1 + k + 1 if left is not None else None,
-                             j1 + k + 1 if right is not None else None, state))
+            continue
+        if tag == "replace" and i2 - i1 == 1 and j2 - j1 == 1 and not ta[i1][2].isspace():
+            x, y = fold(ta[i1][2]), fold(tb[j1][2])
+            sub = difflib.SequenceMatcher(None, x, y, autojunk=False)
+            if len(x) <= 200 and len(y) <= 200 and sub.ratio() >= 0.5:      # mot retouché : les caractères
+                for t2, a1, a2, b1, b2 in sub.get_opcodes():
+                    if t2 != "equal":
+                        if a2 > a1:
+                            sa.append((ta[i1][0] + a1, ta[i1][0] + a2))
+                        if b2 > b1:
+                            sb.append((tb[j1][0] + b1, tb[j1][0] + b2))
+                continue
+        if i2 > i1:
+            sa.append((ta[i1][0], ta[i2 - 1][1]))
+        if j2 > j1:
+            sb.append((tb[j1][0], tb[j2 - 1][1]))
+    return _merge_spans(sa, a), _merge_spans(sb, b)
+
+
+def compute_diff(text_a, text_b, opts=None):
+    """Comparaison ligne à ligne de deux textes (avec leurs fins de ligne d'origine), selon les options
+    (voir DIFF_OPTIONS) → [DiffRow] alignées pour l'affichage côte à côte."""
+    opts = dict(DIFF_DEFAULTS, **(opts or {}))
+    la, ea = split_eols(text_a)
+    lb, eb = split_eols(text_b)
+    ea, eb = ea + [""], eb + [""]                      # la dernière ligne n'a pas de fin de ligne
+    ka = [diff_key(t, e, opts) for t, e in zip(la, ea)]
+    kb = [diff_key(t, e, opts) for t, e in zip(lb, eb)]
+    if opts["blank"]:
+        ia = [i for i, t in enumerate(la) if t.strip()]
+        ib = [j for j, t in enumerate(lb) if t.strip()]
+    else:
+        ia, ib = list(range(len(la))), list(range(len(lb)))
+    pairs = []
+    sm = difflib.SequenceMatcher(None, [ka[i] for i in ia], [kb[j] for j in ib], autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            pairs += [(ia[i1 + k], ib[j1 + k], "equal") for k in range(i2 - i1)]
+            continue
+        for i, j in pair_block([ka[ia[k]] for k in range(i1, i2)], [kb[ib[k]] for k in range(j1, j2)]):
+            oi = ia[i1 + i] if i is not None else None
+            oj = ib[j1 + j] if j is not None else None
+            pairs.append((oi, oj, "changed" if oi is not None and oj is not None else
+                          "removed" if oj is None else "added"))
+
+    def row(i, j, state):
+        return DiffRow(la[i] if i is not None else None, lb[j] if j is not None else None,
+                       i + 1 if i is not None else None, j + 1 if j is not None else None, state,
+                       ea[i] if i is not None else "", eb[j] if j is not None else "")
+
+    rows, pa, pb = [], 0, 0
+
+    def flush(upto_a, upto_b):                         # lignes vides ignorées, remises à leur place
+        left, right = list(range(pa, upto_a)), list(range(pb, upto_b))
+        for k in range(max(len(left), len(right))):
+            rows.append(row(left[k] if k < len(left) else None, right[k] if k < len(right) else None, "ignored"))
+
+    for i, j, state in pairs:
+        flush(i if i is not None else pa, j if j is not None else pb)
+        pa = i + 1 if i is not None else pa
+        pb = j + 1 if j is not None else pb
+        rows.append(row(i, j, state))
+    flush(len(la), len(lb))
+    detailed = 0
+    for r in rows:
+        if r.state == "changed" and detailed < DIFF_INLINE_ROWS:
+            r.spans_l, r.spans_r = inline_spans(r.left, r.right, opts)
+            detailed += 1
     return rows
 
 
+def diff_hunks(rows):
+    """Blocs de différences : [(première, dernière)] en index de rows."""
+    out, start = [], None
+    for k, r in enumerate(rows):
+        if r.state in DIFF_CHANGES:
+            if start is None:
+                start = k
+        elif start is not None:
+            out.append((start, k - 1))
+            start = None
+    if start is not None:
+        out.append((start, len(rows) - 1))
+    return out
+
+
+def _plural(n, one, many):
+    return f"{n} {one if n <= 1 else many}"
+
+
+def diff_summary(rows, hunks, text_a, text_b, opts):
+    """Résumé en clair de la comparaison."""
+    if not hunks:
+        if text_a == text_b:
+            return "Les deux documents sont identiques."
+        ignored = [label.replace("Ignorer ", "") for key, label, _tip in DIFF_OPTIONS
+                   if opts.get(key) and (key != "eol" or split_eols(text_a)[1] != split_eols(text_b)[1])]
+        return ("Identiques en ignorant " + ", ".join(ignored) + "." if ignored else
+                "Les deux documents sont identiques.")
+    count = {s: 0 for s in DIFF_CHANGES}
+    for r in rows:
+        if r.state in count:
+            count[r.state] += 1
+    return (f"{_plural(len(hunks), 'différence', 'différences')} : "
+            f"{_plural(count['changed'], 'ligne modifiée', 'lignes modifiées')}, "
+            f"{_plural(count['added'], 'ajoutée', 'ajoutées')}, {_plural(count['removed'], 'supprimée', 'supprimées')}")
+
+
+def align_diff(a_lines, b_lines):
+    """Ancienne forme : (gauche, droite, n° gauche, n° droit, état) pour chaque ligne alignée."""
+    return [r.as_tuple() for r in compute_diff("\n".join(a_lines), "\n".join(b_lines))]
+
+
+class _DiffJob:
+    """Comparaison de gros documents dans un fil à part : la fenêtre reste utilisable."""
+
+    def __init__(self, text_a, text_b, opts):
+        self.rows, self.error, self.done = None, None, False
+        threading.Thread(target=self._run, args=(text_a, text_b, dict(opts)), daemon=True).start()
+
+    def _run(self, text_a, text_b, opts):
+        try:
+            self.rows = compute_diff(text_a, text_b, opts)
+        except Exception as exc:          # noqa: BLE001  (affiché dans la fenêtre)
+            self.error = exc
+        self.done = True
+
+
+class DiffEditor(Editor):
+    """Une colonne du comparateur : lecture seule, sans repli (les deux côtés restent alignés), détails
+    dans la ligne, et les lignes de remplissage ne sont jamais copiées."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.fillers, self.row_eols, self.inline_marks = set(), [], []
+        self.current_rows = None
+        self._static = []
+        self.setReadOnly(True)
+
+    def load_rows(self, rows, side, lang, font, show_eol):
+        texts, labels, colors, eols, marks, fillers = [], [], [], [], [], set()
+        for k, r in enumerate(rows):
+            text, num = (r.left, r.nl) if side == 0 else (r.right, r.nr)
+            if text is None:
+                fillers.add(k)
+                texts.append("")
+                labels.append("")
+                colors.append("blank")
+                eols.append("")
+                continue
+            texts.append(text)
+            labels.append(str(num))
+            eols.append(r.eol_l if side == 0 else r.eol_r)
+            colors.append({"changed": "changed", "removed": "removed", "added": "added"}.get(r.state))
+            for s, e in (r.spans_l if side == 0 else r.spans_r):
+                marks.append((k, s, e))
+        self.fillers, self.row_eols, self.inline_marks = fillers, eols, marks
+        self.line_labels, self.row_colors = labels, colors
+        self.current_rows = None
+        self.show_eol = show_eol
+        self.setPlainText("\n".join(texts))
+        self.set_language(lang, forced=True)
+        self.set_editor_font(font)
+        self.update_gutter_width()
+        self._static = self._build_static()
+        self.refresh_extras()
+
+    def _build_static(self):
+        sels, doc = [], self.document()
+        for bn, color in enumerate(self.row_colors or []):
+            if color:
+                sels.append(self._sel(QTextCursor(doc.findBlockByNumber(bn)), Theme.ed(color), True))
+        strong = Theme.ed("changed_in")
+        for bn, s, e in self.inline_marks:
+            block = doc.findBlockByNumber(bn)
+            pm = PosMap(block.text())
+            cur = QTextCursor(block)
+            cur.setPosition(block.position() + pm.to_doc(s))
+            cur.setPosition(block.position() + pm.to_doc(e), QTextCursor.MoveMode.KeepAnchor)
+            sels.append(self._sel(cur, strong))
+        return sels
+
+    def apply_theme(self):
+        super().apply_theme()
+        if getattr(self, "_static", None):
+            self._static = self._build_static()
+
+    def refresh_extras(self):
+        sels = list(getattr(self, "_static", []))
+        if self.marks:
+            sels += [self._sel(QTextCursor(m), Theme.ed("mark")) for m in self.marks if m.hasSelection()]
+        self.setExtraSelections(sels)
+        self.viewport().update()
+
+    def compute_folds(self):
+        self.folds, self.fold_depth = {}, {}
+        self.fold_cover, self.fold_ends, self.folded = [], set(), []
+
+    def gutter_press(self, ev):
+        pass
+
+    def eol_of(self, block):
+        bn = block.blockNumber()
+        return self.row_eols[bn] if bn < len(self.row_eols) else ""
+
+    def createMimeDataFromSelection(self):
+        cur = self.textCursor()
+        if not cur.hasSelection() or not self.fillers:
+            return super().createMimeDataFromSelection()
+        doc = self.document()
+        start, end = cur.selectionStart(), cur.selectionEnd()
+        block, last = doc.findBlock(start), doc.findBlock(end)
+        parts = []
+        while block.isValid():
+            if block.blockNumber() not in self.fillers:
+                text, pos = block.text(), block.position()
+                pm = PosMap(text)
+                lo = pm.to_py(start - pos) if start > pos else 0
+                hi = pm.to_py(end - pos) if end < pos + block.length() - 1 else len(text)
+                parts.append(text[lo:hi])
+            if block == last:
+                break
+            block = block.next()
+        mime = QMimeData()
+        mime.setText("\n".join(parts))
+        return mime
+
+    def paintEvent(self, ev):
+        super().paintEvent(ev)
+        if not self.current_rows:
+            return
+        first, last = self.current_rows
+        doc, off = self.document(), self.contentOffset()
+        p = QPainter(self.viewport())
+        p.setPen(QPen(Theme.ed("diff_frame"), 1.5))
+        w = self.viewport().width()
+        top_block, bottom_block = doc.findBlockByNumber(first), doc.findBlockByNumber(last)
+        if top_block.isValid() and bottom_block.isValid():
+            y1 = self.blockBoundingGeometry(top_block).translated(off).top()
+            g = self.blockBoundingGeometry(bottom_block).translated(off)
+            p.drawLine(QPointF(0, y1 + 0.75), QPointF(w, y1 + 0.75))
+            p.drawLine(QPointF(0, g.bottom() - 0.75), QPointF(w, g.bottom() - 0.75))
+        p.end()
+
+
+class DiffMap(QWidget):
+    """Carte des différences le long de la barre de défilement : un trait par différence, le cadre montre la
+    partie affichée ; cliquer (ou glisser) pour y aller."""
+    picked = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(16)
+        self.total, self.marks, self.view, self.current = 1, [], (0, 0), -1
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Carte des différences : cliquer pour y aller")
+
+    def set_marks(self, total, marks):
+        self.total, self.marks, self.current = max(1, total), marks, -1
+        self.update()
+
+    def set_view(self, first, last):
+        self.view = (first, last)
+        self.update()
+
+    def _y(self, row):
+        return 2 + (self.height() - 4) * row / self.total
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), Theme.ed("gutter"))
+        w = self.width()
+        for k, (s, e, color) in enumerate(self.marks):
+            y1 = self._y(s)
+            y2 = max(self._y(e + 1), y1 + 3)
+            p.fillRect(QRectF(3, y1, w - 6, y2 - y1), Theme.ed(color))
+            if k == self.current:
+                p.setPen(QPen(Theme.ed("diff_frame"), 1.5))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(QRectF(1.5, y1 - 1, w - 3, y2 - y1 + 2))
+        y1, y2 = self._y(self.view[0]), self._y(self.view[1] + 1)
+        p.setPen(QPen(Theme.ed("gutter_fg"), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(0.5, y1, w - 1, max(4.0, y2 - y1)))
+        p.end()
+
+    def _go(self, y):
+        self.picked.emit(max(0, min(self.total - 1, int((y - 2) / max(1, self.height() - 4) * self.total))))
+
+    def mousePressEvent(self, ev):
+        self._go(ev.position().y())
+
+    def mouseMoveEvent(self, ev):
+        if ev.buttons() & Qt.MouseButton.LeftButton:
+            self._go(ev.position().y())
+
+
 class CompareWindow(QWidget):
-    def __init__(self, win, name_a, text_a, name_b, text_b, lang="text"):
+    """Deux documents côte à côte : différences alignées et détaillées dans la ligne, options pour ignorer le
+    bruit, carte des différences, et « Actualiser » quand la comparaison porte sur des onglets."""
+
+    def __init__(self, win, name_a, text_a, name_b, text_b, lang="text", src_a=None, src_b=None):
         super().__init__(None, Qt.WindowType.Window)
-        self.setWindowTitle(f"Comparer : {name_a}  ↔  {name_b}")
+        self.win, self.lang = win, lang
+        self.names, self.texts, self.sources = [name_a, name_b], [text_a, text_b], [src_a, src_b]
+        self.opts = {key: pref(f"cmp_{key}") for key in DIFF_DEFAULTS}
+        self.rows, self.hunks, self.pos = [], [], -1
+        self._job, self._keep, self._first = None, None, True
         self.setWindowIcon(glyph_icon("app"))
         self.resize(1200, 760)
-        rows = align_diff(text_a.splitlines(), text_b.splitlines())
-        self.rows = rows
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
-        stats = {"changed": 0, "added": 0, "removed": 0}
-        for r in rows:
-            if r[4] in stats:
-                stats[r[4]] += 1
-        summary = ("Les deux documents sont identiques." if not any(stats.values()) else
-                   f"{stats['changed']} ligne(s) modifiée(s), {stats['added']} ajoutée(s), {stats['removed']} supprimée(s)")
-        self.label = QLabel(summary)
+        self.label = QLabel("")
+        self.label.setWordWrap(True)
         top.addWidget(self.label, 1)
-        prev_b = QPushButton("◀ Différence précédente")
-        next_b = QPushButton("Différence suivante ▶")
-        prev_b.clicked.connect(lambda: self.jump(-1))
-        next_b.clicked.connect(lambda: self.jump(1))
-        top.addWidget(prev_b)
-        top.addWidget(next_b)
+        self.where = QLabel("")
+        self.prev_b = QPushButton("◀ Précédente")
+        self.prev_b.setToolTip("Différence précédente (⇧F7)")
+        self.next_b = QPushButton("Suivante ▶")
+        self.next_b.setToolTip("Différence suivante (F7)")
+        self.refresh_b = QPushButton("Actualiser")
+        self.refresh_b.setToolTip("Relire les onglets comparés, après les avoir modifiés (F5)")
+        self.prev_b.clicked.connect(lambda: self.jump(-1))
+        self.next_b.clicked.connect(lambda: self.jump(1))
+        self.refresh_b.clicked.connect(self.refresh)
+        for wdg in (self.where, self.prev_b, self.next_b, self.refresh_b):
+            top.addWidget(wdg)
         lay.addLayout(top)
+        opts_row = QHBoxLayout()
+        self.boxes = {}
+        for key, label, tip in DIFF_OPTIONS:
+            box = QCheckBox(label)
+            box.setToolTip(tip)
+            box.setChecked(self.opts[key])
+            box.toggled.connect(lambda on, k=key: self.set_option(k, on))
+            self.boxes[key] = box
+            opts_row.addWidget(box)
+        opts_row.addStretch(1)
+        lay.addLayout(opts_row)
         heads = QHBoxLayout()
-        heads.addWidget(QLabel(f"<b>{name_a}</b>"), 1)
-        heads.addWidget(QLabel(f"<b>{name_b}</b>"), 1)
+        self.heads = [QLabel(""), QLabel("")]
+        for h in self.heads:
+            h.setTextFormat(Qt.TextFormat.PlainText)
+            f = h.font()
+            f.setBold(True)
+            h.setFont(f)
+            heads.addWidget(h, 1)
+        heads.addSpacing(16)
         lay.addLayout(heads)
+        body = QHBoxLayout()
+        body.setSpacing(4)
         split = QSplitter()
-        self.left, self.right = Editor(), Editor()
-        colors_l, colors_r = [], []
-        for left, right, nl, nr, state in rows:
-            colors_l.append({"changed": "changed", "removed": "removed", "added": "blank"}.get(state))
-            colors_r.append({"changed": "changed", "added": "added", "removed": "blank"}.get(state))
-        for ed, side, labels, colors in ((self.left, 0, [str(r[2]) if r[2] else "" for r in rows], colors_l),
-                                         (self.right, 1, [str(r[3]) if r[3] else "" for r in rows], colors_r)):
-            ed.line_labels = labels
-            ed.row_colors = colors
-            ed.setPlainText("\n".join((r[side] if r[side] is not None else "") for r in rows))
-            ed.set_language(lang, forced=True)
-            ed.setReadOnly(True)
-            ed.set_editor_font(win.font_for_editors())
-            ed.update_gutter_width()
-            ed.refresh_extras()
-            split.addWidget(ed)
-        lay.addWidget(split, 1)
-        self.left.verticalScrollBar().valueChanged.connect(self.right.verticalScrollBar().setValue)
-        self.right.verticalScrollBar().valueChanged.connect(self.left.verticalScrollBar().setValue)
-        self.left.horizontalScrollBar().valueChanged.connect(self.right.horizontalScrollBar().setValue)
-        self.right.horizontalScrollBar().valueChanged.connect(self.left.horizontalScrollBar().setValue)
-        self.diff_starts = [i for i, r in enumerate(rows) if r[4] != "equal" and (i == 0 or rows[i - 1][4] == "equal")]
-        self.pos = -1
+        self.left, self.right = DiffEditor(), DiffEditor()
+        split.addWidget(self.left)
+        split.addWidget(self.right)
+        body.addWidget(split, 1)
+        self.map = DiffMap()
+        self.map.picked.connect(self._goto_row)
+        body.addWidget(self.map)
+        lay.addLayout(body, 1)
+        ls, rs = self.left.verticalScrollBar(), self.right.verticalScrollBar()
+        ls.valueChanged.connect(rs.setValue)
+        rs.valueChanged.connect(ls.setValue)
+        ls.valueChanged.connect(lambda _v: self._update_view())
+        lh, rh = self.left.horizontalScrollBar(), self.right.horizontalScrollBar()
+        lh.valueChanged.connect(rh.setValue)
+        rh.valueChanged.connect(lh.setValue)
+        QShortcut(QKeySequence("F7"), self, activated=lambda: self.jump(1))
+        QShortcut(QKeySequence("Shift+F7"), self, activated=lambda: self.jump(-1))
+        QShortcut(QKeySequence("F5"), self, activated=self.refresh)
+        self._poll = QTimer(self)
+        self._poll.setInterval(100)
+        self._poll.timeout.connect(self._check_job)
+        self._update_heads()
+        self.run()
 
-    def jump(self, step):
-        if not self.diff_starts:
+    # --- calcul ---
+    def run(self, keep=None):
+        """(Re)compare les deux textes ; `keep` = numéro de ligne de gauche à garder en haut de l'écran."""
+        self._keep = keep
+        size = self.texts[0].count("\n") + self.texts[1].count("\n")
+        if size > DIFF_BACKGROUND:
+            self._job = _DiffJob(self.texts[0], self.texts[1], self.opts)
+            self.label.setText("Comparaison en cours… (gros documents, la fenêtre reste utilisable)")
+            self._set_busy(True)
+            self._poll.start()
+        else:
+            self._show(compute_diff(self.texts[0], self.texts[1], self.opts))
+
+    def _check_job(self):
+        if self._job is None or not self._job.done:
             return
-        self.pos = (self.pos + step) % len(self.diff_starts)
-        line = self.diff_starts[self.pos] + 1
+        self._poll.stop()
+        job, self._job = self._job, None
+        self._set_busy(False)
+        if job.error is not None:
+            self.label.setText(f"Comparaison impossible : {job.error}")
+            return
+        self._show(job.rows)
+
+    def _set_busy(self, busy):
+        for wdg in [self.prev_b, self.next_b, self.refresh_b] + list(self.boxes.values()):
+            wdg.setEnabled(not busy)
+        if not busy:
+            self.refresh_b.setEnabled(any(s is not None for s in self.sources))
+
+    def is_busy(self):
+        return self._job is not None
+
+    def _show(self, rows):
+        self.rows, self.hunks = rows, diff_hunks(rows)
+        font = self.win.font_for_editors()
+        self.left.load_rows(rows, 0, self.lang, font, not self.opts["eol"])
+        self.right.load_rows(rows, 1, self.lang, font, not self.opts["eol"])
+        marks = []
+        for s, e in self.hunks:
+            states = {rows[k].state for k in range(s, e + 1)}
+            marks.append((s, e, "changed_in" if "changed" in states or len(states) > 1 else
+                          "added_in" if states == {"added"} else "removed_in"))
+        self.map.set_marks(len(rows), marks)
+        self._set_busy(False)
+        self._update_summary()
+        self.pos = -1
+        if self._keep is not None:
+            target = next((k for k, r in enumerate(rows) if r.nl is not None and r.nl >= self._keep), 0)
+            self.left.verticalScrollBar().setValue(target)
+            self.pos = next((k for k, (s, _e) in enumerate(self.hunks) if s >= target), len(self.hunks)) - 1
+            self._update_where()
+        elif self._first:
+            self._first = False
+            self.jump(1)
+        self._update_view()
+
+    # --- affichage ---
+    def _update_heads(self):
+        for k, h in enumerate(self.heads):
+            src = self.sources[k]
+            h.setText(self.names[k] + ("  (onglet)" if src is not None else ""))
+            h.setToolTip((src.path or src.display_name()) if src is not None else self.names[k])
+        self.setWindowTitle(f"Comparer : {self.names[0]}  ↔  {self.names[1]}")
+        self.refresh_b.setEnabled(any(s is not None for s in self.sources))
+
+    def _update_summary(self):
+        text = diff_summary(self.rows, self.hunks, self.texts[0], self.texts[1], self.opts)
+        eols = [main_eol(split_eols(t)[1], "") for t in self.texts]
+        if all(eols) and eols[0] != eols[1]:
+            text += (f"  ·  Fins de ligne : {EOL_NAMES.get(eols[0], '?')} à gauche, "
+                     f"{EOL_NAMES.get(eols[1], '?')} à droite" + (" (ignorées)" if self.opts["eol"] else ""))
+        self.label.setText(text)
+        self._update_where()
+
+    def _update_where(self):
+        n = len(self.hunks)
+        self.where.setText(f"Différence {self.pos + 1} sur {n}" if n and self.pos >= 0 else "")
+        self.prev_b.setEnabled(bool(n))
+        self.next_b.setEnabled(bool(n))
+
+    def _update_view(self):
+        first = self.left.verticalScrollBar().value()
+        lines = max(1, self.left.viewport().height() // max(1, self.left.fontMetrics().height()))
+        self.map.set_view(first, min(len(self.rows), first + lines) - 1)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._update_view()
+
+    # --- navigation ---
+    def jump(self, step):
+        if not self.hunks or self.is_busy():
+            return
+        self.pos = (self.pos + step) % len(self.hunks)
+        s, e = self.hunks[self.pos]
         for ed in (self.left, self.right):
-            ed.goto_line(line)
-        self.label.setText(f"Différence {self.pos + 1} sur {len(self.diff_starts)}")
+            ed.current_rows = (s, e)
+            ed.goto_line(s + 1)
+            ed.viewport().update()
+        self.map.current = self.pos
+        self.map.update()
+        self._update_where()
+        self._update_view()
+
+    def _goto_row(self, row):
+        lines = max(1, self.left.viewport().height() // max(1, self.left.fontMetrics().height()))
+        self.left.verticalScrollBar().setValue(max(0, row - lines // 2))
+        k = next((k for k, (s, e) in enumerate(self.hunks) if s <= row <= e), None)
+        if k is not None:
+            self.pos = k - 1
+            self.jump(1)
+
+    # --- options et actualisation ---
+    def set_option(self, key, on):
+        self.opts[key] = on
+        set_pref(f"cmp_{key}", on)
+        self.run(keep=self._top_line())
+
+    def _top_line(self):
+        first = self.left.verticalScrollBar().value()
+        return next((r.nl for r in self.rows[first:] if r.nl is not None), None) if self.rows else None
+
+    def refresh(self):
+        """Relit les onglets comparés (ceux qui sont encore ouverts) et recompare."""
+        if self.is_busy():
+            return
+        closed = []
+        for k, src in enumerate(self.sources):
+            if src is None:
+                continue
+            if src in self.win.editors():
+                self.texts[k], self.names[k] = src.content(), src.display_name()
+            else:
+                self.sources[k] = None
+                closed.append(self.names[k])
+        self._update_heads()
+        self.run(keep=self._top_line())
+        if closed:
+            self.label.setText(self.label.text() + "  ·  Onglet fermé, texte d'avant gardé : " + ", ".join(closed))
+
+    def closeEvent(self, ev):
+        self._poll.stop()
+        super().closeEvent(ev)
 
 
 # ======================================================================================
@@ -5812,6 +6373,7 @@ class MainWindow(QMainWindow):
         self.untitled_used = set()
         self.zoom_delta = 0
         self.compare_windows = []
+        self.compare_pick = None          # onglet sélectionné par ⌘+clic, à comparer avec l'onglet actif
         self.find_dialog = None
         self.regex_dialog = None
         self.tabs = QTabWidget()
@@ -5824,6 +6386,7 @@ class MainWindow(QMainWindow):
         self.tabs.tabBarDoubleClicked.connect(lambda i: self.new_doc() if i < 0 else None)
         self.tabs.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tabs.tabBar().customContextMenuRequested.connect(self.tab_menu)
+        self.tabs.tabBar().installEventFilter(self)
         self.setCentralWidget(self.tabs)
         self.results = ResultsPanel(self)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.results)
@@ -6327,11 +6890,14 @@ class MainWindow(QMainWindow):
             color = "#E3242B"
         else:
             color = "#2B7BD8"
-        self.tabs.setTabIcon(i, glyph_icon("disk", color))
+        picked = ed is self.compare_pick
+        self.tabs.setTabIcon(i, glyph_icon("compare", "#2B7BD8") if picked else glyph_icon("disk", color))
         self.tabs.setTabText(i, ed.display_name())
         tip = ed.path or ed.untitled
         if ed.disk_missing:
             tip += "\n(supprimé du disque)"
+        if picked:
+            tip += "\n(sélectionné pour comparer : clic droit › Comparer)"
         self.tabs.setTabToolTip(i, tip)
         if ed is self.current():
             self._update_title()
@@ -6363,10 +6929,33 @@ class MainWindow(QMainWindow):
 
     def tab_menu(self, pos):
         index = self.tabs.tabBar().tabAt(pos)
-        if index < 0:
-            return
+        if index >= 0:
+            self.build_tab_menu(index).exec(self.tabs.tabBar().mapToGlobal(pos))
+
+    def build_tab_menu(self, index):
         ed = self.tabs.widget(index)
         menu = QMenu(self)
+        cur, pick = self.current(), self.picked_tab()
+        if pick is not None and cur is not None and pick is not cur:
+            menu.addAction(glyph_icon("compare"), f"Comparer « {cur.display_name()} » et « {pick.display_name()} »",
+                           lambda: self.compare_tabs(cur, pick))
+        others = [e for e in self.editors() if e is not ed]
+        sub = menu.addMenu(glyph_icon("compare"), "Comparer avec")
+        names = [e.display_name() for e in others]
+        for e in others:
+            label = e.display_name()
+            if names.count(label) > 1 and e.path:
+                label += f"  —  {os.path.basename(os.path.dirname(e.path))}"
+            sub.addAction(label, lambda e=e: self.compare_tabs(ed, e))
+        sub.setEnabled(bool(others))
+        if ed is not cur:
+            key = "⌘+clic" if IS_MAC else "Ctrl+clic"
+            if ed is pick:
+                menu.addAction(f"Ne plus sélectionner pour comparer ({key})", lambda: self.set_compare_pick(None))
+            else:
+                menu.addAction(f"Sélectionner pour comparer avec l'onglet actif ({key})",
+                               lambda: self.set_compare_pick(ed))
+        menu.addSeparator()
         menu.addAction("Fermer", lambda: self.close_tab(index))
         menu.addAction("Fermer tous les autres", lambda: self.close_others(index))
         menu.addAction("Fermer tous à gauche", lambda: self.close_side(index, left=True))
@@ -6387,7 +6976,7 @@ class MainWindow(QMainWindow):
         ro = menu.addAction("Lecture seule", lambda: self.toggle_readonly(ed))
         ro.setCheckable(True)
         ro.setChecked(ed.isReadOnly())
-        menu.exec(self.tabs.tabBar().mapToGlobal(pos))
+        return menu
 
     # ------------------------------------------------------------------ ouvrir / enregistrer
     def open_dialog(self):
@@ -6637,6 +7226,8 @@ class MainWindow(QMainWindow):
                 return False
         self._unwatch(ed.path)
         self._free_untitled(ed)
+        if ed is self.compare_pick:
+            self.compare_pick = None
         self.tabs.removeTab(self.tabs.indexOf(ed))
         ed.deleteLater()
         if self.tabs.count() == 0:
@@ -7203,14 +7794,46 @@ class MainWindow(QMainWindow):
         names = [e.path or e.display_name() for e in others]
         name, ok = QInputDialog.getItem(self, "Comparer", f"Comparer « {ed.display_name()} » avec :", names, 0, False)
         if ok:
-            other = others[names.index(name)]
-            self.show_compare(ed.display_name(), ed.content(), other.display_name(), other.content(), ed.lang)
+            self.compare_tabs(ed, others[names.index(name)])
 
-    def show_compare(self, name_a, text_a, name_b, text_b, lang="text"):
-        win = CompareWindow(self, name_a, text_a, name_b, text_b, lang)
+    def show_compare(self, name_a, text_a, name_b, text_b, lang="text", src_a=None, src_b=None):
+        win = CompareWindow(self, name_a, text_a, name_b, text_b, lang, src_a, src_b)
         self.compare_windows = [w for w in self.compare_windows if w.isVisible()] + [win]
         win.show()
-        win.jump(1)
+        return win
+
+    def compare_tabs(self, a, b):
+        """Compare deux onglets (le premier à gauche) ; « Actualiser » les relira."""
+        if a is None or b is None or a is b:
+            return None
+        self.set_compare_pick(None)
+        return self.show_compare(a.display_name(), a.content(), b.display_name(), b.content(), a.lang or b.lang,
+                                 src_a=a, src_b=b)
+
+    def picked_tab(self):
+        return self.compare_pick if self.compare_pick in self.editors() else None
+
+    def set_compare_pick(self, ed):
+        old, self.compare_pick = self.compare_pick, ed
+        for e in (old, ed):
+            if e is not None and e in self.editors():
+                self._update_tab(e)
+        if ed is not None:
+            cur = self.current()
+            self.say(f"« {ed.display_name()} » sélectionné : clic droit sur un onglet › Comparer « "
+                     f"{cur.display_name() if cur else '…'} » et « {ed.display_name()} ».", 8000)
+
+    def eventFilter(self, obj, ev):
+        """⌘+clic (Ctrl+clic hors Mac) ou ⇧+clic sur un onglet : le sélectionner pour le comparer avec l'onglet
+        actif, sans quitter l'onglet actif."""
+        if ev.type() == QEvent.Type.MouseButtonPress and isinstance(obj, QTabBar) and obj is self.tabs.tabBar() \
+                and ev.button() == Qt.MouseButton.LeftButton \
+                and ev.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            ed = self.tabs.widget(self.tabs.tabBar().tabAt(ev.position().toPoint()))
+            if ed is not None and ed is not self.current():
+                self.set_compare_pick(None if ed is self.compare_pick else ed)
+                return True
+        return super().eventFilter(obj, ev)
 
     def toggle_json_panel(self):
         visible = not self.json_panel.isVisible()

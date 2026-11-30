@@ -62,7 +62,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.9"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION = "2.10"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
 VERSION_DATE = "30/11/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,8 +78,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "80a572e7fa8234f6"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "9574:67009710,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,414b196f,a2e4d541,4a7d24ad,fca7b2c0,3307dc3a,e74725a2,57200ec0,dfbb5441,06d10745,4de7532d,4919ee7e,11024d41,70943742,e146d6a6,513d1a4a,63a4a134,02ba79a0,8acb2be5,15514064,eb340a86,1f7bc78f,c4fd4f45,8c36d6a2,8a581fce,37affe6a,2988c556,38b62223,f5829e30,f99adf2e,17cde78a,8c65360f"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "0cd3483149e9d26b"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "9753:2daaae13,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,4d4a1109,72c66458,d2394b60,f9a2fad9,a949b4d2,17e1d1d0,630b251c,274e6664,89e0a3ca,96206c0f,8a8bf884,a4c66181,13ae83e9,edb43541,d358a11e,e12d0d3e,024547dc,8e998e16,1f69b042,6b9ab61a,14e9a1dd,183aa3cb,18acc51e,80c8dff3,4268ca51,8022dc2f,d5a73034,d69f5b7d,5ac3db97,56e95901,83e3c900,13b6b838"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -2063,7 +2063,9 @@ def contacts_from(meta):
 # ================================================================== liens d'un dossier
 # (type, libellé, icône, mots reconnus dans l'adresse) — dans l'ordre de reconnaissance : le plus précis d'abord
 LINK_TYPES = [
-    ("ci", "Chaîne de livraison", "lk_ci", ("/-/pipelines", "/-/jobs", "/pipelines", "jenkins", "radeon", "tekton")),
+    ("gitlabci", "Pipelines (GitLab CI)", "lk_gitlabci", ("/-/pipelines", "/-/jobs", "/-/pipeline_schedules",
+                                                          "/-/ci/", ".gitlab-ci.yml")),
+    ("ci", "Chaîne de livraison", "lk_ci", ("/pipelines", "jenkins", "radeon", "tekton")),
     ("argocd", "Déploiement (ArgoCD)", "lk_argo", ("argocd", "argo-cd", "/argo", "flux")),
     ("vault", "Secrets (Vault)", "lk_vault", ("hvault", "vault", "cyberark")),
     ("dynatrace", "Dynatrace", "lk_dyna", ("dynatrace",)),
@@ -2090,6 +2092,17 @@ def detect_link_type(url):
         if any(w in low for w in words):
             return key
     return "other"
+
+
+def pipelines_url(url):
+    """Adresse d'un projet GitLab -> page de ses pipelines (…/-/pipelines). Laisse telle quelle une adresse qui
+    pointe déjà dans le projet (…/-/…) ou qui n'est pas en https."""
+    url = (url or "").strip()
+    parts = urlsplit(url)
+    if parts.scheme != "https" or "/-/" in parts.path or parts.path.strip("/").count("/") < 1:
+        return url
+    return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}/-/pipelines" + \
+        (f"?{parts.query}" if parts.query else "")
 
 
 def link_type(link):
@@ -3666,16 +3679,16 @@ class DemoKube:
 # Qt (uniquement QtCore, QtGui et QtWidgets)
 # ======================================================================================
 
-from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRectF, QSize,  # noqa: E402
+from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize,  # noqa: E402
                             Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase,  # noqa: E402
                            QFontMetricsF, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
                            QPen, QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # noqa: E402
                                QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout,
                                QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-                               QPushButton, QScrollArea, QSplitter,
+                               QPushButton, QScrollArea, QSplitter, QSplitterHandle,
                                QStackedWidget, QTabBar, QTabWidget, QTextEdit, QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -3798,7 +3811,7 @@ QTreeWidget#list::item:hover, QTreeWidget#topo::item:hover { background: @hover;
 QTreeWidget#list::item:selected, QTreeWidget#topo::item:selected { background: @select; color: @text; }
 QTreeWidget#list::item:selected:hover, QTreeWidget#topo::item:selected:hover { background: @selhover; }
 QTreeWidget#nav { background: @body; border: none; }
-QWidget#navPane { background: @body; border-right: 1px solid @line; }
+QWidget#navPane { background: @body; }
 QLineEdit#navSearch {
     background: @chrome; border: 1px solid @border; border-radius: 4px; padding: 0 6px; min-height: 26px;
 }
@@ -4211,6 +4224,8 @@ SHAPES = {
                 ("r", 7.4, 7.4, 11.5, 8.6, _W)],
     "review": [("r", 1, 1, 15, 15, "#0f7b0f"), ("p", [(3.5, 8.5), (5, 7), (7, 9), (11.5, 4.5), (13, 6), (7, 12)], _W)],
     # liens d'un dossier : une icône par type d'outil (dessins maison, pas les logos des marques)
+    "lk_gitlabci": [("l", [(3, 8), (13, 8)], 1.2, "#8a8886"), ("c", 3, 8, 2.6, "#108548"), ("c", 8, 8, 2.6, "#108548"),
+                    ("c", 13, 8, 2.6, _W), ("o", 13, 8, 2.1, 1.1, "#1f75cb"), ("c", 13, 8, 0.9, "#1f75cb")],
     "lk_ci": [("l", [(2.5, 8), (13.5, 8)], 1.6, "#ca5010"), ("c", 3, 8, 2.3, "#ca5010"), ("c", 8, 8, 2.3, "#ca5010"),
               ("c", 13, 8, 2.3, "#ca5010")],
     "lk_code": [("l", [(5.5, 4), (1.8, 8), (5.5, 12)], 1.7, "#5d5d5d"),
@@ -4343,6 +4358,134 @@ def style_menu(menu):
         if sub is not None and sub is not menu:
             style_menu(sub)
     return menu
+
+
+class FlowLayout(QLayout):
+    """Rangée qui passe à la ligne quand la place manque (cases à cocher, boutons) : une fenêtre étroite ou un
+    panneau de gauche élargi ne coupent plus rien."""
+
+    def __init__(self, hspacing=12, vspacing=6):
+        super().__init__()
+        self._items, self._h, self._v = [], hspacing, vspacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._place(QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._place(rect, False)
+
+    def sizeHint(self):
+        w = sum(it.sizeHint().width() for it in self._items) + self._h * max(0, len(self._items) - 1)
+        h = max([it.sizeHint().height() for it in self._items] or [0])
+        return QSize(w, h)
+
+    def minimumSize(self):
+        s = QSize(0, 0)
+        for it in self._items:
+            s = s.expandedTo(it.minimumSize())
+        return s
+
+    def _place(self, rect, test):
+        x, y, line_h, right = rect.x(), rect.y(), 0, rect.x() + rect.width()
+        for it in self._items:
+            if it.isEmpty():
+                continue
+            hint = it.sizeHint()
+            if x > rect.x() and x + hint.width() > right:
+                x, y, line_h = rect.x(), y + line_h + self._v, 0
+            if not test:
+                it.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + self._h
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y()
+
+
+def labeled(text, widget):
+    """« Libellé : [champ] » gardés ensemble (pour FlowLayout)."""
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(6)
+    lay.addWidget(QLabel(text))
+    lay.addWidget(widget)
+    return box
+
+
+CENTER_MIN_WIDTH = 460                              # zone centrale : largeur minimale
+NAV_WIDTH = 290                                     # largeur d'origine du panneau de gauche
+
+
+class _GripHandle(QSplitterHandle):
+    """Poignée large (facile à attraper au pavé tactile) qui ne montre qu'un trait fin ; bleue au survol."""
+
+    def __init__(self, orientation, parent):
+        super().__init__(orientation, parent)
+        self._hot = self._down = False
+        self.setToolTip("Glisser pour changer la largeur · double-clic : largeur d'origine")
+
+    def enterEvent(self, ev):
+        self._hot = True
+        self.update()
+        super().enterEvent(ev)
+
+    def leaveEvent(self, ev):
+        self._hot = False
+        self.update()
+        super().leaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        self._down = True
+        self.update()
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._down = False
+        self.update()
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        sp = self.splitter()
+        if callable(getattr(sp, "on_reset", None)):
+            sp.on_reset(sp.indexOf(self))
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C["body"]))
+        x = self.width() // 2
+        if self._hot or self._down:
+            p.fillRect(x - 1, 0, 3, self.height(), QColor(C["selhover"]))
+        else:
+            p.fillRect(x, 0, 1, self.height(), QColor(C["line"]))
+        p.end()
+
+
+class GripSplitter(QSplitter):
+    """Séparateur de la fenêtre principale : poignées larges de 7 px (voir _GripHandle)."""
+
+    on_reset = None
+
+    def createHandle(self):
+        return _GripHandle(self.orientation(), self)
 
 
 def popup(menu, global_pos):
@@ -5099,10 +5242,10 @@ class ReviewView(QWidget):
         self.title.setObjectName("healthTitle")
         self.env = QLabel("")
         self.env.setObjectName("ovSub")
+        self.env.setWordWrap(True)
         lay.addWidget(self.title)
         lay.addWidget(self.env)
-        row = QHBoxLayout()
-        row.setSpacing(12)
+        row = FlowLayout(12, 4)
         row.addWidget(QLabel("Règles :"))
         self.boxes = {}
         for rule, label in REVIEW_RULES:
@@ -5110,9 +5253,9 @@ class ReviewView(QWidget):
             b.toggled.connect(lambda on, r=rule: self._toggle(r, on))
             self.boxes[rule] = b
             row.addWidget(b)
-        row.addStretch(1)
         lay.addLayout(row)
         self.summary = QLabel("")
+        self.summary.setWordWrap(True)
         lay.addWidget(self.summary)
         self.list = ListView()
         self.list.configure_columns([("Niveau", 100, "w"), ("Règle", 250, "w"), ("Objet", 230, "w"),
@@ -5178,15 +5321,12 @@ class ChangesView(QWidget):
         self.title = QLabel("")
         self.title.setObjectName("healthTitle")
         lay.addWidget(self.title)
-        bar = QHBoxLayout()
-        bar.setSpacing(8)
+        bar = FlowLayout(8, 6)
         self.period = QComboBox()
         self.period.addItems([p for p, _ in self.PERIODS])
         self.period.setCurrentIndex(1)
         self.period.currentIndexChanged.connect(lambda _i: self._render())
-        bar.addWidget(QLabel("Période :"))
-        bar.addWidget(self.period)
-        bar.addStretch(1)
+        bar.addWidget(labeled("Période :", self.period))
         self.snap_btn = QPushButton("Prendre une photo")
         self.snap_btn.setToolTip("Enregistre sur ce Mac la définition des objets du namespace (sans aucune valeur "
                                  "de secret), pour la comparer plus tard. Idéal juste avant une livraison.")
@@ -6313,7 +6453,7 @@ class LinkDialog(QDialog):
         self.name = QLineEdit(link.get("name", ""))
         self.name.setPlaceholderText("ex. : Pipeline de livraison (facultatif)")
         self.url = QLineEdit(link.get("url", ""))
-        self.url.setPlaceholderText("https://…")
+        self.url.setPlaceholderText("https://…   (pour les pipelines, l'adresse du projet GitLab suffit)")
         self.kind = QComboBox()
         self.kind.addItem("Automatique (d'après l'adresse)", "")
         for key, label, icon, _w in LINK_TYPES:
@@ -6344,12 +6484,20 @@ class LinkDialog(QDialog):
         self.kind.currentIndexChanged.connect(lambda _i: self._update())
         self._update()
 
+    def _final_url(self):
+        url = self.url.text().strip()
+        return pipelines_url(url) if self.kind.currentData() == "gitlabci" else url
+
     def _update(self):
         kind = self.kind.currentData() or detect_link_type(self.url.text())
-        self.detected.setText(f"Icône : {LINK_TYPE[kind][0]}" + ("" if self.kind.currentData() else " (reconnu)"))
+        text = f"Icône : {LINK_TYPE[kind][0]}" + ("" if self.kind.currentData() else " (reconnu)")
+        final = self._final_url()
+        if final != self.url.text().strip():
+            text += f"\nOuvrira la page des pipelines : {final}"
+        self.detected.setText(text)
 
     def value(self):
-        return {"name": " ".join(self.name.text().split())[:60], "url": self.url.text().strip(),
+        return {"name": " ".join(self.name.text().split())[:60], "url": self._final_url(),
                 "type": self.kind.currentData() or ""}
 
     def _ok(self):
@@ -6853,8 +7001,16 @@ class PaaSWindow(QMainWindow):
         return row
 
     def _build_body(self):
-        self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split = GripSplitter(Qt.Orientation.Horizontal)
+        self.split.setObjectName("mainSplit")
+        self.split.setHandleWidth(7)                   # large à attraper ; un trait fin au milieu (GripSplitter)
         self.split.setChildrenCollapsible(False)
+        self.split.on_reset = self._reset_split
+        self._split_timer = QTimer(self)               # largeur du panneau de gauche enregistrée dès qu'on la change
+        self._split_timer.setSingleShot(True)
+        self._split_timer.setInterval(600)
+        self._split_timer.timeout.connect(self._store_split)
+        self.split.splitterMoved.connect(lambda _pos, _i: self._split_timer.start())
         self.nav = QTreeWidget()
         self.nav.setObjectName("nav")
         self.nav.setHeaderHidden(True)
@@ -6949,16 +7105,36 @@ class PaaSWindow(QMainWindow):
         self.tabs.addTab(explorer, Icons.get("folder"), "Explorateur")
         for side in (QTabBar.ButtonPosition.LeftSide, QTabBar.ButtonPosition.RightSide):
             self.tabs.tabBar().setTabButton(0, side, None)
+        self.tabs.setMinimumWidth(CENTER_MIN_WIDTH)     # jamais bloqué par le contenu d'une vue
         self.split.addWidget(self.tabs)
         self.details = DetailsPane(self)
         self.split.addWidget(self.details)
         self.split.setStretchFactor(0, 0)
         self.split.setStretchFactor(1, 1)
         self.split.setStretchFactor(2, 0)
-        nav_w = int(self.config.settings.get("navWidth", 290) or 290)
-        self.split.setSizes([nav_w, 900, 300])
+        try:
+            nav_w = int(self.config.settings.get("navWidth", NAV_WIDTH) or NAV_WIDTH)
+        except (TypeError, ValueError):
+            nav_w = NAV_WIDTH
+        self.split.setSizes([max(180, min(nav_w, 900)), 900, 300])
         self.details.setVisible(self.act_details.isChecked())
         return self.split
+
+    def _store_split(self):
+        sizes = self.split.sizes()
+        if sizes and sizes[0] > 0 and self.config.settings.get("navWidth") != sizes[0]:
+            self.config.settings["navWidth"] = sizes[0]
+            self._save()
+
+    def _reset_split(self, index):
+        """Double-clic sur la poignée du panneau de gauche : largeur d'origine."""
+        if index != 1:
+            return
+        sizes = self.split.sizes()
+        sizes[1] += sizes[0] - NAV_WIDTH
+        sizes[0] = NAV_WIDTH
+        self.split.setSizes(sizes)
+        self._store_split()
 
     def _build_statusbar(self):
         sb = self.statusBar()
@@ -8640,6 +8816,8 @@ class PaaSWindow(QMainWindow):
         if kind == "FOLD":
             k = int(str(iid).split(SEP)[1])
             m.addAction(Glyphs.get("external"), "Ajouter un lien…", lambda: self.add_link(k))
+            m.addAction(Icons.get("lk_gitlabci"), "Ajouter les pipelines GitLab CI…",
+                        lambda: self.add_link(k, kind="gitlabci"))
             m.addAction("Renommer le dossier…", lambda: self.rename_folder(k))
             m.addAction("Code AP…", lambda: self.set_folder_code(k))
             m.addAction("Supprimer le dossier…", lambda: self.delete_folder(k))
@@ -9133,11 +9311,12 @@ class PaaSWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl(url))
         self.flash(f"Ouvert dans le navigateur : {url}", 5000)
 
-    def add_link(self, k, link=None):
+    def add_link(self, k, link=None, kind=""):
         folders = self.config.data.get("folders", [])
         if not 0 <= k < len(folders):
             return
-        link = link or LinkDialog.ask(self, f"Ajouter un lien à « {folders[k]['name']} »")
+        title = f"{'Ajouter les pipelines GitLab CI' if kind == 'gitlabci' else 'Ajouter un lien'} à « {folders[k]['name']} »"
+        link = link or LinkDialog.ask(self, title, {"type": kind} if kind else None)
         if not link:
             return
         folders[k].setdefault("links", []).append(link)

@@ -62,7 +62,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.10"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION = "2.12"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
 VERSION_DATE = "30/11/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,8 +78,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "0cd3483149e9d26b"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "9753:2daaae13,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,4d4a1109,72c66458,d2394b60,f9a2fad9,a949b4d2,17e1d1d0,630b251c,274e6664,89e0a3ca,96206c0f,8a8bf884,a4c66181,13ae83e9,edb43541,d358a11e,e12d0d3e,024547dc,8e998e16,1f69b042,6b9ab61a,14e9a1dd,183aa3cb,18acc51e,80c8dff3,4268ca51,8022dc2f,d5a73034,d69f5b7d,5ac3db97,56e95901,83e3c900,13b6b838"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "51cbcc2cf411bea7"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "9906:c119f33c,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,4d4a1109,72c66458,d2394b60,f9a2fad9,a949b4d2,17e1d1d0,92ca2c92,274e6664,89e0a3ca,96206c0f,8a8bf884,a4c66181,13ae83e9,edb43541,d358a11e,e12d0d3e,024547dc,8e998e16,1f69b042,6b9ab61a,553a828e,61a68a76,90b7f9ea,5294ec4b,551c578d,d6b36b2b,908d3983,729e188c,4dafa425,d4dcf6e6,6ca70bd5,50f1a8a5"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -3683,7 +3683,7 @@ from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRect,
                             Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase,  # noqa: E402
                            QFontMetricsF, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
-                           QPen, QPixmap, QPolygonF, QSyntaxHighlighter, QTextCharFormat, QTextCursor)
+                           QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # noqa: E402
                                QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout,
@@ -7023,6 +7023,9 @@ class PaaSWindow(QMainWindow):
         self.nav.setAcceptDrops(True)
         self.nav.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
         self.nav.viewport().installEventFilter(self)
+        for keys, step in (("Alt+Up", -1), ("Alt+Down", 1)):        # ⌥↑ / ⌥↓ : ordre d'un lien ou d'un favori
+            QShortcut(QKeySequence(keys), self.nav, activated=lambda s=step: self._move_current_item(s),
+                      context=Qt.ShortcutContext.WidgetShortcut)
         self.nav.itemExpanded.connect(lambda it: self._expand(it.data(0, Qt.ItemDataRole.UserRole)))
         self.nav.currentItemChanged.connect(self._nav_current)
         self.nav.itemClicked.connect(self._nav_clicked)
@@ -8812,6 +8815,11 @@ class PaaSWindow(QMainWindow):
             m.addAction(Glyphs.get("external"), "Ouvrir dans le navigateur", lambda: self.open_user_link(ln))
             m.addAction(Glyphs.get("copy"), "Copier l'adresse", lambda: self._copy(ln.get("url", "")))
             m.addAction("Modifier le lien…", lambda: self.edit_link(k, j))
+            n_links = len(self.config.data["folders"][k].get("links", []))
+            up = m.addAction(Glyphs.get("chevup"), "Monter\t⌥↑", lambda: self.move_link(k, j, j - 1))
+            up.setEnabled(j > 0)
+            down = m.addAction(Glyphs.get("chevdown"), "Descendre\t⌥↓", lambda: self.move_link(k, j, j + 1))
+            down.setEnabled(j < n_links - 1)
             m.addAction("Retirer le lien…", lambda: self.remove_link(k, j))
         if kind == "FOLD":
             k = int(str(iid).split(SEP)[1])
@@ -8833,6 +8841,11 @@ class PaaSWindow(QMainWindow):
             style_menu(sub)
             self._folder_menu(m, lambda n: self.move_favorite(i, n), fav.get("folder", ""),
                               lambda: self.new_folder(fav_index=i))
+            sib = self._fav_siblings(i)
+            up = m.addAction(Glyphs.get("chevup"), "Monter\t⌥↑", lambda: self.move_favorite_order(i, -1))
+            up.setEnabled(sib.index(i) > 0)
+            down = m.addAction(Glyphs.get("chevdown"), "Descendre\t⌥↓", lambda: self.move_favorite_order(i, 1))
+            down.setEnabled(sib.index(i) < len(sib) - 1)
             m.addAction(Glyphs.get("star"), "Retirer des favoris", lambda: self.remove_favorite(i))
         elif loc and loc.get("cid") and kind in ("N", "V", "C"):
             in_fav = self._fav_index(self._fav_key(loc)) is not None
@@ -9218,12 +9231,86 @@ class PaaSWindow(QMainWindow):
         return text + (f"  · {f['env']}" if f.get("env") else "")
 
     def _fav_members(self, folder):
-        favs = self.config.data.get("favorites", [])
-        return sorted((i for i, f in enumerate(favs) if f.get("folder", "") == folder),
-                      key=lambda i: (ENV_ORDER.get(favs[i].get("env", ""), 3), self._fav_text(favs[i]).lower()))
+        """Favoris d'un dossier, dans l'ordre choisi par l'utilisateur (ordre de la liste enregistrée)."""
+        return [i for i, f in enumerate(self.config.data.get("favorites", [])) if f.get("folder", "") == folder]
 
-    def _render_favorites(self):
-        expanded = self.nav_items["FAVS"].isExpanded() if "FAVS" in self.nav_items else True
+    def _ensure_fav_order(self):
+        """Une seule fois (2.12) : l'ordre manuel remplace le tri automatique (environnement puis nom) ; on part de
+        l'ordre affiché jusque-là pour que rien ne bouge."""
+        data = self.config.data
+        if data.get("favOrder"):
+            return
+        favs = data.get("favorites", [])
+        for d in data.get("folders", []):
+            idx = [i for i, f in enumerate(favs) if f.get("folder", "") == d["name"]]
+            ordered = sorted(idx, key=lambda i: (ENV_ORDER.get(favs[i].get("env", ""), 3),
+                                                 self._fav_text(favs[i]).lower()))
+            picked = [favs[i] for i in ordered]
+            for pos, fav in zip(idx, picked):
+                favs[pos] = fav
+        data["favOrder"] = 1
+        self._save()
+
+    def _fav_group(self, f):
+        names = {d["name"] for d in self.config.data.get("folders", [])}
+        return f.get("folder", "") if f.get("folder", "") in names else ""
+
+    def _fav_siblings(self, i):
+        """Favoris affichés au même niveau que le favori i (même dossier, ou hors dossier), dans l'ordre."""
+        favs = self.config.data.get("favorites", [])
+        group = self._fav_group(favs[i])
+        return [x for x, f in enumerate(favs) if self._fav_group(f) == group]
+
+    def move_favorite_order(self, i, step):
+        """Monter (-1) ou descendre (+1) un favori parmi ceux de son dossier."""
+        favs = self.config.data.get("favorites", [])
+        if not 0 <= i < len(favs):
+            return
+        sib = self._fav_siblings(i)
+        pos = sib.index(i) + step
+        if 0 <= pos < len(sib):
+            self._reorder_favorite(i, sib[pos])
+
+    def _reorder_favorite(self, i, t):
+        """Le favori i prend la place du favori t (même dossier)."""
+        favs = self.config.data.get("favorites", [])
+        if i == t or not (0 <= i < len(favs) and 0 <= t < len(favs)):
+            return
+        favs.insert(t, favs.pop(i))
+        self._save()
+        self._render_favorites(open_folder=self._fav_group(favs[t]) or None)
+        self._select_nav(f"FAV{SEP}{t}")
+        if self.loc.get("view") == "folder":
+            self.load_view()
+
+    def _drop_fav_order(self, src_iid, tgt_iid):
+        """Glisser un favori sur un autre favori du même dossier : (i, t) pour qu'il prenne sa place ; sur son propre
+        dossier (ou sur « Favoris » pour un favori hors dossier) : il passe en premier. Sinon None."""
+        src, tgt = str(src_iid).split(SEP), str(tgt_iid or "").split(SEP)
+        favs = self.config.data.get("favorites", [])
+        if src[0] != "FAV" or tgt[0] not in ("FAV", "FOLD", "FAVS"):
+            return None
+        i = int(src[1])
+        if not 0 <= i < len(favs):
+            return None
+        group = self._fav_group(favs[i])
+        if tgt[0] == "FAV":
+            t = int(tgt[1])
+            if not 0 <= t < len(favs) or self._fav_group(favs[t]) != group:
+                return None
+        else:
+            target_group = (self._loc_from_iid(tgt_iid) or {}).get("folder", "") if tgt[0] == "FOLD" else ""
+            if target_group != group:
+                return None
+            t = self._fav_siblings(i)[0]
+        return None if t == i else (i, t)
+
+    def _render_favorites(self, open_folder=None):
+        """Nœud « Favoris ». Au lancement, les dossiers sont repliés ; ensuite chacun garde son état (un dossier
+        créé, ou dans lequel on vient de ranger quelque chose, s'ouvre)."""
+        self._ensure_fav_order()
+        first = "FAVS" not in self.nav_items
+        expanded = True if first else self.nav_items["FAVS"].isExpanded()
         folders = self.config.data.setdefault("folders", [])
         closed = {d["name"] for k, d in enumerate(folders)
                   if f"FOLD{SEP}{k}" in self.nav_items and not self.nav_items[f"FOLD{SEP}{k}"].isExpanded()}
@@ -9250,9 +9337,10 @@ class PaaSWindow(QMainWindow):
                 kind = link_type(ln)
                 lit = self._nav_add(fiid, f"LNK{SEP}{k}{SEP}{j}", ln.get("name") or LINK_TYPE[kind][0],
                                     LINK_TYPE[kind][1])
-                lit.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                lit.setToolTip(0, f"{LINK_TYPE[kind][0]} · {ln.get('url', '')}")
-            fit.setExpanded(d["name"] not in closed)
+                lit.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled)
+                lit.setToolTip(0, f"{LINK_TYPE[kind][0]} · {ln.get('url', '')}\n"
+                                  "Glisser sur un autre lien du dossier (ou ⌥↑ / ⌥↓) pour changer l'ordre")
+            fit.setExpanded(d["name"] == open_folder or (not first and d["name"] not in closed))
         for i, f in enumerate(favs):
             if f.get("folder", "") not in names:
                 self._fav_item("FAVS", i, f)
@@ -9270,7 +9358,8 @@ class PaaSWindow(QMainWindow):
         it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled)
         cl = self.clusters.get((f.get("acc"), f.get("cid")), {})
         it.setToolTip(0, " › ".join(x for x in (f.get("acc"), cl.get("name") if cl.get("name") != f.get("acc")
-                                                else "", f.get("ns")) if x))
+                                                else "", f.get("ns")) if x) +
+                      "\nGlisser sur un autre favori du dossier (ou ⌥↑ / ⌥↓) pour changer l'ordre")
         return it
 
     # ------------------------------------------------------------------ dossiers d'application
@@ -9336,6 +9425,51 @@ class PaaSWindow(QMainWindow):
         self._save()
         self._render_favorites()
         self._update_links_bar()
+
+    def move_link(self, k, j, j2):
+        """Change la place d'un lien dans son dossier (ordre de l'arbre et de la barre des liens)."""
+        try:
+            links = self.config.data["folders"][k]["links"]
+        except (IndexError, KeyError):
+            return
+        if not (0 <= j < len(links) and 0 <= j2 < len(links)) or j == j2:
+            return
+        links.insert(j2, links.pop(j))
+        self._save()
+        self._render_favorites(open_folder=self.config.data["folders"][k]["name"])
+        self._update_links_bar()
+        self._select_nav(f"LNK{SEP}{k}{SEP}{j2}")
+
+    def _select_nav(self, iid):
+        """Sélectionne un élément de l'arbre sans ouvrir sa vue (après un changement d'ordre : ⌥↑ / ⌥↓ enchaînés)."""
+        item = self.nav_items.get(iid)
+        if item is None:
+            return
+        self._syncing = True
+        try:
+            self.nav.setCurrentItem(item)
+        finally:
+            self._syncing = False
+
+    def _move_current_item(self, step):
+        """⌥↑ / ⌥↓ sur un lien ou un favori sélectionné dans l'arbre."""
+        item = self.nav.currentItem()
+        iid = str(item.data(0, Qt.ItemDataRole.UserRole) or "") if item is not None else ""
+        if iid.startswith("LNK" + SEP):
+            k, j = (int(x) for x in iid.split(SEP)[1:3])
+            self.move_link(k, j, j + step)
+        elif iid.startswith("FAV" + SEP):
+            self.move_favorite_order(int(iid.split(SEP)[1]), step)
+
+    def _drop_link(self, src_iid, tgt_iid):
+        """Glisser un lien : (dossier, place actuelle, nouvelle place) si on le dépose sur un lien du même dossier
+        (il prend sa place) ou sur son dossier (il passe en premier) ; sinon None."""
+        src, tgt = str(src_iid).split(SEP), str(tgt_iid or "").split(SEP)
+        if src[0] != "LNK" or tgt[0] not in ("LNK", "FOLD") or tgt[1:2] != src[1:2]:
+            return None
+        k, j = int(src[1]), int(src[2])
+        j2 = int(tgt[2]) if tgt[0] == "LNK" else 0
+        return None if j2 == j else (k, j, j2)
 
     def remove_link(self, k, j):
         try:
@@ -9424,11 +9558,14 @@ class PaaSWindow(QMainWindow):
         favs = self.config.data.get("favorites", [])
         if not 0 <= i < len(favs):
             return
-        favs[i]["folder"] = folder or ""
+        fav = favs[i]
+        if fav.get("folder", "") != (folder or ""):
+            favs.append(favs.pop(i))                   # arrive en dernier dans son nouveau dossier
+        fav["folder"] = folder or ""
         self._save()
-        self._render_favorites()
-        self.flash(f"« {favs[i].get('label')} » rangé dans « {folder} »." if folder else
-                   f"« {favs[i].get('label')} » sorti de son dossier.")
+        self._render_favorites(open_folder=folder or None)
+        self.flash(f"« {fav.get('label')} » rangé dans « {folder} »." if folder else
+                   f"« {fav.get('label')} » sorti de son dossier.")
         if self.loc.get("view") == "folder":
             self.load_view()
 
@@ -9503,12 +9640,28 @@ class PaaSWindow(QMainWindow):
             return True
         siid = str(src.data(0, Qt.ItemDataRole.UserRole) or "")
         if ev.type() == QEvent.Type.DragEnter:
-            if siid.split(SEP)[0] in ("FAV", "N"):
+            if siid.split(SEP)[0] in ("FAV", "N", "LNK"):
                 ev.acceptProposedAction()
             else:
                 ev.ignore()
             return True
         tgt = self.nav.itemAt(ev.position().toPoint())
+        if siid.startswith("LNK" + SEP):                # un lien : on change son ordre dans son dossier
+            move = self._drop_link(siid, tgt.data(0, Qt.ItemDataRole.UserRole) if tgt is not None else "")
+            if move is None:
+                ev.ignore()
+                return True
+            ev.acceptProposedAction()
+            if ev.type() == QEvent.Type.Drop:
+                QTimer.singleShot(0, lambda: self.move_link(*move))
+            return True
+        if siid.startswith("FAV" + SEP):                # un favori sur un favori de son dossier : changer l'ordre
+            order = self._drop_fav_order(siid, tgt.data(0, Qt.ItemDataRole.UserRole) if tgt is not None else "")
+            if order is not None:
+                ev.acceptProposedAction()
+                if ev.type() == QEvent.Type.Drop:
+                    QTimer.singleShot(0, lambda: self._reorder_favorite(*order))
+                return True
         folder = self._drop_folder(siid, tgt.data(0, Qt.ItemDataRole.UserRole) if tgt is not None else "")
         if folder is None:
             ev.ignore()

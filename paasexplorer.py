@@ -62,8 +62,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.8"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
-VERSION_DATE = "29/11/2026"
+VERSION = "2.9"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION_DATE = "30/11/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -78,8 +78,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "c5c32d839f4a98a8"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "9572:f5442b2c,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,414b196f,a2e4d541,4a7d24ad,fca7b2c0,3307dc3a,e74725a2,57200ec0,dfbb5441,db9a3188,00fa7795,fc1f2c3f,5020f35d,effee4b7,1e05bc71,befe43e4,3ab89f97,9be9a4cb,2ce1defb,924e78c2,04b2d600,394eb493,097b1305,7c208041,3f6553b6,063dc86c,b39916b5,2920d8ee,35b67721,bb9a9d0d,6f86f027,acb86849"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "80a572e7fa8234f6"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "9574:67009710,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,414b196f,a2e4d541,4a7d24ad,fca7b2c0,3307dc3a,e74725a2,57200ec0,dfbb5441,06d10745,4de7532d,4919ee7e,11024d41,70943742,e146d6a6,513d1a4a,63a4a134,02ba79a0,8acb2be5,15514064,eb340a86,1f7bc78f,c4fd4f45,8c36d6a2,8a581fce,37affe6a,2988c556,38b62223,f5829e30,f99adf2e,17cde78a,8c65360f"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -4136,7 +4136,9 @@ class Glyphs:
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.scale(px / 16.0, px / 16.0)
-        _DRAW[name](p, color or C["text"])
+        draw = _DRAW.get(name)
+        if draw is not None:                  # nom inconnu : icône vide plutôt qu'un menu qui ne s'ouvre pas
+            draw(p, color or C["text"])
         p.end()
         return pm
 
@@ -8627,7 +8629,7 @@ class PaaSWindow(QMainWindow):
         if loc:
             m.addAction("Ouvrir", lambda: self.navigate(loc))
         if kind == "FAVS":
-            m.addAction(Glyphs.get("folder"), "Nouveau dossier d'application…", lambda: self.new_folder())
+            m.addAction(Icons.get("folder"), "Nouveau dossier d'application…", lambda: self.new_folder())
         if kind == "LNK":
             k, j = (int(x) for x in str(iid).split(SEP)[1:3])
             ln = self._link_from_iid(iid)
@@ -8675,7 +8677,7 @@ class PaaSWindow(QMainWindow):
             m.addAction(Glyphs.get("refresh"), "Se reconnecter (nouveau code)",
                         lambda: (self._drop_session((loc["acc"], loc["cid"])), self.navigate(loc)
                                  if self.loc != loc else self.load_view()))
-        if loc and loc["acc"] in self.account_meta and loc["view"] in ("account", "cluster") \
+        if loc and loc.get("acc") in self.account_meta and loc.get("view") in ("account", "cluster") \
                 and (loc["view"] == "account" or self._is_direct(self.account_meta[loc["acc"]])):
             if loc["view"] == "account":
                 m.addAction(Glyphs.get("refresh"), "Se reconnecter (nouveau code)",
@@ -9276,7 +9278,7 @@ class PaaSWindow(QMainWindow):
         return ""
 
     def _folder_menu(self, m, on_pick, current=None, new=None):
-        sub = m.addMenu(Glyphs.get("folder"), "Ranger dans le dossier")
+        sub = m.addMenu(Icons.get("folder"), "Ranger dans le dossier")
         for d in self.config.data.get("folders", []):
             a = sub.addAction(d["name"] + (f"  · {d['code']}" if d.get("code") else ""),
                               lambda n=d["name"]: on_pick(n))

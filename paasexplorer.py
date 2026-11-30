@@ -62,7 +62,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.14"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION = "2.15"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
 VERSION_DATE = "30/11/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,8 +78,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "5c27e75d8599d05e"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "9953:0de8a19a,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,4d4a1109,72c66458,d2394b60,f9a2fad9,a949b4d2,17e1d1d0,92ca2c92,274e6664,89e0a3ca,b396dd40,dcfce77f,3298e41c,b9259119,bcb25810,c23a05e1,c3600f4e,2e44ac64,de56909c,25253d26,8c7c92f2,a9b8b1bb,63d360dc,e278e0c4,218cc826,5f141a39,476f2211,b95ccb53,fe26c2db,ec50fced,51bf7996,4304e69d,4b2a7ac4"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "4cdd0dae6a1982a5"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "10020:ae53d384,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,4d4a1109,72c66458,d2394b60,f9a2fad9,a949b4d2,17e1d1d0,92ca2c92,274e6664,89e0a3ca,e03ad409,dd3ec29b,f8e159ba,b5a1f425,ca13df34,12e1ff7c,b2cc681b,f2cfa8b3,a0c272ac,847e9b13,ac0da3da,9d0e1182,5085b069,bbc6e358,b91988d8,51ed3a48,e420fa70,d5174022,053e5bff,d315d698,11d9ec5a,c4cd53d5,94147e09,3ae4a0fb"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -4432,6 +4432,7 @@ def labeled(text, widget):
 
 
 FOLDER_ROLE = Qt.ItemDataRole.UserRole + 1          # nom du dossier sur son élément de l'arbre
+FAVKEY_ROLE = Qt.ItemDataRole.UserRole + 2          # identité du favori sur son élément de l'arbre
 CENTER_MIN_WIDTH = 460                              # zone centrale : largeur minimale
 NAV_WIDTH = 290                                     # largeur d'origine du panneau de gauche
 
@@ -7296,7 +7297,7 @@ class PaaSWindow(QMainWindow):
         loc = self._loc_from_iid(item.data(0, Qt.ItemDataRole.UserRole) or "")
         if loc and loc != self.loc:
             self.navigate(loc)
-        elif not loc and str(item.data(0, Qt.ItemDataRole.UserRole)).startswith("G" + SEP):
+        elif not loc and self._base_iid(item.data(0, Qt.ItemDataRole.UserRole)).startswith("G" + SEP):
             item.setExpanded(not item.isExpanded())
 
     # ------------------------------------------------------------------ connexions et comptes
@@ -7534,6 +7535,8 @@ class PaaSWindow(QMainWindow):
         t = p[0]
         if p[-1] == "~":
             return None
+        if t == "FX" and len(p) > 2:
+            return self._loc_from_iid(SEP.join(p[2:]))
         if t == "FAV" and len(p) == 2 and p[1].isdigit():
             favs = self.config.data.get("favorites", [])
             return self._fav_loc(favs[int(p[1])]) if int(p[1]) < len(favs) else None
@@ -7580,6 +7583,10 @@ class PaaSWindow(QMainWindow):
 
     def _sync_nav(self):
         loc = self.loc
+        cur = self.nav.currentItem()
+        ciid = str(cur.data(0, Qt.ItemDataRole.UserRole) or "") if cur is not None else ""
+        if ciid.startswith(("FAV" + SEP, "FOLD" + SEP, "FX" + SEP)) and self._loc_from_iid(ciid) == loc:
+            return               # ouvert depuis un favori (ou son arbre) : la sélection y reste, l'arbre des clusters ne bouge pas
         if loc.get("ns") and loc.get("cid"):
             niid = f"N{SEP}{loc['acc']}{SEP}{loc['cid']}{SEP}{loc['ns']}"
             if niid in self.nav_items:
@@ -7591,10 +7598,6 @@ class PaaSWindow(QMainWindow):
                         if str(g).startswith("G" + SEP) and any(str(c).endswith(SEP + loc["res"]["key"])
                                                                 for c in self._nav_children(g)):
                             self.nav_items[g].setExpanded(True)
-        cur = self.nav.currentItem()
-        ciid = str(cur.data(0, Qt.ItemDataRole.UserRole) or "") if cur is not None else ""
-        if ciid.startswith(("FAV" + SEP, "FOLD" + SEP)) and self._loc_from_iid(ciid) == loc:
-            return                                     # ouvert depuis un favori : il reste sélectionné (⌥↑ / ⌥↓)
         iid = self._nav_iid(loc)
         it = self.nav_items.get(iid) if iid else None
         self._syncing = True
@@ -7831,6 +7834,8 @@ class PaaSWindow(QMainWindow):
                           on_err=lambda e: self.nav_items.get(iid) and self.nav_items[iid].setExpanded(False))
         elif t == "N":
             self._fill_namespace(p[1], p[2], p[3])
+        elif t == "FAV" and len(p) >= 2 and p[1].isdigit():
+            self._fill_fav(int(p[1]))
 
     def _fill_clusters(self, acc, clusters):
         iid = f"A{SEP}{acc}"
@@ -8012,24 +8017,55 @@ class PaaSWindow(QMainWindow):
         if niid not in self.nav_items:
             return
         self._nav_clear(niid)
+        self._ns_tree(niid, acc, cid, ns, None, self.clusters.get((acc, cid), {}).get("type"))
+
+    def _ns_tree(self, parent, acc, cid, ns, wrap, cl_type):
+        """Les vues d'un namespace (vue d'ensemble, topologie, groupes de ressources…) sous parent. wrap change les
+        identifiants (sous un favori : FX::n° du favori::identifiant habituel). Aucune requête."""
+        wrap = wrap or (lambda x: x)
         base = f"V{SEP}{acc}{SEP}{cid}{SEP}{ns}{SEP}"
-        cl = self.clusters.get((acc, cid), {})
         for v, label, icon in (("overview", "Vue d'ensemble", "overview"), ("topology", "Topologie", "topology"),
                                ("helm", "Charts Helm", "helm")):
-            self._nav_add(niid, base + v, label, icon)
+            self._nav_add(parent, wrap(base + v), label, icon)
         for gname, _gicon, keys in NAV_GROUPS:
-            giid = f"G{SEP}{acc}{SEP}{cid}{SEP}{ns}{SEP}{gname}"
-            self._nav_add(niid, giid, gname, "folder")
+            giid = wrap(f"G{SEP}{acc}{SEP}{cid}{SEP}{ns}{SEP}{gname}")
+            self._nav_add(parent, giid, gname, "folder")
             for k in keys:
-                if k in OPENSHIFT_ONLY and cl.get("type") != "openshift":
+                if k in OPENSHIFT_ONLY and cl_type != "openshift":
                     continue
                 r = CATALOG_BY_KEY[k]
-                self._nav_add(giid, base + k, r["label"], r["icon"])
-        self._nav_add(niid, base + "events", "Événements", "event")
-        self._nav_add(niid, base + "changes", "Changements", "history")
-        self._nav_add(niid, base + "review", "Revue avant mise en prod", "review")
-        self._nav_add(niid, base + "greenops", "GreenOps", "green")
-        self._nav_add(niid, base + "all", "Tous les objets", "all")
+                self._nav_add(giid, wrap(base + k), r["label"], r["icon"])
+        self._nav_add(parent, wrap(base + "events"), "Événements", "event")
+        self._nav_add(parent, wrap(base + "changes"), "Changements", "history")
+        self._nav_add(parent, wrap(base + "review"), "Revue avant mise en prod", "review")
+        self._nav_add(parent, wrap(base + "greenops"), "GreenOps", "green")
+        self._nav_add(parent, wrap(base + "all"), "Tous les objets", "all")
+
+    def _fill_fav(self, i):
+        """Sous un favori de namespace : le même arbre que sous le namespace dans les clusters (sans requête ; la
+        connexion se fait quand on ouvre une vue, comme pour le favori lui-même)."""
+        favs = self.config.data.get("favorites", [])
+        iid = f"FAV{SEP}{i}"
+        if not 0 <= i < len(favs) or iid not in self.nav_items:
+            return
+        f = favs[i]
+        loc = self._fav_loc(f) or {}
+        if not loc.get("ns"):
+            return
+        cl_type = self.clusters.get((loc["acc"], loc["cid"]), {}).get("type")
+        if cl_type and f.get("type") != cl_type:
+            f["type"] = cl_type                        # retenu pour la prochaine fois (cluster pas encore connu)
+            self._save()
+        self._nav_clear(iid)
+        prefix = f"FX{SEP}{i}{SEP}"
+        self._ns_tree(iid, loc["acc"], loc["cid"], loc["ns"], lambda x: prefix + x,
+                      cl_type or f.get("type") or "openshift")
+
+    @staticmethod
+    def _base_iid(iid):
+        """Identifiant habituel d'un élément de l'arbre (sans le préfixe FX::n° des vues sous un favori)."""
+        p = str(iid or "").split(SEP)
+        return SEP.join(p[2:]) if p[0] == "FX" and len(p) > 2 else str(iid or "")
 
     def toggle_system(self, on):
         self.config.settings["showSystemNamespaces"] = bool(on)
@@ -8807,7 +8843,7 @@ class PaaSWindow(QMainWindow):
             m.addAction(self.act_add)
             popup(m, gpos)
             return
-        iid = it.data(0, Qt.ItemDataRole.UserRole) or ""
+        iid = self._base_iid(it.data(0, Qt.ItemDataRole.UserRole) or "")
         loc = self._loc_from_iid(iid)
         kind = str(iid).split(SEP)[0]
         if loc:
@@ -9324,6 +9360,19 @@ class PaaSWindow(QMainWindow):
         folders = self.config.data.setdefault("folders", [])
         closed = {it.data(0, FOLDER_ROLE) for iid, it in self.nav_items.items()
                   if str(iid).startswith("FOLD" + SEP) and not it.isExpanded()}
+        fav_open = {}                                   # favoris dépliés -> vues dépliées dans leur arbre
+        for iid, it in self.nav_items.items():
+            if str(iid).startswith("FAV" + SEP) and it.data(0, FAVKEY_ROLE) and it.isExpanded():
+                fav_open[it.data(0, FAVKEY_ROLE)] = {self._base_iid(x) for x in self._descendants(it)
+                                                     if x in self.nav_items and self.nav_items[x].isExpanded()}
+        cur = self.nav.currentItem() if hasattr(self, "nav") else None
+        cur_fx = None                                   # vue sélectionnée dans l'arbre d'un favori
+        if cur is not None and str(cur.data(0, Qt.ItemDataRole.UserRole) or "").startswith("FX" + SEP):
+            par = cur
+            while par is not None and not str(par.data(0, Qt.ItemDataRole.UserRole) or "").startswith("FAV" + SEP):
+                par = par.parent()
+            if par is not None:
+                cur_fx = (par.data(0, FAVKEY_ROLE), self._base_iid(cur.data(0, Qt.ItemDataRole.UserRole)))
         self._nav_remove("FAVS")
         favs = self.config.data.get("favorites", [])
         root = self._nav_add(None, "FAVS", "Favoris", "fav", index=0)
@@ -9357,9 +9406,25 @@ class PaaSWindow(QMainWindow):
         for i, f in enumerate(favs):
             if f.get("folder", "") not in names:
                 self._fav_item("FAVS", i, f)
+        for i, f in enumerate(favs):
+            key = self._fav_id(f)
+            if key in fav_open and f"FAV{SEP}{i}" in self.nav_items:
+                self._fill_fav(i)
+                self.nav_items[f"FAV{SEP}{i}"].setExpanded(True)
+                for base in fav_open[key]:
+                    sub = self.nav_items.get(f"FX{SEP}{i}{SEP}{base}")
+                    if sub is not None:
+                        sub.setExpanded(True)
+            if cur_fx and cur_fx[0] == key:
+                self._select_nav(f"FX{SEP}{i}{SEP}{cur_fx[1]}")
         root.setExpanded(expanded)
         if self.nav_search.text() if hasattr(self, "nav_search") else "":
             self._filter_nav(self.nav_search.text())
+
+    @staticmethod
+    def _fav_id(f):
+        """Identité stable d'un favori (son n° change quand on change l'ordre)."""
+        return SEP.join(str(f.get(k) or "") for k in ("acc", "cid", "ns", "view", "res"))
 
     def _fav_item(self, parent, i, f):
         icon = {"topology": "topology", "helm": "helm", "all": "all", "cluster": "openshift", "review": "review",
@@ -9367,7 +9432,9 @@ class PaaSWindow(QMainWindow):
                                                                "folder" if not f.get("folder") else "overview")
         if f.get("view") == "list":
             icon = (CATALOG_BY_KEY.get(f.get("res", "")) or {}).get("icon", "doc")
-        it = self._nav_add(parent, f"FAV{SEP}{i}", self._fav_text(f), icon)
+        it = self._nav_add(parent, f"FAV{SEP}{i}", self._fav_text(f), icon,
+                           placeholder="" if f.get("ns") else None)
+        it.setData(0, FAVKEY_ROLE, self._fav_id(f))
         it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled)
         cl = self.clusters.get((f.get("acc"), f.get("cid")), {})
         it.setToolTip(0, " › ".join(x for x in (f.get("acc"), cl.get("name") if cl.get("name") != f.get("acc")

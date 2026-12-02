@@ -50,8 +50,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "AAP Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.0"           # à augmenter à chaque modification
-VERSION_DATE = "01/12/2026"
+VERSION = "1.1"           # à augmenter à chaque modification
+VERSION_DATE = "02/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -66,8 +66,8 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "e92d0e2b6edde5ad"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "6619:b445eb67,38302058,ade58cf6,7f31f0bf,bfb0e314,7a083601,8443b788,8a324301,04270d60,d7ab46bc,d67ad416,8a1ee28c,1c93cff6,4507b3b3,622bf963,df22639b,a034807e,7f3e0ddd,1d802cba,c8e9de67,c27122af,4ab18f16,b8e7c43a,22150e15,8bdb66dc,00b1c833,16b0dc9d"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
+EMPREINTE = "7bb9a0f4bde297b6"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
+REPERES = "7851:0adb07b3,38302058,ade58cf6,483c90db,6423905c,62883b2c,497cb238,1adf05bb,91113174,382b19a6,8d29aa56,bacb6c4a,2455767e,ee44d7ba,d1b25832,ccc80191,e35e5273,851404d3,dd4ef9f5,7c40dc2b,4267e9b1,907d53b3,5cf3b836,707567b4,ae268048,ab9b85fa,d7259d09,c40dbb7e,551139f9,7ccedde3,98b72f7a,1cb3a50c"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
 
 def _texte_compare(path):
@@ -840,25 +840,108 @@ def value_contains(v, needle):
     return any(n in t.casefold() for t in _leaf_texts(v))
 
 
+def value_equals(v, needle):
+    """« égal », sans tenir compte des majuscules ; une liste correspond si un de ses éléments est égal."""
+    n = needle.strip().casefold()
+    return any(t.strip().casefold() == n for t in _leaf_texts(v))
+
+
 def match_vars(variables, criteria):
-    """Toutes les conditions (nom, texte) doivent être vraies. Nom vide : n'importe quelle variable.
-    Les variables qui ressemblent à des secrets ne sont jamais fouillées."""
+    """Toutes les conditions doivent être vraies : (nom, texte) = « contient », (nom, texte, "eq") = « égal ».
+    Nom vide : n'importe quelle variable. Les variables qui ressemblent à des secrets ne sont jamais fouillées."""
     safe = mask_vars(variables or {})
-    for name, needle in criteria:
-        needle = (needle or "").strip()
-        name = (name or "").strip()
+    for crit in criteria:
+        name, needle = (crit[0] or "").strip(), (crit[1] or "").strip()
+        test = value_equals if len(crit) > 2 and crit[2] == "eq" else value_contains
         if not needle and not name:
             continue
         if not name:
-            if not value_contains({k: v for k, v in safe.items() if v != MASK}, needle):
+            if not test({k: v for k, v in safe.items() if v != MASK}, needle):
                 return False
             continue
         ok, v = var_lookup(safe, name)
         if not ok or v == MASK:
             return False
-        if needle and not value_contains(v, needle):
+        if needle and not test(v, needle):
             return False
     return True
+
+
+def var_names_stats(var_dicts):
+    """{nom: nombre de jobs} : variables de premier niveau, et « a.b » pour les clés d'un dictionnaire.
+    Les variables qui ressemblent à des secrets sont ignorées."""
+    counts = {}
+    for d in var_dicts:
+        for k, v in mask_vars(d or {}).items():
+            if v == MASK:
+                continue
+            counts[k] = counts.get(k, 0) + 1
+            if isinstance(v, dict):
+                for k2, v2 in v.items():
+                    if v2 != MASK and not isinstance(v2, (dict, list)):
+                        name = f"{k}.{k2}"
+                        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def var_values_stats(var_dicts, name):
+    """{valeur: nombre de jobs} pour une variable ; une liste compte chacun de ses éléments, un job compte une fois."""
+    counts = {}
+    for d in var_dicts:
+        ok, v = var_lookup(mask_vars(d or {}), name)
+        if not ok or v == MASK or isinstance(v, dict):
+            continue
+        for t in {t for t in _leaf_texts(v) if t != "" and len(t) <= 200}:
+            counts[t] = counts.get(t, 0) + 1
+    return counts
+
+
+def top_values(counts, n=50):
+    """Les n valeurs les plus fréquentes (puis par ordre alphabétique)."""
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].casefold()))[:n]
+
+
+def yaml_dump(obj, indent=0):
+    """YAML simple (pour copier des variables) : dictionnaires, listes, textes, nombres."""
+    pad = "  " * indent
+
+    def scalar(v):
+        if v is None:
+            return "null"
+        if v is True or v is False:
+            return "true" if v else "false"
+        if isinstance(v, (int, float)):
+            return str(v)
+        s = str(v)
+        risky = (s == "" or s != s.strip() or re.search(r"[:#\[\]{},&*!|>'\"%@`]|^[-?]|\n", s)
+                 or s.lower() in ("yes", "no", "true", "false", "null", "on", "off", "~") or re.match(r"^[-+.\d]", s))
+        if risky:
+            return json.dumps(s, ensure_ascii=False)
+        return s
+    if isinstance(obj, dict):
+        if not obj:
+            return pad + "{}"
+        out = []
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)) and v:
+                out.append(f"{pad}{scalar(k)}:")
+                out.append(yaml_dump(v, indent + 1))
+            else:
+                out.append(f"{pad}{scalar(k)}: {scalar(v) if not isinstance(v, (dict, list)) else ('{}' if isinstance(v, dict) else '[]')}")
+        return "\n".join(out)
+    if isinstance(obj, list):
+        if not obj:
+            return pad + "[]"
+        out = []
+        for v in obj:
+            if isinstance(v, (dict, list)) and v:
+                sub = yaml_dump(v, indent + 1).split("\n")
+                out.append(f"{pad}- {sub[0].strip()}")
+                out += sub[1:]
+            else:
+                out.append(f"{pad}- {scalar(v) if not isinstance(v, (dict, list)) else ('{}' if isinstance(v, dict) else '[]')}")
+        return "\n".join(out)
+    return pad + scalar(obj)
 
 
 def job_launcher(job):
@@ -1377,7 +1460,24 @@ class JobLog:
         if added:
             self.events = [self.by_counter[c] for c in sorted(self.by_counter)]
             self.last_counter = max(self.by_counter)
+            tc = 0
+            for ev in self.events:                       # tâche de chaque ligne (pour passer d'une VM à l'autre)
+                if ev["_state"] in ("task", "play"):
+                    tc = ev["counter"]
+                ev["_tc"] = tc
         return added
+
+    def siblings(self, ev):
+        """Une ligne par VM pour la même tâche (la ligne finale d'une boucle plutôt que ses éléments)."""
+        tc = ev.get("_tc")
+        same = [e for e in self.events if e.get("_tc") == tc and e.get("host_name") and e["_state"] in HOST_STATES]
+        out = OrderedDict()
+        for e in same:
+            h = e["host_name"]
+            item = str(e.get("event", "")).startswith("runner_item")
+            if h not in out or (not item and str(out[h].get("event", "")).startswith("runner_item")):
+                out[h] = e
+        return list(out.values())
 
     def hosts(self):
         seen = OrderedDict()
@@ -1598,6 +1698,134 @@ def event_detail(ev):
     facts = res.get("ansible_facts") if isinstance(res.get("ansible_facts"), dict) else None
     return {"summary": out, "res": res, "stdout": str(stdout or ""), "stderr": str(stderr or ""),
             "diff": diff_text(res.get("diff")), "items": items, "facts": facts}
+
+
+def fmt_size(n):
+    """Octets -> « 12,5 Go » (virgule à la française)."""
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return ""
+    for unit in ("o", "Ko", "Mo", "Go", "To"):
+        if n < 1024 or unit == "To":
+            if unit in ("o", "Ko"):
+                return f"{n:.0f} {unit}"
+            txt = f"{n:.1f}".replace(".", ",")
+            return (txt[:-2] if txt.endswith(",0") else txt) + " " + unit
+        n /= 1024.0
+    return ""
+
+
+def fmt_uptime(seconds):
+    try:
+        s = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    d, h, m = s // 86400, (s % 86400) // 3600, (s % 3600) // 60
+    if d:
+        return f"{d} j {h} h"
+    if h:
+        return f"{h} h {m:02d} min"
+    return f"{m} min"
+
+
+_SYSTEM_FACTS = ("hostname", "fqdn", "distribution", "kernel", "default_ipv4", "memtotal_mb", "processor_vcpus",
+                 "mounts", "os_family", "architecture", "python_version", "machine", "uptime_seconds")
+
+
+def plain_facts(facts):
+    """Facts sans le préfixe « ansible_ » (le module setup renvoie « ansible_hostname », etc.)."""
+    out = OrderedDict()
+    for k, v in (facts or {}).items():
+        out[k[8:] if isinstance(k, str) and k.startswith("ansible_") else k] = v
+    return out
+
+
+def is_system_facts(facts):
+    f = plain_facts(facts)
+    return sum(1 for k in _SYSTEM_FACTS if k in f) >= 3
+
+
+def facts_card(facts):
+    """Fiche serveur lisible à partir des facts : ([(libellé, valeur)], [(point de montage, taille, libre, % occupé)])."""
+    f = plain_facts(facts)
+    rows = []
+
+    def add(label, val):
+        if val not in (None, "", [], {}):
+            rows.append((label, str(val)))
+    add("Nom", f.get("hostname"))
+    add("Nom complet", f.get("fqdn") if f.get("fqdn") != f.get("hostname") else None)
+    add("Système", " ".join(str(x) for x in (f.get("distribution"), f.get("distribution_version")) if x))
+    add("Noyau", f.get("kernel"))
+    ip = f.get("default_ipv4") if isinstance(f.get("default_ipv4"), dict) else {}
+    if ip.get("address"):
+        add("Adresse IP", f"{ip.get('address')}" + (f"  ({ip.get('interface')})" if ip.get("interface") else ""))
+    add("Passerelle", ip.get("gateway"))
+    cpu = f.get("processor_vcpus") or f.get("processor_count")
+    add("Processeurs", f"{cpu} vCPU" if cpu else None)
+    mem = f.get("memtotal_mb")
+    if isinstance(mem, (int, float)):
+        add("Mémoire", f"{mem / 1024:.1f} Go".replace(".", ","))
+    add("Démarré depuis", fmt_uptime(f.get("uptime_seconds")) if f.get("uptime_seconds") else None)
+    add("Python", f.get("python_version"))
+    disks = []
+    for mnt in f.get("mounts") or []:
+        if not isinstance(mnt, dict):
+            continue
+        total, free = mnt.get("size_total"), mnt.get("size_available")
+        try:
+            pct = int(round(100.0 * (1 - float(free) / float(total)))) if total else None
+        except (TypeError, ValueError, ZeroDivisionError):
+            pct = None
+        disks.append((str(mnt.get("mount") or "?"), fmt_size(total), fmt_size(free), pct))
+    return rows, disks
+
+
+_NOISE_KEYS = {"changed", "failed", "skipped", "skip_reason", "item", "ansible_loop_var", "_ansible_no_log",
+               "_ansible_verbose_always", "_ansible_item_label", "_ansible_item_result", "_ansible_ignore_errors",
+               "invocation", "warnings", "deprecations", "ansible_index_var", "ansible_loop"}
+
+
+def event_views(ev):
+    """Ce qu'il faut montrer en premier pour une ligne cliquée, selon la tâche : liste de vues
+    ("error"|"facts"|"setfact"|"debug"|"command"|"diff"|"loop"|"uri"|"message")."""
+    data = ev.get("event_data") or {}
+    res = data.get("res") if isinstance(data.get("res"), dict) else {}
+    action = str(data.get("resolved_action") or data.get("task_action") or "")
+    short = action.rsplit(".", 1)[-1]
+    st = ev.get("_state") or event_state(ev)
+    views = []
+    if st in ("failed", "unreachable", "ignored"):
+        views.append("error")
+    facts = res.get("ansible_facts") if isinstance(res.get("ansible_facts"), dict) else None
+    if facts:
+        views.append("facts" if short in ("gather_facts", "setup") or is_system_facts(facts) else "setfact")
+    if short == "debug" or (not facts and set(k for k in res if not str(k).startswith("_")) - _NOISE_KEYS
+                            <= {"msg"} and "msg" in res and st not in ("failed", "unreachable", "ignored")):
+        views.append("debug")
+    if any(k in res for k in ("cmd", "stdout", "stderr", "stdout_lines")) and short != "debug":
+        views.append("command")
+    if res.get("diff"):
+        views.append("diff")
+    if isinstance(res.get("results"), list) and res.get("results"):
+        views.append("loop")
+    if short == "uri" or ("status" in res and "url" in res):
+        views.append("uri")
+    if not views and res.get("msg"):
+        views.append("message")
+    return views
+
+
+def debug_values(res):
+    """Ce qu'affiche un « debug » : [(nom, valeur)] ; « msg » pour debug: msg=…, sinon le nom de la variable
+    (souvent un register) et sa valeur."""
+    out = []
+    for k, v in (res or {}).items():
+        if str(k).startswith("_") or k in _NOISE_KEYS:
+            continue
+        out.append((str(k), v))
+    return out
 
 
 SUMMARY_KEYS = ("ok", "changed", "failures", "dark", "skipped", "ignored", "rescued")
@@ -2568,14 +2796,16 @@ from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRect,
                             Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase,  # noqa: E402
                            QGuiApplication, QIcon, QKeySequence, QPainter, QPalette, QPen, QPixmap,
-                           QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor)
+                           QStandardItem, QStandardItemModel,
+                           QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+                           QTextOption)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter,  # noqa: E402
                                QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-                               QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QSystemTrayIcon,
-                               QTabWidget, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
-                               QWidget)
+                               QRadioButton, QScrollArea, QSpinBox, QSplitter, QSystemTrayIcon,
+                               QTabWidget, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QTreeView, QTreeWidgetItemIterator, QVBoxLayout, QWidget)
 
 
 # ======================================================================================
@@ -2807,6 +3037,36 @@ QPushButton#link { border: none; background: transparent; color: @accent; paddin
 QPushButton#link:hover { text-decoration: underline; }
 QPushButton#big { padding: 10px 18px; font-size: 14px; }
 QCheckBox::indicator, QRadioButton::indicator { width: 15px; height: 15px; }
+QWidget#inspBody { background: @chrome; }
+QFrame#inspHead { background: @chrome; border-bottom: 1px solid @border; }
+QFrame#card { background: @body; border: 1px solid @border; border-radius: 8px; }
+QToolButton#cardTitle { font-weight: 600; padding: 2px 2px; border: none; color: @text; }
+QToolButton#cardTitle:hover { background: transparent; color: @accent; }
+QPlainTextEdit#block { background: #F6F8FA; border: 1px solid #E3E3E3; border-radius: 6px; }
+QPlainTextEdit#blockErr { background: #FDF3F4; border: 1px solid #F3D6D8; border-radius: 6px; color: #A4262C; }
+QTreeWidget#vars { border: 1px solid @line; border-radius: 6px; alternate-background-color: #FAFAFA; }
+QTreeWidget#vars::item { height: 23px; }
+QTreeWidget#vars::item:selected { background: @select; color: @text; }
+QPushButton#chipBtn {
+    background: #FDF3F4; border: 1px solid #F3D6D8; border-radius: 4px; padding: 2px 8px; min-width: 0;
+}
+QPushButton#chipBtn:hover { background: #FBE3E6; }
+QPushButton#varChip {
+    background: #E6ECF4; border: none; border-radius: 4px; padding: 2px 8px; min-width: 0; color: @text;
+}
+QPushButton#varChip:hover { background: #D7E1EE; }
+QFrame#tip { background: #EEF4FB; border-bottom: 1px solid #D3DDEA; }
+QToolButton#toggle { border: 1px solid #D4D4D4; border-radius: 4px; padding: 2px 8px; }
+QToolButton#toggle:checked { background: #E6ECF4; border-color: #9FB6D3; color: #0B3D73; }
+QToolButton#mode { border: 1px solid #D4D4D4; border-radius: 4px; padding: 2px 6px; min-width: 52px; }
+QToolButton#mode:checked { background: #E6ECF4; border-color: #9FB6D3; color: #0B3D73; font-weight: 600; }
+QPushButton#tile {
+    background: @body; border: 1px solid @border; border-radius: 8px; padding: 12px 16px; text-align: left;
+    min-width: 230px; font-size: 13px;
+}
+QPushButton#tile:hover { background: @hover; border-color: #BDD3EA; }
+QLabel#section { font-size: 15px; font-weight: 600; padding-top: 6px; }
+QLabel#empty { color: @text2; padding: 14px; }
 """
 
 
@@ -2945,6 +3205,11 @@ def _(p, c):
 @_icon("chevup")
 def _(p, c):
     _pen(p, c, 1.3); _poly(p, (3.5, 10), (8, 5.5), (12.5, 10))
+
+
+@_icon("chevleft")
+def _(p, c):
+    _pen(p, c, 1.3); _poly(p, (10, 3.5), (5.5, 8), (10, 12.5))
 
 
 @_icon("chevright")
@@ -3315,6 +3580,28 @@ class LogHighlighter(QSyntaxHighlighter):
             self.setFormat(start, length, self.fmt(color, bold))
 
 
+class LogGutter(QWidget):
+    """Marge de gauche de la log : un trait de couleur par ligne d'hôte, une flèche sur chaque tâche."""
+
+    WIDTH = 20
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Flèche : replier / déplier la tâche. Trait de couleur : état de la ligne.")
+
+    def sizeHint(self):
+        return QSize(self.WIDTH, 0)
+
+    def paintEvent(self, event):
+        self.view.paint_gutter(event)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.view.gutter_click(ev.position().toPoint())
+
+
 class LogView(QPlainTextEdit):
     """Log en lecture seule. Une ligne d'hôte (ok, changed, failed…) se clique : son détail s'affiche à droite.
     Un titre TASK se clique : la tâche se replie ou se déplie."""
@@ -3335,17 +3622,68 @@ class LogView(QPlainTextEdit):
         self.hover = -1
         self.matches, self.match_i = [], -1
         self._press = None
+        self.folded = set()
         self.highlighter = LogHighlighter(self)
         self.viewport().setMouseTracking(True)
         self.viewport().installEventFilter(self)
+        self.gutter = LogGutter(self)                   # marge à gauche : couleur de l'état, flèches de repli
+        self.setViewportMargins(LogGutter.WIDTH, 0, 0, 0)
+        self.updateRequest.connect(self._update_gutter)
+
+    # ---- marge de gauche
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        cr = self.contentsRect()
+        self.gutter.setGeometry(QRect(cr.left(), cr.top(), LogGutter.WIDTH, cr.height()))
+
+    def _update_gutter(self, rect, dy):
+        if dy:
+            self.gutter.scroll(0, dy)
+        else:
+            self.gutter.update(0, rect.y(), self.gutter.width(), rect.height())
+
+    def paint_gutter(self, event):
+        p = QPainter(self.gutter)
+        p.fillRect(event.rect(), QColor(C["chrome"]))
+        p.setPen(QColor(C["line"]))
+        p.drawLine(LogGutter.WIDTH - 1, event.rect().top(), LogGutter.WIDTH - 1, event.rect().bottom())
+        block = self.firstVisibleBlock()
+        n = block.blockNumber()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        bottom = top + round(self.blockBoundingRect(block).height())
+        while block.isValid() and top <= event.rect().bottom():
+            if bottom >= event.rect().top() and n < len(self.meta):
+                kind, counter, _s = self.meta[n]
+                if kind == "ev":
+                    fg = STATE_COLORS.get(self.states.get(counter), (C["border"],))[0]
+                    p.fillRect(QRect(LogGutter.WIDTH - 7, top, 4, bottom - top), QColor(fg))
+                elif kind == "task" and block.text().lstrip().startswith(("TASK", "RUNNING HANDLER")):
+                    name = "chevright" if counter in self.folded else "chevdown"
+                    size = 12
+                    p.drawPixmap(3, top + (bottom - top - size) // 2, Glyphs.pixmap(name, size, C["text2"]))
+            block = block.next()
+            top = bottom
+            bottom = top + round(self.blockBoundingRect(block).height()) if block.isValid() else top
+            n += 1
+        p.end()
+
+    def gutter_click(self, pos):
+        n = self.cursorForPosition(QPoint(2, pos.y())).blockNumber()
+        if 0 <= n < len(self.meta):
+            kind, counter, _s = self.meta[n]
+            if kind == "task":
+                self.header_clicked.emit(counter)
+            elif kind == "ev":
+                self.event_clicked.emit(counter)
 
     # ---- contenu
-    def set_lines(self, lines, meta, states, keep_anchor=True, follow=False):
+    def set_lines(self, lines, meta, states, keep_anchor=True, follow=False, folded=None):
         sb = self.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 2
         anchor = self._anchor() if keep_anchor else None
         hpos = self.horizontalScrollBar().value()
         self.meta, self.states = meta, states
+        self.folded = set(folded or ())
         self.hover = -1
         self.setPlainText("\n".join(lines))
         if follow and at_bottom:
@@ -3690,137 +4028,6 @@ class JsonTree(QWidget):
 
 
 # ======================================================================================
-# Panneau de détail (à droite) : la ligne cliquée
-# ======================================================================================
-
-class DetailPanel(QWidget):
-    def __init__(self, font_size=12):
-        super().__init__()
-        self.setObjectName("details")
-        self.font_size = font_size
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-        head = QWidget()
-        hl = QVBoxLayout(head)
-        hl.setContentsMargins(12, 10, 12, 8)
-        hl.setSpacing(2)
-        row = QHBoxLayout()
-        self.title = plain_label("Détail", "detTitle")
-        self.state = plain_label("", "statusPill")
-        row.addWidget(self.title, 1)
-        row.addWidget(self.state)
-        hl.addLayout(row)
-        self.sub = plain_label("", "sub", True)
-        hl.addWidget(self.sub)
-        lay.addWidget(head)
-        self.tabs = QTabWidget()
-        self.tabs.setObjectName("pivot")
-        self.tabs.setDocumentMode(True)
-        lay.addWidget(self.tabs, 1)
-        self.summary = QWidget()
-        self.summary_lay = QFormLayout(self.summary)
-        self.summary_lay.setContentsMargins(12, 10, 12, 10)
-        self.summary_lay.setHorizontalSpacing(12)
-        self.summary_scroll = QScrollArea()
-        self.summary_scroll.setWidgetResizable(True)
-        self.summary_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.summary_scroll.setWidget(self.summary)
-        self.res_tree = JsonTree("Rechercher dans le résultat", "res")
-        self.facts_tree = JsonTree("Rechercher dans les facts (ex. : ipv4)", "ansible_facts")
-        self.output = code_view(font_size)
-        self.diff = code_view(font_size)
-        self.diff_hl = DiffHighlighter(self.diff.document())
-        loop = QSplitter(Qt.Orientation.Vertical)
-        self.items = QTreeWidget()
-        self.items.setObjectName("list")
-        self.items.setHeaderLabels(["Élément", "État", "Message"])
-        self.items.setRootIsDecorated(False)
-        self.items.currentItemChanged.connect(self._item_selected)
-        self.item_tree = JsonTree("Rechercher dans cet élément", "res.results[n]")
-        loop.addWidget(self.items)
-        loop.addWidget(self.item_tree)
-        loop.setSizes([160, 300])
-        self.loop = loop
-        self.placeholder = _hint("Clique sur une ligne ok, changed ou failed de la log : son détail s'affiche ici "
-                                 "(résultat complet, facts, sortie, avant / après).")
-        self.placeholder.setContentsMargins(12, 12, 12, 12)
-        self.placeholder.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.detail = None
-        self.clear()
-
-    def clear(self):
-        self.title.setText("Détail")
-        self.state.hide()
-        self.sub.setText("")
-        self._set_tabs([("Résumé", self.placeholder)])
-
-    def _set_tabs(self, tabs):
-        current = self.tabs.tabText(self.tabs.currentIndex()) if self.tabs.count() else ""
-        while self.tabs.count():
-            self.tabs.removeTab(0)
-        for name, w in tabs:
-            self.tabs.addTab(w, name)
-        names = [n for n, _w in tabs]
-        if current in names:
-            self.tabs.setCurrentIndex(names.index(current))
-
-    def show_event(self, ev):
-        d = event_detail(ev)
-        self.detail = d
-        s = d["summary"]
-        st = ev.get("_state") or event_state(ev)
-        fg, bg = STATE_COLORS.get(st, ("#34495E", "#E6ECF4"))
-        self.title.setText(s.get("Hôte") or "—")
-        self.state.setText(STATE_LABEL.get(st, st))
-        self.state.setStyleSheet(f"QLabel {{ color: {fg}; background: {bg}; border-radius: 3px; padding: 1px 8px; "
-                                 "font-weight: 600; }")
-        self.state.show()
-        self.sub.setText(s.get("Tâche", ""))
-        drop_layout_items(self.summary_lay)
-        for k, v in s.items():
-            if k in ("Hôte",) or v in ("", None):
-                continue
-            val = plain_label(str(v), None, True)
-            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            if k == "Message" and st in ("failed", "unreachable"):
-                val.setObjectName("bad")
-            key = plain_label(k, "propKey")
-            self.summary_lay.addRow(key, val)
-        tabs = [("Résumé", self.summary_scroll), ("Résultat", self.res_tree)]
-        self.res_tree.set_data(d["res"])
-        if d["stdout"] or d["stderr"]:
-            parts = []
-            if d["stdout"]:
-                parts += ["── stdout ──", d["stdout"].rstrip("\n")]
-            if d["stderr"]:
-                parts += ["", "── stderr ──", d["stderr"].rstrip("\n")]
-            self.output.setPlainText("\n".join(parts))
-            tabs.append(("Sortie", self.output))
-        if d["diff"]:
-            self.diff.setPlainText(d["diff"])
-            tabs.append(("Avant / après", self.diff))
-        if d["items"]:
-            self.items.clear()
-            for it in d["items"]:
-                row = QTreeWidgetItem([it["item"], it["state"], it["msg"]])
-                row.setForeground(1, QColor(STATE_COLORS.get(it["state"], (C["text"],))[0]))
-                row.setData(0, Qt.ItemDataRole.UserRole, it["res"])
-                self.items.addTopLevelItem(row)
-            self.items.resizeColumnToContents(0)
-            self.item_tree.set_data({})
-            tabs.append((f"Boucle ({len(d['items'])})", self.loop))
-        if d["facts"]:
-            self.facts_tree.set_data(d["facts"])
-            tabs.append(("Facts", self.facts_tree))
-        self._set_tabs(tabs)
-
-    def _item_selected(self, cur, _prev):
-        if cur is not None:
-            self.item_tree.set_data(cur.data(0, Qt.ItemDataRole.UserRole) or {})
-
-
-# ======================================================================================
 # Pastilles d'état, liste des VM, échecs regroupés
 # ======================================================================================
 
@@ -4062,6 +4269,675 @@ class FailuresBox(QFrame):
 
 
 # ======================================================================================
+# Panneau de droite (« inspecteur ») : infos du job par défaut, ou ce qu'a renvoyé la ligne cliquée,
+# présenté selon la tâche (fiche serveur pour les facts, valeur d'un register, sortie d'une commande…)
+# ======================================================================================
+
+class Card(QFrame):
+    """Carte repliable : un titre (clic = replier / déplier), des actions à droite, un contenu."""
+
+    def __init__(self, title, open_=True, accent=None):
+        super().__init__()
+        self.setObjectName("card")
+        if accent:
+            self.setStyleSheet(f"QFrame#card {{ border-left: 3px solid {accent}; }}")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 6, 10, 10)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(4)
+        self.toggle = QToolButton()
+        self.toggle.setObjectName("cardTitle")
+        self.toggle.setText(title)
+        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toggle.setIconSize(QSize(12, 12))
+        self.toggle.clicked.connect(lambda: self.set_open(not self._open))
+        head.addWidget(self.toggle)
+        head.addStretch(1)
+        self.actions = QHBoxLayout()
+        self.actions.setSpacing(2)
+        head.addLayout(self.actions)
+        lay.addLayout(head)
+        self.body = QWidget()
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(4, 0, 0, 0)
+        self.body_lay.setSpacing(6)
+        lay.addWidget(self.body)
+        self.set_open(open_)
+
+    def add(self, w):
+        self.body_lay.addWidget(w)
+        return w
+
+    def action(self, text, slot, tip=""):
+        b = QPushButton(text)
+        b.setObjectName("link")
+        if tip:
+            b.setToolTip(tip)
+        b.clicked.connect(lambda _c=False: slot())
+        self.actions.addWidget(b)
+        return b
+
+    def set_open(self, on):
+        self._open = bool(on)
+        self.body.setVisible(self._open)
+        self.toggle.setIcon(Glyphs.get("chevdown" if self._open else "chevright", C["text2"]))
+        for i in range(self.actions.count()):
+            w = self.actions.itemAt(i).widget()
+            if w is not None:
+                w.setVisible(self._open)
+
+
+def kv_grid(rows, selectable=True):
+    """Tableau « libellé : valeur » (valeurs sélectionnables pour copier)."""
+    w = QWidget()
+    g = QFormLayout(w)
+    g.setContentsMargins(0, 0, 0, 0)
+    g.setHorizontalSpacing(14)
+    g.setVerticalSpacing(4)
+    g.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+    for label, value in rows:
+        if isinstance(value, QWidget):
+            val = value
+        else:
+            val = plain_label(str(value), None, True)
+            if selectable:
+                val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        g.addRow(plain_label(label, "propKey"), val)
+    return w
+
+
+class AutoText(QTextEdit):
+    """Bloc de texte à chasse fixe (sortie, message, erreur) : retour à la ligne, hauteur ajustée au contenu
+    (au plus max_lines lignes, puis défilement)."""
+
+    def __init__(self, text, kind="out", max_lines=18, font_size=11):
+        super().__init__()
+        self.setObjectName("blockErr" if kind == "err" else "block")
+        self.setReadOnly(True)
+        self.setAcceptRichText(False)
+        self.setFont(mono_font("", font_size))
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setPlainText(text)
+        lh = self.fontMetrics().lineSpacing()
+        self.min_h, self.max_h = lh + 14, max_lines * lh + 14
+        self.setFixedHeight(min(self.max_h, (text.count("\n") + 1) * lh + 14))
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.document().setTextWidth(self.viewport().width())
+        h = int(self.document().size().height()) + 8
+        self.setFixedHeight(max(self.min_h, min(self.max_h, h)))
+
+
+def text_block(text, kind="out", max_lines=18, font_size=11):
+    return AutoText(text, kind, max_lines, font_size)
+
+
+def row_height(tree, px=24):
+    """Hauteur des lignes d'un petit tableau du panneau (aérée, comme les listes)."""
+    it = QTreeWidgetItemIterator(tree)
+    while it.value():
+        it.value().setSizeHint(0, QSize(0, px))
+        it += 1
+
+
+def small_button(text, slot, icon=None, tip=""):
+    b = QPushButton(text)
+    b.setObjectName("small")
+    if icon:
+        b.setIcon(Glyphs.get(icon))
+    if tip:
+        b.setToolTip(tip)
+    b.clicked.connect(lambda _c=False: slot())
+    return b
+
+
+class VarsTable(QTreeWidget):
+    """Variables : nom, valeur, question du questionnaire. Double-clic : copier la valeur ; clic droit : plus."""
+
+    copied = Signal(str)
+
+    def __init__(self, max_height=360):
+        super().__init__()
+        self.setObjectName("vars")
+        self.setHeaderLabels(["Variable", "Valeur"])
+        self.setUniformRowHeights(True)
+        self.setAlternatingRowColors(True)
+        self.max_height = max_height
+        hdr = self.header()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        hdr.setStretchLastSection(True)
+        self.setColumnWidth(0, 160)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
+        self.itemDoubleClicked.connect(lambda it, _c: self._copy(self._value(it)))
+
+    def fill(self, variables, labels=None):
+        labels = labels or {}
+        self.clear()
+        n = 0
+        for k, v in variables.items():
+            it = QTreeWidgetItem([str(k), self._short(v)])
+            it.setData(0, VALUE_ROLE, v)
+            it.setData(0, PATH_ROLE, str(k))
+            f = it.font(0)
+            f.setWeight(QFont.Weight.DemiBold)
+            it.setFont(0, f)
+            if isinstance(v, str) and (len(v) > 40 or "\n" in v):
+                it.setToolTip(1, v[:3000])
+            if labels.get(k):
+                it.setToolTip(0, f"Question : {labels[k]}")
+            self.addTopLevelItem(it)
+            n += 1 + self._children(it, v, str(k))
+        self.expandToDepth(0)
+        row_height(self)
+        self.setFixedHeight(min(self.max_height, 32 + 24 * max(1, n)))
+
+    def _children(self, parent, v, path):
+        n = 0
+        if isinstance(v, dict):
+            items = list(v.items())
+        elif isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+            items = list(enumerate(v))
+        else:
+            return 0
+        for k, x in items[:200]:
+            p = json_path(path, k)
+            it = QTreeWidgetItem([f"[{k}]" if isinstance(k, int) else str(k), self._short(x)])
+            it.setData(0, VALUE_ROLE, x)
+            it.setData(0, PATH_ROLE, p)
+            parent.addChild(it)
+            n += 1 + self._children(it, x, p)
+        return n
+
+    @staticmethod
+    def _short(v):
+        if isinstance(v, dict):
+            return "{ " + plural(len(v), "clé") + " }"
+        if isinstance(v, list) and any(isinstance(x, (dict, list)) for x in v):
+            return "[ " + plural(len(v), "élément") + " ]"
+        t = var_text(v)
+        first = t.split("\n", 1)[0]
+        return first + (" …" if "\n" in t else "")
+
+    @staticmethod
+    def _value(it):
+        v = it.data(0, VALUE_ROLE)
+        if isinstance(v, (dict, list)):
+            return json.dumps(v, ensure_ascii=False, indent=2)
+        return var_text(v)
+
+    def _copy(self, text):
+        copy_text(text)
+        self.copied.emit(text)
+
+    def _menu(self, pos):
+        it = self.itemAt(pos)
+        if it is None:
+            return
+        name = it.data(0, PATH_ROLE)
+        m = QMenu(self)
+        m.addAction(Glyphs.get("copy"), "Copier la valeur", lambda: self._copy(self._value(it)))
+        m.addAction("Copier le nom", lambda: self._copy(name))
+        m.addAction("Copier « nom: valeur » (YAML)",
+                    lambda: self._copy(yaml_dump({name: it.data(0, VALUE_ROLE)})))
+        popup(m, self.viewport().mapToGlobal(pos))
+
+
+class Inspector(QWidget):
+    """Panneau de droite d'un job."""
+
+    back_requested = Signal()
+    step_requested = Signal(int)
+    detach_requested = Signal()
+    relaunch_requested = Signal()
+    vm_requested = Signal(str)
+    flash = Signal(str)
+
+    def __init__(self, font_size=12, standalone=False):
+        super().__init__()
+        self.setObjectName("details")
+        self.font_size = font_size
+        self.standalone = standalone
+        self.mode = "job"
+        self.ev = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        head = QFrame()
+        head.setObjectName("inspHead")
+        hl = QVBoxLayout(head)
+        hl.setContentsMargins(12, 8, 10, 8)
+        hl.setSpacing(2)
+        nav = QHBoxLayout()
+        nav.setSpacing(2)
+        self.back = QPushButton("‹  Infos du job")
+        self.back.setObjectName("link")
+        self.back.setToolTip("Revenir aux infos du job (Échap)")
+        self.back.clicked.connect(self.back_requested.emit)
+        nav.addWidget(self.back)
+        nav.addStretch(1)
+        self.prev = tool_button("", "chevleft", lambda: self.step_requested.emit(-1), "VM précédente, même tâche")
+        self.pos = plain_label("", "sub")
+        self.next = tool_button("", "chevright", lambda: self.step_requested.emit(1), "VM suivante, même tâche")
+        self.detach = tool_button("", "external", self.detach_requested.emit,
+                                  "Ouvrir ce détail dans une fenêtre (pour comparer deux VM)")
+        for w in (self.prev, self.pos, self.next, self.detach):
+            nav.addWidget(w)
+        hl.addLayout(nav)
+        row = QHBoxLayout()
+        self.title = plain_label("", "detTitle")
+        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.state = plain_label("", "statusPill")
+        row.addWidget(self.title, 1)
+        row.addWidget(self.state)
+        hl.addLayout(row)
+        self.sub = plain_label("", None, True)
+        self.sub.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        hl.addWidget(self.sub)
+        self.meta = plain_label("", "sub", True)
+        hl.addWidget(self.meta)
+        lay.addWidget(head)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.content = QWidget()
+        self.content.setObjectName("inspBody")
+        self.cl = QVBoxLayout(self.content)
+        self.cl.setContentsMargins(8, 8, 8, 8)
+        self.cl.setSpacing(8)
+        self.scroll.setWidget(self.content)
+        lay.addWidget(self.scroll, 1)
+        self.vars_card = None
+        if standalone:
+            for w in (self.back, self.prev, self.pos, self.next, self.detach):
+                w.hide()
+
+    # ---- outils
+    def _reset(self):
+        drop_layout_items(self.cl)
+        self.vars_card = None
+
+    def _end(self):
+        self.cl.addStretch(1)
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def _pill(self, text, fg, bg):
+        self.state.setText(text)
+        self.state.setStyleSheet(f"QLabel {{ color: {fg}; background: {bg}; border-radius: 3px; padding: 1px 8px; "
+                                 "font-weight: 600; }")
+        self.state.setVisible(bool(text))
+
+    def _copy(self, text, what="Copié"):
+        copy_text(text)
+        self.flash.emit(f"{what} dans le presse-papiers.")
+
+    def _tree(self, obj, root, height=320, placeholder="Rechercher"):
+        t = JsonTree(placeholder, root)
+        t.set_data(obj)
+        t.setFixedHeight(height)
+        return t
+
+    # ---- infos du job
+    def show_job(self, job, kind, info):
+        self.mode, self.ev = "job", None
+        for w in (self.back, self.prev, self.pos, self.next, self.detach):
+            w.setVisible(False)
+        st = job.get("status", "")
+        fg, bg = JOB_STATUS_STYLE.get(st, ("#34495E", "#E6ECF4"))
+        self.title.setText(job_template_name(job) or "Job")
+        self._pill(STATUS_LABEL.get(st, st), fg, bg)
+        self.sub.setText(f"{'Workflow' if kind == 'workflow' else 'Job'} {job.get('id', '')}")
+        self.meta.setText("")
+        self._reset()
+        sf = job.get("summary_fields") or {}
+        rows = [("Lancé par", info.get("who") or "—")]
+        if job.get("started") or job.get("created"):
+            rows.append(("Début", fmt_time(job.get("started") or job.get("created"), True)))
+        if job.get("finished"):
+            rows.append(("Fin", fmt_time(job.get("finished"), True)))
+        if job.get("elapsed"):
+            rows.append(("Durée", fmt_duration(job.get("elapsed"))))
+        if kind != "workflow":
+            mode = "à blanc (check)" if job.get("job_type") == "check" else "pour de vrai"
+            rows.append(("Mode", mode + (", avec diff" if job.get("diff_mode") else "")))
+        if (sf.get("inventory") or {}).get("name"):
+            rows.append(("Inventaire", sf["inventory"]["name"]))
+        rows.append(("Limite", job.get("limit") or "aucune (tout l'inventaire)"))
+        if (sf.get("project") or {}).get("name"):
+            rows.append(("Projet", sf["project"]["name"]))
+        if job.get("scm_revision"):
+            rows.append(("Commit", str(job["scm_revision"])[:10] + (f"  ({job['scm_branch']})"
+                                                                     if job.get("scm_branch") else "")))
+        if (sf.get("execution_environment") or {}).get("name"):
+            rows.append(("Environnement", sf["execution_environment"]["name"]))
+        c = Card("Résumé")
+        c.add(kv_grid(rows))
+        self.cl.addWidget(c)
+        variables = mask_vars(info.get("variables") or {})
+        c = Card(f"Variables d'entrée ({len(variables)})" if variables else "Variables d'entrée")
+        if variables:
+            c.action("Copier JSON", lambda: self._copy(json.dumps(variables, indent=2, ensure_ascii=False),
+                                                       "Variables copiées (JSON)"))
+            c.action("Copier YAML", lambda: self._copy(yaml_dump(variables) + "\n", "Variables copiées (YAML)"))
+            t = VarsTable()
+            t.copied.connect(lambda _t: self.flash.emit("Valeur copiée dans le presse-papiers."))
+            t.fill(variables, info.get("labels") or {})
+            c.add(t)
+            c.add(_hint("Double-clic sur une valeur pour la copier ; clic droit pour copier le nom ou la ligne YAML. "
+                        "Les secrets sont masqués."))
+        else:
+            c.add(_hint("Ce job n'a reçu aucune variable d'entrée."))
+        if not self.standalone:
+            row = QHBoxLayout()
+            row.addWidget(small_button("Relancer avec ces variables…", self.relaunch_requested.emit, "play"))
+            row.addStretch(1)
+            box = QWidget()
+            box.setLayout(row)
+            c.add(box)
+        self.vars_card = c
+        self.cl.addWidget(c)
+        sums = info.get("summaries") or []
+        if sums:
+            r = recap_counts(sums)
+            bits = [f"{r['ok']} ok"]
+            if r["failed"]:
+                bits.append(f"{r['failed']} en échec")
+            if r["unreachable"]:
+                bits.append(f"{r['unreachable']} injoignable(s)")
+            c = Card(f"VM ({r['hosts']})")
+            c.add(plain_label(" · ".join(bits), None))
+            bad = [s for s in sums if summary_state(s) in ("failed", "unreachable")]
+            if bad:
+                flow_box = QWidget()
+                flow = FlowLayout(6, 4)
+                flow_box.setLayout(flow)
+                for s in bad[:30]:
+                    h = s.get("host_name") or ""
+                    b = QPushButton(Icons.get("vm_err"), h)
+                    b.setObjectName("chipBtn")
+                    b.setToolTip(f"{h} : voir son premier échec dans la log")
+                    b.clicked.connect(lambda _c=False, x=h: self.vm_requested.emit(x))
+                    flow.addWidget(b)
+                c.add(flow_box)
+            self.cl.addWidget(c)
+        warns = info.get("warnings") or []
+        if warns:
+            c = Card(f"Avertissements ({len(warns)})", open_=False, accent=ANSI_COLORS["magenta"])
+            c.add(text_block("\n".join(warns), "msg", 12))
+            self.cl.addWidget(c)
+        tip = _hint("Clique sur une ligne verte, jaune ou rouge de la log : ce panneau montre ce que la tâche a "
+                    "renvoyé (fiche du serveur pour les facts, variable affichée par debug ou register, sortie d'une "
+                    "commande, avant / après…).")
+        tip.setContentsMargins(6, 4, 6, 4)
+        self.cl.addWidget(tip)
+        self._end()
+
+    def scroll_to_vars(self):
+        if self.vars_card is not None:
+            QTimer.singleShot(0, lambda: self.scroll.ensureWidgetVisible(self.vars_card, 0, 0))
+
+    # ---- une ligne cliquée
+    def show_event(self, ev, pos=None):
+        self.mode, self.ev = "event", ev
+        data = ev.get("event_data") or {}
+        res = data.get("res") if isinstance(data.get("res"), dict) else ({} if data.get("res") is None
+                                                                          else {"résultat": data.get("res")})
+        st = ev.get("_state") or event_state(ev)
+        if not self.standalone:
+            self.back.setVisible(True)
+            self.detach.setVisible(True)
+            many = bool(pos and pos[1] > 1)
+            for w in (self.prev, self.pos, self.next):
+                w.setVisible(many)
+            if many:
+                self.pos.setText(f"VM {pos[0] + 1} / {pos[1]}")
+        fg, bg = STATE_COLORS.get(st, ("#34495E", "#E6ECF4"))
+        self.title.setText(ev.get("host_name") or data.get("host") or "—")
+        self._pill(STATE_LABEL.get(st, st), fg, bg)
+        self.sub.setText(ev.get("task") or data.get("task") or "")
+        bits = []
+        action = data.get("resolved_action") or data.get("task_action")
+        if action:
+            bits.append(str(action))
+        if data.get("duration") is not None:
+            try:
+                bits.append(f"{float(data['duration']):.1f} s".replace(".", ","))
+            except (TypeError, ValueError):
+                pass
+        if ev.get("role") or data.get("role"):
+            bits.append("rôle " + str(ev.get("role") or data.get("role")))
+        item = data.get("item", res.get("item"))
+        if item is not None and str(ev.get("event", "")).startswith("runner_item"):
+            bits.append("élément : " + var_text(item)[:60])
+        self.meta.setText("  ·  ".join(bits))
+        self._reset()
+        views = event_views(ev)
+        for v in views:
+            getattr(self, "_v_" + v)(ev, res)
+        c = Card("Résultat complet (JSON)", open_=not views)
+        c.action("Copier", lambda: self._copy(json.dumps(res, indent=2, ensure_ascii=False), "Résultat copié"))
+        c.add(self._tree(res, "res", 360, "Rechercher dans le résultat"))
+        self.cl.addWidget(c)
+        rows = [("Événement", f"{ev.get('event', '')} (n° {ev.get('counter', '')})")]
+        if data.get("task_path"):
+            rows.append(("Fichier", data["task_path"]))
+        if ev.get("play"):
+            rows.append(("Play", ev["play"]))
+        if data.get("start"):
+            rows.append(("Début", fmt_time(data["start"], True)))
+        if data.get("end"):
+            rows.append(("Fin", fmt_time(data["end"], True)))
+        c = Card("Infos techniques", open_=False)
+        c.add(kv_grid(rows))
+        self.cl.addWidget(c)
+        self._end()
+
+    def _v_error(self, ev, res):
+        st = ev.get("_state") or event_state(ev)
+        title = {"unreachable": "VM injoignable", "ignored": "Erreur ignorée (ignore_errors)"}.get(st, "Erreur")
+        c = Card(title, accent=ANSI_COLORS["red"] if st != "ignored" else ANSI_COLORS["magenta"])
+        msg = failure_reason(ev)
+        full = var_text(res.get("msg")) if res.get("msg") else msg
+        lab = plain_label(full or msg, "bad", True)
+        lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        f = lab.font()
+        f.setPixelSize(14)
+        lab.setFont(f)
+        c.add(lab)
+        if "rc" in res:
+            c.add(kv_grid([("Code retour", str(res.get("rc")))]))
+        err = res.get("stderr") or "\n".join(str(x) for x in res.get("stderr_lines") or []) or res.get("module_stderr")
+        if err:
+            c.add(plain_label("Erreurs (stderr)", "propKey"))
+            c.add(text_block(str(err), "err"))
+        if st == "unreachable":
+            c.add(_hint("La VM n'a pas répondu en SSH (éteinte, réseau, clé ou compte refusés). Les tâches suivantes "
+                        "n'ont pas été jouées sur elle."))
+        c.action("Copier", lambda: self._copy(full or msg, "Message copié"))
+        self.cl.addWidget(c)
+
+    def _v_facts(self, ev, res):
+        facts = res.get("ansible_facts") or {}
+        rows, disks = facts_card(facts)
+        c = Card("Fiche du serveur")
+        c.add(kv_grid(rows))
+        if disks:
+            t = QTreeWidget()
+            t.setObjectName("vars")
+            t.setRootIsDecorated(False)
+            t.setHeaderLabels(["Disque", "Taille", "Libre", "Occupé"])
+            for mnt, total, free, pct in disks:
+                it = QTreeWidgetItem([mnt, total, free, "" if pct is None else f"{pct} %"])
+                if pct is not None and pct >= 90:
+                    it.setForeground(3, QColor(ANSI_COLORS["red"]))
+                elif pct is not None and pct >= 80:
+                    it.setForeground(3, QColor(ANSI_COLORS["yellow"]))
+                t.addTopLevelItem(it)
+            t.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+            row_height(t)
+            t.setFixedHeight(32 + 24 * len(disks))
+            c.add(t)
+        self.cl.addWidget(c)
+        pf = plain_facts(facts)
+        c = Card(f"Tous les facts ({len(pf)})")
+        c.action("Copier JSON", lambda: self._copy(json.dumps(facts, indent=2, ensure_ascii=False), "Facts copiés"))
+        tree = JsonTree("Chercher un fact (ex. : ipv4, memory, mounts)", "ansible_facts")
+        tree.set_data(facts)
+        tree.tree.collapseAll()
+        tree.setFixedHeight(420)
+        c.add(tree)
+        c.add(_hint("Clic droit sur une valeur : copier la valeur ou son chemin (à utiliser dans un playbook)."))
+        self.cl.addWidget(c)
+
+    def _v_setfact(self, ev, res):
+        facts = res.get("ansible_facts") or {}
+        c = Card(f"Variables définies ({len(facts)})")
+        t = VarsTable()
+        t.copied.connect(lambda _t: self.flash.emit("Valeur copiée dans le presse-papiers."))
+        t.fill(facts)
+        c.add(t)
+        self.cl.addWidget(c)
+
+    def _v_debug(self, ev, res):
+        for name, value in debug_values(res):
+            if name == "msg":
+                c = Card("Message affiché (debug)")
+            else:
+                c = Card(f"Variable « {name} »")
+                c.add(_hint("Valeur affichée par debug : souvent le contenu d'un register."))
+            c.action("Copier", lambda v=value: self._copy(v if isinstance(v, str) else
+                                                          json.dumps(v, indent=2, ensure_ascii=False), "Valeur copiée"))
+            if isinstance(value, dict) and ("stdout" in value or "stdout_lines" in value or "rc" in value):
+                rows = []
+                if value.get("cmd"):
+                    rows.append(("Commande", var_text(value.get("cmd"))))
+                if "rc" in value:
+                    rows.append(("Code retour", str(value.get("rc"))))
+                if rows:
+                    c.add(kv_grid(rows))
+                out = value.get("stdout") or "\n".join(str(x) for x in value.get("stdout_lines") or [])
+                if out:
+                    c.add(plain_label("Sortie", "propKey"))
+                    c.add(text_block(str(out)))
+                err = value.get("stderr") or "\n".join(str(x) for x in value.get("stderr_lines") or [])
+                if err:
+                    c.add(plain_label("Erreurs (stderr)", "propKey"))
+                    c.add(text_block(str(err), "err"))
+                c.add(self._tree(value, json_path("", name), 240, "Rechercher dans la variable"))
+            elif isinstance(value, (dict, list)):
+                t = VarsTable(420)
+                t.copied.connect(lambda _t: self.flash.emit("Valeur copiée dans le presse-papiers."))
+                t.fill(value if isinstance(value, dict) else {f"[{i}]": x for i, x in enumerate(value)})
+                c.add(t)
+            else:
+                c.add(text_block(var_text(value), "msg", 14, 12))
+            self.cl.addWidget(c)
+
+    def _v_command(self, ev, res):
+        c = Card("Commande")
+        rows = []
+        if res.get("cmd"):
+            rows.append(("Commande", var_text(res["cmd"])))
+        if "rc" in res:
+            rows.append(("Code retour", str(res.get("rc"))))
+        if res.get("delta"):
+            rows.append(("Durée", str(res["delta"])))
+        if rows:
+            c.add(kv_grid(rows))
+        out = res.get("stdout") or "\n".join(str(x) for x in res.get("stdout_lines") or [])
+        if out:
+            c.add(plain_label("Sortie (stdout)", "propKey"))
+            c.add(text_block(str(out)))
+            c.action("Copier la sortie", lambda: self._copy(str(out), "Sortie copiée"))
+        err = res.get("stderr") or "\n".join(str(x) for x in res.get("stderr_lines") or [])
+        if err and "error" not in event_views(ev):
+            c.add(plain_label("Erreurs (stderr)", "propKey"))
+            c.add(text_block(str(err), "err"))
+        if not rows and not out and not err:
+            return
+        self.cl.addWidget(c)
+
+    def _v_diff(self, ev, res):
+        text = diff_text(res.get("diff"))
+        if not text:
+            return
+        c = Card("Avant / après")
+        v = code_view(11)
+        DiffHighlighter(v.document()).setParent(v)
+        v.setPlainText(text)
+        v.setFixedHeight(min(26, text.count("\n") + 2) * v.fontMetrics().lineSpacing() + 18)
+        c.add(v)
+        c.action("Copier", lambda: self._copy(text, "Différences copiées"))
+        self.cl.addWidget(c)
+
+    def _v_loop(self, ev, res):
+        items = event_detail(ev)["items"]
+        c = Card(f"Boucle ({plural(len(items), 'élément')})")
+        t = QTreeWidget()
+        t.setObjectName("vars")
+        t.setRootIsDecorated(False)
+        t.setHeaderLabels(["Élément", "État", "Message"])
+        for it in items:
+            row = QTreeWidgetItem([it["item"], it["state"], it["msg"]])
+            row.setForeground(1, QColor(STATE_COLORS.get(it["state"], (C["text"],))[0]))
+            row.setData(0, Qt.ItemDataRole.UserRole, it["res"])
+            t.addTopLevelItem(row)
+        t.resizeColumnToContents(0)
+        row_height(t)
+        t.setFixedHeight(min(260, 32 + 24 * len(items)))
+        c.add(t)
+        detail = self._tree({}, "res.results[n]", 220, "Rechercher dans cet élément")
+        detail.hide()
+        c.add(detail)
+
+        def pick(cur, _prev):
+            if cur is not None:
+                detail.set_data(cur.data(0, Qt.ItemDataRole.UserRole) or {})
+                detail.show()
+        t.currentItemChanged.connect(pick)
+        c.add(_hint("Clic sur un élément pour voir son résultat."))
+        self.cl.addWidget(c)
+
+    def _v_uri(self, ev, res):
+        rows = []
+        if res.get("url"):
+            rows.append(("Adresse", str(res["url"])))
+        if res.get("status") is not None:
+            rows.append(("Statut HTTP", str(res["status"])))
+        if res.get("msg"):
+            rows.append(("Message", var_text(res["msg"])))
+        if rows:
+            c = Card("Appel HTTP")
+            c.add(kv_grid(rows))
+            self.cl.addWidget(c)
+
+    def _v_message(self, ev, res):
+        c = Card("Message")
+        c.add(text_block(var_text(res.get("msg")), "msg", 10, 12))
+        self.cl.addWidget(c)
+
+
+class DetachedInspector(QDialog):
+    """Détail d'une ligne dans sa propre fenêtre : pour garder une VM sous les yeux et en comparer une autre."""
+
+    def __init__(self, parent, ev, title, font_size=12):
+        super().__init__(parent)
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowTitle(title)
+        self.resize(560, 760)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.insp = Inspector(font_size, standalone=True)
+        lay.addWidget(self.insp)
+        self.insp.show_event(ev)
+
+
+# ======================================================================================
 # Onglet d'un job : en-tête, échecs, pastilles, Par VM, log cliquable, détail ; suivi en direct
 # ======================================================================================
 
@@ -4073,22 +4949,28 @@ def vars_line(variables, n=6):
 
 
 class JobHeader(QFrame):
-    """En-tête commun aux onglets job et workflow."""
+    """En-tête commun aux onglets job et workflow : état, nom, contexte, variables en étiquettes, actions."""
+
+    vars_clicked = Signal()
 
     def __init__(self):
         super().__init__()
         self.setObjectName("jobHead")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 8, 10, 8)
-        lay.setSpacing(3)
+        lay.setContentsMargins(14, 10, 10, 8)
+        lay.setSpacing(4)
         row = QHBoxLayout()
         row.setSpacing(8)
         self.pill = plain_label("", "statusPill")
         set_status_pill(self.pill, "")
         self.title = plain_label("Chargement…", "jobTitle")
         self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.num = plain_label("", "sub")
+        self.num.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         row.addWidget(self.pill)
-        row.addWidget(self.title, 1)
+        row.addWidget(self.title)
+        row.addWidget(self.num)
+        row.addStretch(1)
         self.buttons = QHBoxLayout()
         self.buttons.setSpacing(2)
         row.addLayout(self.buttons)
@@ -4096,10 +4978,11 @@ class JobHeader(QFrame):
         self.sub = plain_label("", "sub")
         self.sub.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.sub)
-        self.vars = plain_label("", None)
-        self.vars.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.vars.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lay.addWidget(self.vars)
+        self.chips_box = QWidget()
+        self.chips = FlowLayout(6, 4)
+        self.chips_box.setLayout(self.chips)
+        lay.addWidget(self.chips_box)
+        self._vars_key = None
 
     def add(self, widget):
         self.buttons.addWidget(widget)
@@ -4107,31 +4990,49 @@ class JobHeader(QFrame):
 
     def set_job(self, job, kind, win):
         set_status_pill(self.pill, job.get("status", ""))
-        self.title.setText(f"{job_template_name(job)}  ·  {'Workflow' if kind == 'workflow' else 'Job'} "
-                           f"{job.get('id')}")
+        self.title.setText(job_template_name(job) or "")
+        self.num.setText(f"{'Workflow' if kind == 'workflow' else 'Job'} {job.get('id')}")
         bits = []
         who = job_launcher(job)
         if who:
-            bits.append("lancé par " + win.who(who))
+            bits.append("Lancé par " + win.who(who))
         if job.get("started") or job.get("created"):
-            bits.append(fmt_time(job.get("started") or job.get("created"), True))
+            bits.append("le " + fmt_time(job.get("started") or job.get("created"), True))
         if job.get("elapsed"):
-            bits.append(fmt_duration(job.get("elapsed")))
+            bits.append("durée " + fmt_duration(job.get("elapsed")))
         sf = job.get("summary_fields") or {}
         if (sf.get("inventory") or {}).get("name"):
             bits.append("inventaire " + sf["inventory"]["name"])
         if job.get("limit"):
-            bits.append("limite " + job["limit"])
+            lim = str(job["limit"])
+            bits.append("limite " + (lim if len(lim) <= 60 else lim[:59] + "…"))
         if job.get("job_type") == "check":
-            bits.append("à blanc (check)")
+            bits.append("À BLANC (check)")
         if job.get("diff_mode"):
-            bits.append("diff")
-        if job.get("scm_revision"):
-            bits.append("commit " + str(job["scm_revision"])[:8])
-        self.sub.setText("  ·  ".join(bits))
-        short, full = vars_line(parse_vars(job.get("extra_vars")))
-        self.vars.setText(("Variables : " + short) if short else "Aucune variable d'entrée")
-        self.vars.setToolTip(full)
+            bits.append("avec diff")
+        self.sub.setText("   ·   ".join(bits))
+        key = job.get("extra_vars")
+        if key == self._vars_key:
+            return
+        self._vars_key = key
+        drop_layout_items(self.chips)
+        variables = mask_vars(parse_vars(key))
+        self.chips.addWidget(plain_label("Variables :", "sub"))
+        if not variables:
+            self.chips.addWidget(plain_label("aucune", "sub"))
+        for k, v in list(variables.items())[:6]:
+            t = var_text(v)
+            t = t.split("\n", 1)[0]
+            b = QPushButton(f"{k} = {t if len(t) <= 36 else t[:35] + '…'}")
+            b.setObjectName("varChip")
+            b.setToolTip(f"{k} = {var_text(v)[:1500]}\nClic : voir toutes les variables à droite")
+            b.clicked.connect(self.vars_clicked.emit)
+            self.chips.addWidget(b)
+        if variables:
+            more = QPushButton(f"Toutes les variables ({len(variables)}) ›")
+            more.setObjectName("link")
+            more.clicked.connect(self.vars_clicked.emit)
+            self.chips.addWidget(more)
 
 
 class JobTab(QWidget):
@@ -4188,12 +5089,31 @@ class JobTab(QWidget):
         self.fails = FailuresBox("Échecs")
         self.fails.group_clicked.connect(self.goto_group)
         lay.addWidget(self.fails)
+        self.tip = QFrame()
+        self.tip.setObjectName("tip")
+        tipl = QHBoxLayout(self.tip)
+        tipl.setContentsMargins(12, 5, 10, 5)
+        tipl.addWidget(plain_label("Astuce : clique sur une ligne verte, jaune ou rouge pour voir à droite ce que la "
+                                   "tâche a renvoyé (facts, register, sortie…). La flèche à gauche d'une tâche la "
+                                   "replie. F7 : échec suivant.", None, True), 1)
+        ok_tip = QPushButton("Compris")
+        ok_tip.setObjectName("small")
+        ok_tip.clicked.connect(self._tip_seen)
+        tipl.addWidget(ok_tip)
+        self.tip.setVisible(bool(st.get("tipLog", True)))
+        lay.addWidget(self.tip)
         bar, tl = tool_row()
+        tl.addWidget(plain_label("Afficher :", "sub"))
         self.pills = StatePills(self.hidden)
         self.pills.changed.connect(self._pills_changed)
         tl.addWidget(self.pills)
-        tl.addSpacing(8)
-        self.byvm = QCheckBox("Par VM")
+        tl.addSpacing(10)
+        self.byvm = QToolButton()
+        self.byvm.setObjectName("toggle")
+        self.byvm.setText("Par VM")
+        self.byvm.setIcon(Glyphs.get("vm"))
+        self.byvm.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.byvm.setCheckable(True)
         self.byvm.setToolTip("Découper la log par VM : liste des VM à gauche, log de la VM choisie seulement")
         self.byvm.setChecked(bool(st.get("byVm")))
         self.byvm.toggled.connect(self._byvm_toggled)
@@ -4220,19 +5140,29 @@ class JobTab(QWidget):
         self.view = LogView(int(st.get("logFontSize") or 12))
         self.view.event_clicked.connect(self.show_event)
         self.view.header_clicked.connect(self.toggle_fold)
-        self.detail = DetailPanel(int(st.get("logFontSize") or 12))
+        self.detail = Inspector(int(st.get("logFontSize") or 12))
+        self.detail.back_requested.connect(self.show_job_info)
+        self.detail.step_requested.connect(self.step_vm)
+        self.detail.detach_requested.connect(self.detach)
+        self.detail.relaunch_requested.connect(lambda: self.win.launch_like(self))
+        self.detail.vm_requested.connect(self.goto_vm_failure)
+        self.detail.flash.connect(lambda t: self.win.flash(t, 4000))
+        self.head.vars_clicked.connect(self.show_vars)
+        self.labels = {}
+        self.current_ev = None
+        self.windows = []
         self.split.addWidget(self.vms)
         self.split.addWidget(self.view)
         self.split.addWidget(self.detail)
         self.split.setStretchFactor(1, 1)
-        self.split.setSizes([300, 700, int(st.get("detailWidth") or 420)])
+        self.split.setSizes([300, 680, int(st.get("detailWidth") or 460)])
         self.split.splitterMoved.connect(lambda _p, _i: self._save_width())
         self.vms.setVisible(self.byvm.isChecked())
         lay.addWidget(self.split, 1)
         self.loading = plain_label("", "sub")
         for keys, slot in (("F7", lambda: self.next_failure(False)), ("Shift+F7", lambda: self.next_failure(True)),
                            ("Ctrl+F", lambda: (self.find.setFocus(), self.find.selectAll())),
-                           ("Shift+Return", lambda: self._find_step(True))):
+                           ("Shift+Return", lambda: self._find_step(True)), ("Escape", self.show_job_info)):
             sc = QShortcut(QKeySequence(keys), self)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             sc.activated.connect(slot)
@@ -4259,11 +5189,11 @@ class JobTab(QWidget):
         self.btn_cancel = h.add(tool_button("Annuler", "stop", lambda: self.win.cancel_job(self),
                                             "Annuler ce job en cours"))
         self.btn_cancel.hide()
-        h.add(tool_button("Ticket", "ticket", lambda: self.win.ticket(self), "Copier pour le ticket"))
-        h.add(tool_button("", "save", self.save_log, "Enregistrer la log affichée (fichier .log)"))
-        h.add(tool_button("", "external", lambda: self.win.open_url(self.client.ui_job_url(self.kind, self.jid)),
+        h.add(tool_button("Ticket", "ticket", lambda: self.win.ticket(self), "Copier un résumé propre pour un ticket"))
+        h.add(tool_button("Enregistrer", "save", self.save_log, "Enregistrer la log affichée (fichier .log)"))
+        h.add(tool_button("Dans AAP", "external", lambda: self.win.open_url(self.client.ui_job_url(self.kind, self.jid)),
                           "Ouvrir ce job dans AAP (navigateur)"))
-        h.add(tool_button("", "refresh", self.reload, "Actualiser"))
+        h.add(tool_button("Actualiser", "refresh", self.reload, "Relire le job"))
 
     def _relaunch_menu(self):
         failed = any(s.get("failed") for s in self.summaries) or self.job.get("status") == "failed"
@@ -4317,6 +5247,9 @@ class JobTab(QWidget):
         self.win.retitle(self)
         self.render(keep=False)
         self._update_more()
+        if self.detail.mode == "job" or self.current_ev is None:
+            self.show_job_info()
+        self._load_labels()
         self.win.flash(f"Job {self.jid} : {plural(len(evs), 'événement')} chargé(s).", 4000)
         if job.get("status") in RUNNING:
             self.timer.start()
@@ -4405,13 +5338,16 @@ class JobTab(QWidget):
         if added or finished:
             self.render(follow=True)
             self.win.retitle(self)
+            if self.detail.mode == "job" and (finished or job is not None):
+                self.show_job_info()
 
     # ---- affichage
     def render(self, keep=True, follow=False):
         host = self.host if self.byvm.isChecked() else None
         lines, meta = self.log.render(self.hidden, host, self.folded)
         states = {ev["counter"]: ev["_state"] for ev in self.log.events}
-        self.view.set_lines(lines, meta, states, keep_anchor=keep, follow=follow or self.job.get("status") in RUNNING)
+        self.view.set_lines(lines, meta, states, keep_anchor=keep, follow=follow or self.job.get("status") in RUNNING,
+                            folded=self.folded)
         self.pills.set_counts(self.log.state_counts(host if host else None))
         partial = bool(self.total_events) and self.total_events > len(self.log.events)
         src = self.failed_events if (self.failed_events is not None and partial) else self.log.events
@@ -4463,10 +5399,93 @@ class JobTab(QWidget):
 
     def show_event(self, counter):
         ev = self.log.by_counter.get(counter)
-        if ev is None:
+        if ev is None or ev["_state"] not in HOST_STATES:
             return
         self.view.select_event(counter)
-        self.detail.show_event(ev)
+        self.current_ev = ev
+        sibs = self.log.siblings(ev)
+        hosts = [e.get("host_name") for e in sibs]
+        pos = (hosts.index(ev.get("host_name")), len(hosts)) if ev.get("host_name") in hosts else None
+        self.detail.show_event(ev, pos)
+
+    def show_job_info(self):
+        if not self.job:
+            return
+        self.current_ev = None
+        self.view.select_event(None)
+        warns = [" ".join(t for t, _s in ev["_lines"]).strip() for ev in self.log.warnings()]
+        self.detail.show_job(self.job, self.kind, {
+            "who": self.win.who(job_launcher(self.job)), "variables": parse_vars(self.job.get("extra_vars")),
+            "labels": self.labels, "summaries": self.summaries, "warnings": [w for w in warns if w]})
+
+    def show_vars(self):
+        self.show_job_info()
+        self.detail.scroll_to_vars()
+
+    def _load_labels(self):
+        """Libellés des questions du questionnaire (une requête, gardée) pour présenter les variables."""
+        tid = self.job.get("job_template")
+        if self.labels or not tid:
+            return
+
+        def done(spec, err):
+            if err or not spec:
+                return
+            self.labels = {q.get("variable"): q.get("question_name") or "" for q in spec if q.get("variable")}
+            if self.detail.mode == "job":
+                self.show_job_info()
+        run_async(lambda: self.client.survey("job", tid), done)
+
+    def step_vm(self, d):
+        """VM précédente / suivante pour la même tâche."""
+        ev = self.current_ev
+        if ev is None:
+            return
+        sibs = self.log.siblings(ev)
+        hosts = [e.get("host_name") for e in sibs]
+        if ev.get("host_name") not in hosts or len(sibs) < 2:
+            return
+        new = sibs[(hosts.index(ev.get("host_name")) + d) % len(sibs)]
+        target = new
+        if not new["_lines"]:                      # fin de boucle sans texte : on montre la VM dans la log
+            target = next((e for e in self.log.events if e.get("_tc") == new.get("_tc")
+                           and e.get("host_name") == new.get("host_name") and e["_lines"]), new)
+        if target["_state"] in self.hidden:
+            self.pills.show_state(target["_state"])
+        if self.byvm.isChecked() and self.host is not None and self.host != new.get("host_name"):
+            self.host = new.get("host_name")
+            self.render(keep=False)
+            self.vms.select(self.host)
+        self.view.goto_event(target["counter"])
+        self.show_event(new["counter"])
+
+    def detach(self):
+        ev = self.current_ev
+        if ev is None:
+            return
+        title = f"{ev.get('host_name') or ''} — {ev.get('task') or ''} — job {self.jid}"
+        w = DetachedInspector(self.win, ev, title, int(self.win.config.settings.get("logFontSize") or 12))
+        self.windows = [x for x in self.windows if x.isVisible()] + [w]
+        w.show()
+
+    def goto_vm_failure(self, host):
+        ev = next((e for e in self.log.events if e.get("host_name") == host
+                   and e["_state"] in ("failed", "unreachable")), None)
+        if ev is None:
+            for g in self.all_groups():
+                if host in g["hosts"]:
+                    idx = g["hosts"].index(host)
+                    if idx < len(g["counters"]):
+                        self.goto_counter(g["counters"][idx])
+                        return
+            self.win.flash(f"Aucun échec chargé pour {host}.", 4000)
+            return
+        self.goto_counter(ev["counter"])
+
+    def _tip_seen(self):
+        self.tip.hide()
+        self.win.config.settings["tipLog"] = False
+        self.win.save_settings()
 
     def toggle_fold(self, counter):
         if counter in self.folded:
@@ -4510,7 +5529,7 @@ class JobTab(QWidget):
                 self.folded.discard(f)
                 self.render()
         if self.view.goto_event(counter):
-            self.detail.show_event(ev)
+            self.show_event(counter)
 
     def goto_group(self, g):
         if not g or not g.get("counters"):
@@ -4597,7 +5616,18 @@ class WorkflowTab(QWidget):
         self.tree.setHeaderLabels(["Étape", "État", "Durée", "Job"])
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tree.itemDoubleClicked.connect(self._open_node)
-        lay.addWidget(self.tree, 1)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self.tree)
+        self.detail = Inspector(int(win.config.settings.get("logFontSize") or 12))
+        self.detail.relaunch_requested.connect(lambda: self.win.launch_like(self))
+        self.detail.flash.connect(lambda t: self.win.flash(t, 4000))
+        split.addWidget(self.detail)
+        split.setStretchFactor(0, 1)
+        split.setSizes([800, 460])
+        self.head.vars_clicked.connect(lambda: (self._info(), self.detail.scroll_to_vars()))
+        self.labels = {}
+        lay.addWidget(split, 1)
         self.timer = QTimer(self)
         self.timer.setInterval(FOLLOW_EVERY_MS * 2)
         self.timer.timeout.connect(self.reload)
@@ -4627,6 +5657,14 @@ class WorkflowTab(QWidget):
         self.btn_cancel.setVisible(self.job.get("status") in RUNNING)
         self.win.retitle(self)
         self._fill()
+        self._info()
+        if not self.labels and self.job.get("workflow_job_template"):
+            def done(spec, err):
+                if not err and spec:
+                    self.labels = {q.get("variable"): q.get("question_name") or "" for q in spec if q.get("variable")}
+                    self._info()
+            wt = self.job["workflow_job_template"]
+            run_async(lambda: self.client.survey("workflow", wt), done)
         failed_nodes = self._failed_nodes()
         self.find_btn.setVisible(bool(failed_nodes))
         self.find_btn.setText(f"Chercher les échecs des étapes ({plural(len(failed_nodes), 'requête')})")
@@ -4638,6 +5676,12 @@ class WorkflowTab(QWidget):
             self.timer.stop()
             if was in RUNNING and self.notify:
                 self.win.notify_done("workflow", self.job)
+
+    def _info(self):
+        if self.job:
+            self.detail.show_job(self.job, "workflow", {"who": self.win.who(job_launcher(self.job)),
+                                                        "variables": parse_vars(self.job.get("extra_vars")),
+                                                        "labels": self.labels})
 
     def _failed_nodes(self):
         out = []
@@ -4836,7 +5880,7 @@ class JobList(QTreeWidget):
 
 
 class HomeView(QWidget):
-    """Accueil : mes derniers jobs (une requête), et les raccourcis."""
+    """Accueil : actions principales, jobs en cours, mes derniers jobs (une seule requête)."""
 
     def __init__(self, win):
         super().__init__()
@@ -4846,45 +5890,71 @@ class HomeView(QWidget):
         lay.setSpacing(0)
         top = QWidget()
         tl = QVBoxLayout(top)
-        tl.setContentsMargins(18, 14, 18, 10)
-        tl.setSpacing(8)
+        tl.setContentsMargins(20, 16, 20, 8)
+        tl.setSpacing(10)
         row = QHBoxLayout()
-        self.title = plain_label("Mes derniers jobs", "h1")
-        row.addWidget(self.title)
+        row.addWidget(plain_label("Accueil", "h1"))
         row.addStretch(1)
-        row.addWidget(tool_button("Actualiser", "refresh", self.load))
+        row.addWidget(tool_button("Actualiser", "refresh", self.load, "Relire mes jobs (1 requête)"))
         tl.addLayout(row)
-        btns = QHBoxLayout()
-        btns.setSpacing(8)
-        for text, icon, slot in (("Rechercher des jobs", "search", win.show_search),
-                                 ("Lancer un template…", "play", win.pick_and_launch),
-                                 ("Ouvrir un job par son numéro…", "number", win.ask_job_number)):
-            b = QPushButton(Glyphs.get(icon), text)
-            b.setObjectName("big")
+        tiles = QHBoxLayout()
+        tiles.setSpacing(10)
+        for title, desc, icon, slot in (
+                ("Rechercher des jobs", "par template et par variables d'entrée", "search", win.show_search),
+                ("Lancer un template", "questionnaire en formulaire, à blanc d'abord", "play", win.pick_and_launch),
+                ("Ouvrir un job", "par son numéro", "number", win.ask_job_number)):
+            b = QPushButton(Glyphs.get(icon, C["accent"]), f"  {title}\n  {desc}")
+            b.setObjectName("tile")
+            b.setIconSize(QSize(22, 22))
             b.clicked.connect(lambda _c=False, s=slot: s())
-            btns.addWidget(b)
-        btns.addStretch(1)
-        tl.addLayout(btns)
+            tiles.addWidget(b)
+        tiles.addStretch(1)
+        tl.addLayout(tiles)
         self.offline = QFrame()
+        self.offline.setObjectName("tip")
         ol = QHBoxLayout(self.offline)
-        ol.setContentsMargins(0, 6, 0, 0)
-        ol.addWidget(plain_label("Non connecté à AAP.", "sub"))
+        ol.setContentsMargins(12, 8, 12, 8)
+        ol.addWidget(plain_label("Tu n'es pas connecté à AAP. Connecte-toi, ou essaie l'outil en mode démonstration "
+                                 "(données simulées).", None, True), 1)
+        demo = QPushButton("Mode démonstration")
+        demo.clicked.connect(win.start_demo)
+        ol.addWidget(demo)
         b = QPushButton("Se connecter…")
         b.setDefault(True)
         b.clicked.connect(lambda: win.ask_login())
         ol.addWidget(b)
-        ol.addStretch(1)
         tl.addWidget(self.offline)
-        self.sub = plain_label("", "sub")
-        tl.addWidget(self.sub)
         lay.addWidget(top)
+        run_box = QWidget()
+        rl = QVBoxLayout(run_box)
+        rl.setContentsMargins(20, 4, 0, 0)
+        rl.setSpacing(4)
+        self.run_title = plain_label("En cours", "section")
+        rl.addWidget(self.run_title)
+        self.running = JobList(win)
+        rl.addWidget(self.running)
+        lay.addWidget(run_box)
+        last_box = QWidget()
+        ll = QVBoxLayout(last_box)
+        ll.setContentsMargins(20, 4, 0, 0)
+        ll.setSpacing(4)
+        self.last_title = plain_label("Mes derniers jobs", "section")
+        ll.addWidget(self.last_title)
+        self.sub = plain_label("", "sub")
+        ll.addWidget(self.sub)
         self.list = JobList(win)
-        lay.addWidget(self.list, 1)
+        ll.addWidget(self.list, 1)
+        lay.addWidget(last_box, 1)
+        self.run_box = run_box
+        for lst in (self.running, self.list):
+            lst.setColumnHidden(3, True)            # « Lancé par » : c'est toujours toi ici
 
     def load(self):
         if not self.win.connected():
             self.offline.show()
             self.list.clear()
+            self.running.clear()
+            self.run_box.hide()
             self.sub.setText("")
             return
         self.offline.hide()
@@ -4896,11 +5966,21 @@ class HomeView(QWidget):
             self.sub.setText(f"Liste non chargée : {err}")
             self.win.handle_error(err)
             return
-        self.list.fill(jobs)
-        running = sum(1 for j in jobs if j.get("status") in RUNNING)
-        self.sub.setText(f"{plural(len(jobs), 'job')} lancé(s) par toi, les plus récents d'abord"
-                         + (f" · {running} en cours" if running else "")
-                         + " · double-clic pour ouvrir")
+        running = [j for j in jobs if j.get("status") in RUNNING]
+        done = [j for j in jobs if j.get("status") not in RUNNING]
+        self.running.fill(running)
+        self.run_box.setVisible(bool(running))
+        self.run_title.setText(f"En cours ({len(running)})")
+        self.running.setFixedHeight(min(5, max(1, len(running))) * 27 + 32)
+        self.list.fill(done)
+        failed = sum(1 for j in done if j.get("status") in ("failed", "error"))
+        self.last_title.setText(f"Mes derniers jobs ({len(done)})")
+        if not jobs:
+            self.sub.setText("Aucun job lancé par toi pour l'instant. Lance un template ou cherche des jobs ci-dessus.")
+        else:
+            self.sub.setText("Les plus récents d'abord"
+                             + (f" · {plural(failed, 'job en échec', 'jobs en échec')}" if failed else "")
+                             + " · double-clic pour ouvrir · clic droit : relancer, copier les variables")
 
 
 # ======================================================================================
@@ -4911,50 +5991,119 @@ TPL_ROLE = Qt.ItemDataRole.UserRole + 7
 ANY_VAR = "(n'importe quelle variable)"
 
 
+class CountCombo(QComboBox):
+    """Liste modifiable à deux colonnes (valeur, nombre de jobs) : le champ ne reçoit que la valeur.
+    En tapant, l'autocomplétion cherche dans toutes les valeurs connues (« contient »)."""
+
+    picked = Signal(str)
+    edited = Signal()
+
+    def __init__(self, placeholder):
+        super().__init__()
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.lineEdit().setPlaceholderText(placeholder)
+        self.lineEdit().setClearButtonEnabled(True)
+        self.items_model = QStandardItemModel(0, 2, self)
+        view = QTreeView()
+        view.setRootIsDecorated(False)
+        view.setHeaderHidden(True)
+        view.setUniformRowHeights(True)
+        view.setAllColumnsShowFocus(True)
+        view.setMinimumWidth(300)
+        self.setModel(self.items_model)
+        self.setView(view)
+        self.setModelColumn(0)
+        self.setMaxVisibleItems(18)
+        self.activated.connect(self._activated)
+        self.lineEdit().textEdited.connect(lambda _t: self.edited.emit())
+
+    def _activated(self, i):
+        if i >= 0:
+            text = self.items_model.item(i, 0).text()
+            QTimer.singleShot(0, lambda: (self.setEditText("" if text == ANY_VAR else text),
+                                          self.picked.emit(text)))
+
+    def set_items(self, items, all_values=None):
+        """items : [(texte, nombre de jobs ou None)] ; all_values : toutes les valeurs pour l'autocomplétion."""
+        cur = self.currentText()
+        self.blockSignals(True)
+        self.lineEdit().blockSignals(True)
+        self.items_model.clear()
+        self.items_model.setColumnCount(2)
+        for text, n in items:
+            a = QStandardItem(text)
+            b = QStandardItem("" if n is None else plural(n, "job"))
+            b.setForeground(QColor(C["text2"]))
+            b.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            if text == ANY_VAR:
+                f = a.font()
+                f.setItalic(True)
+                a.setFont(f)
+            self.items_model.appendRow([a, b])
+        self.setCurrentIndex(-1)
+        self.setEditText(cur)
+        self.lineEdit().blockSignals(False)
+        self.blockSignals(False)
+        hdr = self.view().header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        values = [t for t in (all_values if all_values is not None else [t for t, _n in items]) if t != ANY_VAR]
+        comp = QCompleter(values, self)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        comp.setMaxVisibleItems(16)
+        try:
+            comp.activated[str].connect(self.picked.emit)
+        except (KeyError, TypeError, AttributeError):
+            comp.activated.connect(lambda t: self.picked.emit(t) if isinstance(t, str) else None)
+        self.setCompleter(comp)
+
+
 class CriterionRow(QWidget):
+    """Une condition : variable, « contient » ou « égal », valeur. Choisir une valeur dans la liste passe en « égal »
+    (sinon « prod » trouverait aussi « preprod ») ; taper une valeur repasse en « contient »."""
+
     removed = Signal(object)
     submit = Signal()
+    changed = Signal()
 
-    def __init__(self, names, name="", value=""):
+    def __init__(self, name="", value=""):
         super().__init__()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
-        self.name = QComboBox()
-        self.name.setEditable(True)
-        self.name.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.name.setMinimumWidth(200)
-        self.name.lineEdit().setPlaceholderText("variable (ex. : code_ap)")
-        self.set_names(names)
+        self.name = CountCombo("variable (ex. : code_ap)")
+        self.name.setMinimumWidth(210)
         self.name.setEditText(name)
+        self.name.picked.connect(lambda _t: self.changed.emit())
+        self.name.edited.connect(self.changed.emit)
         lay.addWidget(self.name)
-        lay.addWidget(plain_label("contient", "sub"))
-        self.value = QLineEdit(value)
-        self.value.setPlaceholderText("texte cherché (sans tenir compte des majuscules)")
-        self.value.setClearButtonEnabled(True)
-        self.value.returnPressed.connect(self.submit.emit)
+        self.mode = QToolButton()
+        self.mode.setObjectName("mode")
+        self.mode.setCheckable(True)
+        self.mode.setText("contient")
+        self.mode.setToolTip("« contient » : la valeur contient le texte (prod trouve aussi preprod).\n"
+                             "« égal » : la valeur est exactement ce texte (sans tenir compte des majuscules).\n"
+                             "Choisir une valeur dans la liste passe en « égal ».")
+        self.mode.toggled.connect(lambda on: (self.mode.setText("égal" if on else "contient"), self.changed.emit()))
+        lay.addWidget(self.mode)
+        self.value = CountCombo("valeur (choisis-la dans la liste ou tape un bout de texte)")
+        self.value.setEditText(value)
+        self.value.picked.connect(lambda _t: (self.mode.setChecked(True), self.changed.emit()))
+        self.value.edited.connect(lambda: (self.mode.setChecked(False), self.changed.emit()))
+        self.value.lineEdit().returnPressed.connect(self.submit.emit)
         lay.addWidget(self.value, 1)
         rm = tool_button("", "close", lambda: self.removed.emit(self), "Retirer ce critère")
         lay.addWidget(rm)
 
-    def set_names(self, names):
-        cur = self.name.currentText()
-        self.name.blockSignals(True)
-        self.name.clear()
-        self.name.addItem(ANY_VAR)
-        self.name.addItems(names)
-        self.name.setEditText(cur)
-        self.name.blockSignals(False)
-        comp = QCompleter(names, self.name)
-        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        comp.setFilterMode(Qt.MatchFlag.MatchContains)
-        self.name.setCompleter(comp)
+    def var_name(self):
+        n = self.name.currentText().strip()
+        return "" if n == ANY_VAR else n
 
     def criterion(self):
-        n = self.name.currentText().strip()
-        if n == ANY_VAR:
-            n = ""
-        return n, self.value.text().strip()
+        return self.var_name(), self.value.currentText().strip(), "eq" if self.mode.isChecked() else "in"
 
 
 class SearchView(QWidget):
@@ -4963,8 +6112,12 @@ class SearchView(QWidget):
         self.win = win
         self.cache = {}                 # (sorte, id template) -> {"since", "until", "jobs": {id: job}}
         self.checked = OrderedDict()    # (sorte, id) -> template
-        self.survey_names = {}
+        self.survey_specs = {}          # (sorte, id) -> questionnaire (noms et choix proposés avant toute lecture)
         self.last = None
+        self.live = QTimer(self)        # filtrage en direct sur les jobs déjà lus : aucune requête
+        self.live.setSingleShot(True)
+        self.live.setInterval(250)
+        self.live.timeout.connect(self._live)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -5016,6 +6169,8 @@ class SearchView(QWidget):
         al.addWidget(add)
         al.addStretch(1)
         cl.addLayout(al)
+        self.sugg = plain_label("", "hint", True)
+        cl.addWidget(self.sugg)
         other = QHBoxLayout()
         other.setSpacing(6)
         other.addWidget(plain_label("Lancé par contient", None))
@@ -5063,6 +6218,8 @@ class SearchView(QWidget):
         self.add_row()
         for w in (self.who, self.sched):
             w.returnPressed.connect(self.search)
+            w.textEdited.connect(lambda _t: self.live.start())
+        self.days.valueChanged.connect(lambda _v: self.live.start())
         self.loaded = False
 
     # ---- templates
@@ -5167,10 +6324,10 @@ class SearchView(QWidget):
         popup(m, self.tlist.viewport().mapToGlobal(pos))
 
     def _load_surveys(self):
-        """Noms des variables des templates cochés (une requête par template, gardée) pour les proposer."""
-        todo = [(k, t) for k, t in self.checked.items() if k not in self.survey_names and t.get("survey")]
+        """Questionnaires des templates cochés (une requête par template, gardée) : noms et choix proposés."""
+        todo = [(k, t) for k, t in self.checked.items() if k not in self.survey_specs and t.get("survey")]
         if not todo or not self.win.connected():
-            self._update_names()
+            self._live()
             return
         c = self.win.client
 
@@ -5178,7 +6335,7 @@ class SearchView(QWidget):
             out = {}
             for k, t in todo:
                 try:
-                    out[k] = [q.get("variable") for q in c.survey(t["kind"], t["id"]) if q.get("variable")]
+                    out[k] = c.survey(t["kind"], t["id"])
                 except AapError as exc:
                     if isinstance(exc, AuthError):
                         raise
@@ -5190,29 +6347,19 @@ class SearchView(QWidget):
         if err:
             self.win.handle_error(err)
             return
-        self.survey_names.update(res)
-        self._update_names()
-
-    def _update_names(self):
-        names = []
-        for k in self.checked:
-            for n in self.survey_names.get(k, []):
-                if n not in names:
-                    names.append(n)
-        for r in self.rows:
-            r.set_names(names)
+        self.survey_specs.update(res)
+        self._live()
 
     # ---- critères
     def add_row(self, name="", value=""):
-        names = []
-        for k in self.checked:
-            names += [n for n in self.survey_names.get(k, []) if n not in names]
-        r = CriterionRow(names, name, value)
+        r = CriterionRow(name, value)
         r.removed.connect(self._remove_row)
         r.submit.connect(self.search)
+        r.changed.connect(self.live.start)
         self.rows.append(r)
         self.rows_lay.addWidget(r)
-        r.value.setFocus()
+        r.name.setFocus()
+        self._suggest()
         return r
 
     def _remove_row(self, r):
@@ -5222,9 +6369,102 @@ class SearchView(QWidget):
             r.deleteLater()
         if not self.rows:
             self.add_row()
+        self.live.start()
 
     def criteria(self):
         return [c for c in (r.criterion() for r in self.rows) if c[0] or c[1]]
+
+    def _since(self):
+        return now_utc() - _dt.timedelta(days=self.days.value())
+
+    def _covered(self):
+        """Les jobs déjà lus couvrent-ils les templates cochés sur la période choisie ?"""
+        since = self._since() + _dt.timedelta(minutes=5)
+        return bool(self.checked) and all(k in self.cache and self.cache[k]["since"] <= since for k in self.checked)
+
+    def _pool(self, with_people=True):
+        """Jobs déjà lus des templates cochés, sur la période (et filtrés par « lancé par » / planification)."""
+        since = self._since()
+        who = self.who.text().strip().casefold()
+        sched = self.sched.text().strip().casefold()
+        out = []
+        for key in self.checked:
+            e = self.cache.get(key)
+            if not e:
+                continue
+            for j in e["jobs"].values():
+                created = parse_ts(j.get("created"))
+                if created is None or created < since:
+                    continue
+                launcher = job_launcher(j)
+                if with_people and who and (who not in self.win.who(launcher).casefold()
+                                            and who not in launcher.casefold()):
+                    continue
+                if with_people and sched and sched not in job_schedule(j).casefold():
+                    continue
+                if "_vars" not in j:
+                    j["_vars"] = parse_vars(j.get("extra_vars"))
+                out.append(j)
+        return out
+
+    def _suggest(self):
+        """Listes des noms et des valeurs : tirées des jobs déjà lus (avec leur nombre), sinon des questionnaires."""
+        pool = self._pool()
+        names = var_names_stats([j["_vars"] for j in pool])
+        choices = {}
+        survey_names = []
+        for k in self.checked:
+            for q in self.survey_specs.get(k) or []:
+                v = q.get("variable")
+                if not v or SECRET_KEY_RE.search(v) or q.get("type") == "password":
+                    continue
+                if v not in survey_names:
+                    survey_names.append(v)
+                if q.get("type") in ("multiplechoice", "multiselect"):
+                    choices.setdefault(v, [])
+                    for ch in survey_choices(q):
+                        if ch not in choices[v]:
+                            choices[v].append(ch)
+        items = [(ANY_VAR, None)] + top_values(names, 500)
+        items += [(n, None) for n in survey_names if n not in names]
+        crit_rows = [(r, r.criterion()) for r in self.rows]
+        for r, (name, _val, _mode) in crit_rows:
+            r.name.set_items(items)
+            others = [c for rr, c in crit_rows if rr is not r and (c[0] or c[1])]
+            stats = {}
+            if name:
+                sub = [j["_vars"] for j in pool if not others or match_vars(j["_vars"], others)]
+                stats = var_values_stats(sub, name)
+            if stats:
+                all_vals = [t for t, _n in top_values(stats, 100000)]
+                r.value.set_items(top_values(stats, 50), all_vals)
+            elif name and choices.get(name):
+                r.value.set_items([(c, None) for c in choices[name]])
+            else:
+                r.value.set_items([])
+        for field, values in ((self.who, {self.win.who(job_launcher(j)) for j in pool if job_launcher(j)}),
+                              (self.sched, {job_schedule(j) for j in pool if job_schedule(j)})):
+            comp = QCompleter(sorted(values, key=str.casefold), field)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            comp.setFilterMode(Qt.MatchFlag.MatchContains)
+            field.setCompleter(comp)
+        if pool:
+            self.sugg.setText(f"Listes tirées des {fr_int(len(pool))} jobs déjà lus (ces templates, ces jours-ci) : "
+                              "une valeur absente peut exister plus tôt ou ailleurs.")
+        elif self.checked:
+            self.sugg.setText("Astuce : lance une première recherche sans critère ; ensuite chaque champ propose les "
+                              "variables et les valeurs trouvées, avec leur nombre de jobs.")
+        else:
+            self.sugg.setText("")
+
+    def _live(self):
+        """Après chaque changement : listes mises à jour et, si les jobs sont déjà lus, résultats en direct."""
+        self._suggest()
+        if self._covered():
+            self._show(self._since(), live=True)
+        elif self.checked and self.cache:
+            self.summary.setText("Période ou templates non encore lus : clique sur « Rechercher » (le coût est "
+                                 "annoncé avant toute lecture).")
 
     # ---- recherche
     def _plan(self, since, now):
@@ -5322,33 +6562,19 @@ class SearchView(QWidget):
                 tid = j.get(key_of[kind])
                 e = self.cache.get((kind, tid))
                 if e is not None:
+                    j["_vars"] = parse_vars(j.get("extra_vars"))
                     e["jobs"][j["id"]] = j
         self.win.flash("")
         self._show(since)
+        self._suggest()
 
-    def _show(self, since):
+    def _show(self, since, live=False):
         crit = self.criteria()
-        who = self.who.text().strip().casefold()
-        sched = self.sched.text().strip().casefold()
-        jobs, read = [], 0
-        for key in self.checked:
-            e = self.cache.get(key)
-            if not e:
-                continue
-            for j in e["jobs"].values():
-                created = parse_ts(j.get("created"))
-                if created is None or created < since:
-                    continue
-                read += 1
-                if who and who not in self.win.who(job_launcher(j)).casefold() and who not in job_launcher(j).casefold():
-                    continue
-                if sched and sched not in job_schedule(j).casefold():
-                    continue
-                if not match_vars(parse_vars(j.get("extra_vars")), crit):
-                    continue
-                jobs.append(j)
+        pool = self._pool()
+        read = len(self._pool(with_people=False))
+        jobs = [j for j in pool if match_vars(j["_vars"], crit)]
         cols = []
-        for n, _v in crit:
+        for n, _v, _m in crit:
             if n and n not in cols:
                 cols.append(n)
         self.results.set_columns(cols)
@@ -5356,6 +6582,7 @@ class SearchView(QWidget):
         days = self.days.value()
         self.summary.setText(f"{plural(len(jobs), 'job trouvé', 'jobs trouvés')} sur {fr_int(read)} lu(s) "
                              f"({'dernier jour' if days == 1 else f'{days} derniers jours'})"
+                             + (" · filtre en direct, sans requête" if live else "")
                              + (" · double-clic pour ouvrir" if jobs else ""))
         self.extend.setVisible(days < 30 and len(jobs) < 3)
         self.extend.setText("Étendre à 30 jours…")
@@ -6282,7 +7509,7 @@ class MainWindow(QMainWindow):
             if hasattr(w, "client"):
                 w.client = client
         self.search_view.cache.clear()
-        self.search_view.survey_names.clear()
+        self.search_view.survey_specs.clear()
         self.setWindowTitle(APP_NAME + (" — démonstration" if client.demo else ""))
         self._set_badge()
         self.home.load()
@@ -6535,11 +7762,16 @@ class MainWindow(QMainWindow):
                      f"{cmd}1 : mes jobs    {cmd}2 : recherche    {cmd}L : lancer un template\n"
                      f"{cmd}O : ouvrir un job par son numéro    {cmd}R : actualiser    {cmd}W : fermer l'onglet\n\n"
                      "Dans un job :\n"
-                     "  clic sur une ligne ok / changed / failed : son détail à droite\n"
-                     "  clic sur un titre TASK : replier / déplier la tâche\n"
+                     "  clic sur une ligne ok / changed / failed : ce que la tâche a renvoyé, à droite\n"
+                     "  ‹ › dans le panneau : même tâche, VM précédente / suivante\n"
+                     "  Échap : revenir aux infos du job (variables d'entrée…)\n"
+                     "  flèche à gauche d'une tâche (ou clic sur son titre) : replier / déplier\n"
                      f"  F7 / Maj+F7 : échec suivant / précédent    {cmd}F : rechercher dans la log\n"
                      "  Entrée / Maj+Entrée : occurrence suivante / précédente\n\n"
-                     "Dans le détail : clic droit sur une valeur pour copier la valeur ou son chemin.")
+                     "Dans le détail : clic droit sur une valeur pour copier la valeur ou son chemin ;\n"
+                     "le bouton ⧉ ouvre le détail dans une fenêtre, pour comparer deux VM.\n\n"
+                     "Recherche : après une première lecture, chaque champ propose les variables et les valeurs "
+                     "trouvées ; le filtre s'applique en direct, sans requête.")
 
     def about(self):
         inform(self, f"{version_details()}\n\nClient Ansible Automation Platform (controller), sans droits "

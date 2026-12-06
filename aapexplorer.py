@@ -50,8 +50,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "AAP Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.1"           # à augmenter à chaque modification
-VERSION_DATE = "02/12/2026"
+VERSION = "1.3"           # à augmenter à chaque modification
+VERSION_DATE = "06/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -64,80 +64,6 @@ def version_details():
     except ImportError:
         qt = "absent"
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
-
-
-EMPREINTE = "7bb9a0f4bde297b6"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "7851:0adb07b3,38302058,ade58cf6,483c90db,6423905c,62883b2c,497cb238,1adf05bb,91113174,382b19a6,8d29aa56,bacb6c4a,2455767e,ee44d7ba,d1b25832,ccc80191,e35e5273,851404d3,dd4ef9f5,7c40dc2b,4267e9b1,907d53b3,5cf3b836,707567b4,ae268048,ab9b85fa,d7259d09,c40dbb7e,551139f9,7ccedde3,98b72f7a,1cb3a50c"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
-
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=re.M)
-    return re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 
 # ======================================================================================
@@ -413,6 +339,9 @@ class Network:
                 except (ssl.SSLError, ValueError):
                     pass
         if self.ca_file:
+            if not os.path.isfile(os.path.expanduser(self.ca_file)):     # un tube nommé bloquerait la lecture
+                raise NetError(f"certificat de l'entreprise introuvable ({self.ca_file}) : indique un fichier .pem "
+                               "dans Paramètres › Réseau.")
             try:
                 ctx.load_verify_locations(cafile=os.path.expanduser(self.ca_file))
             except (OSError, ssl.SSLError) as exc:
@@ -899,6 +828,23 @@ def var_values_stats(var_dicts, name):
 def top_values(counts, n=50):
     """Les n valeurs les plus fréquentes (puis par ordre alphabétique)."""
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].casefold()))[:n]
+
+
+_SEP_RE = re.compile(r"[\s_\-]+")
+
+
+def fold_name(text):
+    """Forme de comparaison d'un nom : sans majuscules ni accents ; espaces, « _ » et « - » se valent."""
+    t = unicodedata.normalize("NFKD", str(text or "")).casefold()
+    t = "".join(ch for ch in t if not unicodedata.combining(ch))
+    return _SEP_RE.sub(" ", t).strip()
+
+
+def name_matches(name, terms):
+    """Recherche par étiquettes (comme dans AAP) : le nom doit contenir chaque mot ou groupe de mots.
+    « role ansible » trouve « Role_Ansible-deploy » mais pas « ansible role »."""
+    n = fold_name(name)
+    return all(fold_name(t) in n for t in terms if fold_name(t))
 
 
 def yaml_dump(obj, indent=0):
@@ -2795,7 +2741,7 @@ class FakeAap:
 from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize,  # noqa: E402
                             Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase,  # noqa: E402
-                           QGuiApplication, QIcon, QKeySequence, QPainter, QPalette, QPen, QPixmap,
+                           QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
                            QStandardItem, QStandardItemModel,
                            QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                            QTextOption)
@@ -2806,6 +2752,58 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QRadioButton, QScrollArea, QSpinBox, QSplitter, QSystemTrayIcon,
                                QTabWidget, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QTreeView, QTreeWidgetItemIterator, QVBoxLayout, QWidget)
+
+
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+    "aap": "icone-aapexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
 
 
 # ======================================================================================
@@ -2849,13 +2847,55 @@ def err_text(exc):
 _JOBS = set()
 
 
-def run_async(fn, callback):
-    """Exécute fn() dans un fil à part (réseau) et rappelle callback(résultat, erreur) dans l'interface."""
+class _Busy(QObject):
+    """Nombre de chargements en cours (hors suivi d'un job en direct) : la barre d'état affiche une roue."""
+    changed = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+
+    def add(self, delta):
+        self.n = max(0, self.n + delta)
+        self.changed.emit(self.n)
+
+
+_BUSY = []
+
+
+def busy():
+    if not _BUSY:
+        _BUSY.append(_Busy())
+    return _BUSY[0]
+
+
+def _spinners(spinner):
+    if spinner is None:
+        return []
+    return list(spinner) if isinstance(spinner, (list, tuple)) else [spinner]
+
+
+def run_async(fn, callback, spinner=None, quiet=False):
+    """Exécute fn() dans un fil à part (réseau) et rappelle callback(résultat, erreur) dans l'interface.
+    spinner : roue(s) à faire tourner pendant le chargement ; quiet : ne compte pas dans la barre d'état
+    (relectures automatiques d'un job en cours)."""
     relay = _Relay()
     _JOBS.add(relay)
+    spins = _spinners(spinner)
+    for s in spins:
+        s.start()
+    if not quiet:
+        busy().add(1)
 
     def finish(res, err):
         _JOBS.discard(relay)
+        for s in spins:
+            try:
+                s.stop()
+            except RuntimeError:                      # onglet fermé entre-temps
+                pass
+        if not quiet:
+            busy().add(-1)
         callback(res, err)
     relay.done.connect(finish, Qt.ConnectionType.QueuedConnection)
 
@@ -2997,6 +3037,9 @@ QTreeWidget#failures::item:hover { background: #FBEDEE; }
 QTreeWidget#failures::item:selected { background: #F7D9DC; color: @text; }
 QFrame#chip { background: #E6ECF4; border-radius: 4px; }
 QFrame#chip QToolButton { padding: 0; border-radius: 3px; }
+QFrame#selChip { background: @select; border-radius: 4px; }
+QFrame#selChip QToolButton { padding: 0; border-radius: 3px; }
+QFrame#selBox { border-top: 1px solid @line; }
 QFrame#criteria { background: @chrome; border-bottom: 1px solid @border; }
 QStatusBar { background: @body; color: @text; border-top: 1px solid @line; }
 QStatusBar::item { border: none; }
@@ -3079,7 +3122,7 @@ def ui_font(px=13, bold=False):
 
 
 # ======================================================================================
-# Icônes dessinées (aucun fichier, aucun logo de marque)
+# Icônes dessinées des boutons et des états (aucun fichier, aucun logo de marque)
 # ======================================================================================
 
 _DRAW = {}
@@ -3270,12 +3313,10 @@ class Glyphs:
         return icon
 
 
-# Formes en couleur, coordonnées 16×16 : ('r', x0, y0, x1, y1, couleur) | ('c', cx, cy, r, couleur)
+# Formes en couleur (états, templates, VM ; jamais l'icône de l'application), coordonnées 16×16 : ('r', x0, y0, x1, y1, couleur) | ('c', cx, cy, r, couleur)
 # | ('o', cx, cy, r, épaisseur, couleur) (anneau) | ('p', [points], couleur) | ('l', [points], épaisseur, couleur)
 _W = "#ffffff"
 SHAPES = {
-    "app": [("c", 8, 8, 7.4, "#c42b1c"), ("p", [(8, 3.2), (12.4, 12.6), (10.2, 12.6), (8, 7.6), (5.8, 12.6),
-                                                (3.6, 12.6)], _W)],
     "jobtpl": [("r", 2.5, 1, 13.5, 15, "#257de0"), ("r", 3.5, 2, 12.5, 14, _W),
                ("p", [(6, 5), (11, 8), (6, 11)], "#257de0")],
     "workflow": [("l", [(4, 4), (4, 12), (12, 12)], 1.3, "#8a8a8a"), ("l", [(4, 8), (12, 8)], 1.3, "#8a8a8a"),
@@ -3510,6 +3551,201 @@ def _hint(text):
     return plain_label(text, "hint", True)
 
 
+CMD_KEY = "⌘" if IS_MAC else "Ctrl+"
+
+
+class Spinner(QWidget):
+    """Petite roue de chargement, dessinée (aucune image). start() / stop() se cumulent : la roue tourne tant
+    qu'un chargement au moins est en cours. Elle n'apparaît qu'au-delà d'un court délai (pas de clignotement
+    pour une réponse immédiate) et garde sa place quand elle est cachée (rien ne bouge autour)."""
+
+    shown = Signal(bool)
+
+    def __init__(self, size=16, delay=150, tip="Chargement en cours…"):
+        super().__init__()
+        self._n = 0
+        self._angle = 0
+        self._token = 0
+        self._on = False
+        self._delay = delay
+        self.setFixedSize(size, size)
+        self.setToolTip(tip)
+        sp = self.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        self.setSizePolicy(sp)
+        self._timer = QTimer(self)
+        self._timer.setInterval(60)
+        self._timer.timeout.connect(self._step)
+        self.hide()
+
+    def running(self):
+        return self._n > 0
+
+    def start(self):
+        self._n += 1
+        if self._n == 1:
+            self._token += 1
+            tok = self._token
+            QTimer.singleShot(self._delay, lambda: self._appear(tok))
+
+    def _appear(self, tok):
+        if tok == self._token and self._n > 0:
+            self._timer.start()
+            self.show()
+            self._on = True
+            self.shown.emit(True)
+
+    def stop(self):
+        self._n = max(0, self._n - 1)
+        if not self._n:
+            self._token += 1
+            self._timer.stop()
+            self.hide()
+            if self._on:
+                self._on = False
+                self.shown.emit(False)
+
+    def _step(self):
+        self._angle = (self._angle + 30) % 360
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = max(2.0, self.width() / 8)
+        r = QRectF(w, w, self.width() - 2 * w, self.height() - 2 * w)
+        pen = QPen(QColor(C["line"]), w)
+        p.setPen(pen)
+        p.drawEllipse(r)
+        pen.setColor(QColor(C["accent"]))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawArc(r, int(-self._angle * 16), 110 * 16)
+        p.end()
+
+
+class ChipSearch(QWidget):
+    """Recherche par étiquettes, comme dans AAP : on tape un mot puis Entrée, il devient une étiquette ; on peut
+    en ajouter d'autres (« template », puis « role ansible »). Il faut que TOUTES correspondent. Le texte en cours
+    de frappe filtre aussi, en direct. × retire une étiquette ; Retour arrière dans le champ vide retire la
+    dernière ; Échap vide le champ. Entrée dans le champ vide émet empty_return (ex. : choisir le template)."""
+
+    changed = Signal()
+    empty_return = Signal()
+    down = Signal()
+
+    def __init__(self, placeholder="Mot du nom, puis Entrée", more="Ajouter un autre mot…"):
+        super().__init__()
+        self.terms_list = []
+        self._ph, self._more = placeholder, more
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.edit = QLineEdit()
+        self.edit.setClearButtonEnabled(True)
+        self.edit.addAction(Glyphs.get("search", C["text2"]), QLineEdit.ActionPosition.LeadingPosition)
+        self.edit.setToolTip("Tape un mot (ou un groupe de mots) du nom puis Entrée : il devient une étiquette.\n"
+                             "Ajoute-en d'autres : il faut qu'elles soient toutes dans le nom.\n"
+                             "Majuscules, accents, espaces, « _ » et « - » ne comptent pas.\n"
+                             "Retour arrière dans le champ vide : retire la dernière étiquette.")
+        self.edit.textChanged.connect(lambda _t: self.changed.emit())
+        self.edit.installEventFilter(self)            # Entrée gérée ici : jamais transmise au bouton par défaut
+        lay.addWidget(self.edit)
+        self.box = QWidget()
+        self.flow = FlowLayout(6, 4)
+        self.box.setLayout(self.flow)
+        self.box.hide()
+        lay.addWidget(self.box)
+        self._placeholder()
+
+    # ---- état
+    def terms(self):
+        """Étiquettes + texte en cours de frappe (filtre en direct)."""
+        cur = self.edit.text().strip()
+        return self.terms_list + ([cur] if cur else [])
+
+    def set_terms(self, terms):
+        self.terms_list = []
+        for t in terms or []:
+            t = str(t).strip()
+            if t and fold_name(t) not in [fold_name(x) for x in self.terms_list]:
+                self.terms_list.append(t)
+        self._refresh()
+
+    def clear(self):
+        self.edit.clear()
+        self.set_terms([])
+        self.changed.emit()
+
+    def setFocus(self, *_reason):
+        self.edit.setFocus()
+
+    # ---- actions
+    def _commit(self):
+        t = self.edit.text().strip()
+        if not t:
+            self.empty_return.emit()
+            return
+        if fold_name(t) not in [fold_name(x) for x in self.terms_list]:
+            self.terms_list.append(t)
+        self.edit.blockSignals(True)
+        self.edit.clear()
+        self.edit.blockSignals(False)
+        self._refresh()
+        self.changed.emit()
+
+    def remove(self, term):
+        if term in self.terms_list:
+            self.terms_list.remove(term)
+            self._refresh()
+            self.changed.emit()
+
+    def eventFilter(self, obj, ev):
+        if obj is self.edit and ev.type() == QEvent.Type.KeyPress:
+            k = ev.key()
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._commit()
+                return True
+            if k == Qt.Key.Key_Backspace and not self.edit.text() and self.terms_list:
+                self.remove(self.terms_list[-1])
+                return True
+            if k == Qt.Key.Key_Escape and self.edit.text():
+                self.edit.clear()
+                return True
+            if k == Qt.Key.Key_Down:
+                self.down.emit()
+                return True
+        return False
+
+    # ---- affichage
+    def _placeholder(self):
+        self.edit.setPlaceholderText(self._more if self.terms_list else self._ph)
+
+    def _refresh(self):
+        drop_layout_items(self.flow)
+        for t in self.terms_list:
+            chip = QFrame()
+            chip.setObjectName("chip")
+            cl = QHBoxLayout(chip)
+            cl.setContentsMargins(7, 2, 2, 2)
+            cl.setSpacing(2)
+            lab = plain_label(t if len(t) <= 30 else t[:29] + "…", None)
+            lab.setToolTip(f"Le nom doit contenir « {t} »")
+            cl.addWidget(lab)
+            x = tool_button("", "close", lambda term=t: self.remove(term), "Retirer ce mot")
+            x.setIconSize(QSize(10, 10))
+            cl.addWidget(x)
+            self.flow.addWidget(chip)
+        if self.terms_list:
+            clear = QPushButton("Tout effacer")
+            clear.setObjectName("link")
+            clear.setToolTip("Retirer tous les mots")
+            clear.clicked.connect(self.clear)
+            self.flow.addWidget(clear)
+        self.box.setVisible(bool(self.terms_list))
+        self._placeholder()
+
+
 def short_path(path):
     home = os.path.expanduser("~")
     return "~" + path[len(home):] if path.startswith(home) else path
@@ -3520,8 +3756,16 @@ def save_text_dialog(parent, default_name, text):
                                                                                        default_name))
     if not path:
         return None
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    if os.path.exists(path) and not os.path.isfile(path):    # tube nommé, périphérique… : l'écriture bloquerait
+        inform(parent, f"{short_path(path)} n'est pas un fichier ordinaire : rien n'a été enregistré.",
+               QMessageBox.Icon.Warning)
+        return None
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as exc:
+        inform(parent, f"Enregistrement impossible : {exc}", QMessageBox.Icon.Warning)
+        return None
     return path
 
 
@@ -4970,6 +5214,8 @@ class JobHeader(QFrame):
         row.addWidget(self.pill)
         row.addWidget(self.title)
         row.addWidget(self.num)
+        self.spin = Spinner(16, tip="Chargement du job…")
+        row.addWidget(self.spin)
         row.addStretch(1)
         self.buttons = QHBoxLayout()
         self.buttons.setSpacing(2)
@@ -5227,7 +5473,7 @@ class JobTab(QWidget):
             if total["n"] and total["n"] > len(evs):
                 failed = c.events(jid, failed=True)         # échecs au-delà de la partie chargée
             return job, evs, total["n"], sums, failed
-        run_async(fetch, self._loaded)
+        run_async(fetch, self._loaded, spinner=self.head.spin)
 
     def _loaded(self, res, err):
         self._busy = False
@@ -5278,7 +5524,8 @@ class JobTab(QWidget):
         self._busy = True
         c, jid, after = self.client, self.jid, self.log.last_counter
         self.win.flash("Chargement de la suite de la log…", 30000)
-        run_async(lambda: c.events(jid, after=after, upto=upto), lambda r, e: self._more_loaded(r, e, then))
+        run_async(lambda: c.events(jid, after=after, upto=upto), lambda r, e: self._more_loaded(r, e, then),
+                  spinner=self.head.spin)
 
     def _more_loaded(self, evs, err, then):
         self._busy = False
@@ -5310,7 +5557,7 @@ class JobTab(QWidget):
                 evs += c.events(jid, after=last)
                 sums = c.host_summaries(jid)
             return evs, job, sums
-        run_async(fetch, self._ticked)
+        run_async(fetch, self._ticked, quiet=True)          # suivi en direct : la pastille « En cours » suffit
 
     def _ticked(self, res, err):
         self._busy = False
@@ -5630,19 +5877,20 @@ class WorkflowTab(QWidget):
         lay.addWidget(split, 1)
         self.timer = QTimer(self)
         self.timer.setInterval(FOLLOW_EVERY_MS * 2)
-        self.timer.timeout.connect(self.reload)
+        self.timer.timeout.connect(lambda: self.reload(quiet=True))
         self.reload()
 
     def tab_title(self):
         name = job_template_name(self.job) if self.job else ""
         return f"{self.jid} · {name}" if name else f"Workflow {self.jid}"
 
-    def reload(self):
+    def reload(self, quiet=False):
         if self._busy:
             return
         self._busy = True
         c, wid = self.client, self.jid
-        run_async(lambda: (c.job("workflow", wid), c.workflow_nodes(wid)), self._loaded)
+        run_async(lambda: (c.job("workflow", wid), c.workflow_nodes(wid)), self._loaded,
+                  spinner=None if quiet else self.head.spin, quiet=quiet)
 
     def _loaded(self, res, err):
         self._busy = False
@@ -5744,7 +5992,7 @@ class WorkflowTab(QWidget):
                     ev = dict(ev, _job=j["id"], _job_name=j.get("name") or "")
                     evs.append(ev)
             return evs
-        run_async(fetch, self._failures_loaded)
+        run_async(fetch, self._failures_loaded, spinner=self.head.spin)
 
     def _failures_loaded(self, evs, err):
         if err:
@@ -5894,6 +6142,9 @@ class HomeView(QWidget):
         tl.setSpacing(10)
         row = QHBoxLayout()
         row.addWidget(plain_label("Accueil", "h1"))
+        row.addSpacing(6)
+        self.spin = Spinner(18, tip="Chargement de tes jobs…")
+        row.addWidget(self.spin)
         row.addStretch(1)
         row.addWidget(tool_button("Actualiser", "refresh", self.load, "Relire mes jobs (1 requête)"))
         tl.addLayout(row)
@@ -5959,7 +6210,7 @@ class HomeView(QWidget):
             return
         self.offline.hide()
         self.sub.setText("Chargement…")
-        run_async(lambda: self.win.client.my_jobs(50), self._loaded)
+        run_async(lambda: self.win.client.my_jobs(50), self._loaded, spinner=self.spin)
 
     def _loaded(self, jobs, err):
         if err:
@@ -6128,24 +6379,54 @@ class SearchView(QWidget):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(10, 10, 6, 10)
         ll.setSpacing(6)
-        ll.addWidget(plain_label("1. Templates", "h2"))
-        self.tfilter = QLineEdit()
-        self.tfilter.setPlaceholderText("Filtrer par nom (plusieurs mots, dans n'importe quel ordre)")
-        self.tfilter.setClearButtonEnabled(True)
-        self.tfilter.textChanged.connect(self._filter_templates)
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        trow.addWidget(plain_label("1. Templates", "h2"))
+        self.tspin = Spinner(16, tip="Chargement des templates…")
+        trow.addWidget(self.tspin)
+        trow.addStretch(1)
+        ll.addLayout(trow)
+        self.tfilter = ChipSearch("Mot du nom, puis Entrée (ex. : deploy)", "Ajouter un autre mot du nom…")
+        self.tfilter.changed.connect(self._filter_templates)
+        self.tfilter.down.connect(self._focus_list)
         ll.addWidget(self.tfilter)
+        self.tlist = QListWidget()
+        self.tlist.setObjectName("tpls")
+        self.tlist.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tlist.itemSelectionChanged.connect(self._sel_changed)
+        self.tlist.itemDoubleClicked.connect(lambda _it: self.search())
+        self.tlist.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tlist.customContextMenuRequested.connect(self._tpl_menu)
+        sc = QShortcut(QKeySequence(Qt.Key.Key_Return), self.tlist)
+        sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc.activated.connect(self.search)
+        ll.addWidget(self.tlist, 1)
+        self.tcount = plain_label("", "sub", True)
+        ll.addWidget(self.tcount)
+        self.sel_box = QFrame()
+        self.sel_box.setObjectName("selBox")
+        sl = QVBoxLayout(self.sel_box)
+        sl.setContentsMargins(0, 6, 0, 0)
+        sl.setSpacing(4)
+        srow = QHBoxLayout()
+        self.sel_title = plain_label("Templates choisis", "sub")
+        srow.addWidget(self.sel_title, 1)
+        none = QPushButton("Aucun")
+        none.setObjectName("link")
+        none.setToolTip("Retirer tous les templates choisis")
+        none.clicked.connect(self.tlist.clearSelection)
+        srow.addWidget(none)
+        sl.addLayout(srow)
         self.chips_box = QWidget()
         self.chips = FlowLayout(6, 4)
         self.chips_box.setLayout(self.chips)
-        ll.addWidget(self.chips_box)
-        self.tlist = QListWidget()
-        self.tlist.setObjectName("tpls")
-        self.tlist.itemChanged.connect(self._tpl_changed)
-        self.tlist.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.tlist.customContextMenuRequested.connect(self._tpl_menu)
-        ll.addWidget(self.tlist, 1)
-        self.tcount = plain_label("", "sub")
-        ll.addWidget(self.tcount)
+        sl.addWidget(self.chips_box)
+        self.sel_box.hide()
+        ll.addWidget(self.sel_box)
+        self.sv_timer = QTimer(self)              # questionnaires lus une fois la sélection posée (flèches…)
+        self.sv_timer.setSingleShot(True)
+        self.sv_timer.setInterval(400)
+        self.sv_timer.timeout.connect(self._load_surveys)
         left.setMinimumWidth(270)
         split.addWidget(left)
         # --- droite : critères et résultats
@@ -6201,6 +6482,8 @@ class SearchView(QWidget):
         cl.addLayout(go)
         rl.addWidget(crit)
         res_bar, rb = tool_row()
+        self.rspin = Spinner(16, tip="Recherche en cours…")
+        rb.addWidget(self.rspin)
         self.summary = plain_label("Choisis un ou plusieurs templates, puis les variables et leur valeur.", "sub")
         rb.addWidget(self.summary, 1)
         self.extend = QPushButton("Étendre à 30 jours…")
@@ -6227,7 +6510,7 @@ class SearchView(QWidget):
         if not self.win.connected():
             return
         self.tcount.setText("Chargement des templates…")
-        run_async(lambda: self.win.client.templates(force), self._templates_loaded)
+        run_async(lambda: self.win.client.templates(force), self._templates_loaded, spinner=self.tspin)
 
     def _templates_loaded(self, tpls, err):
         if err:
@@ -6237,61 +6520,90 @@ class SearchView(QWidget):
         self.loaded = True
         want = {tuple(x) for x in self.win.config.settings.get("lastTemplates") or [] if isinstance(x, list)}
         restoring = not self.checked                  # premier chargement : on reprend la dernière sélection
+        keep = list(self.checked) if not restoring else [tuple(x) for x in
+                                                          self.win.config.settings.get("lastTemplates") or []
+                                                          if isinstance(x, list)]
         self.tlist.blockSignals(True)
         self.tlist.clear()
         for t in tpls:
             it = QListWidgetItem(Icons.get("workflow" if t["kind"] == "workflow" else "jobtpl"), t["name"])
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             key = (t["kind"], t["id"])
-            on = key in self.checked or (restoring and key in want)
-            it.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
             it.setData(TPL_ROLE, t)
             tip = [("Workflow" if t["kind"] == "workflow" else "Job template") + f" n° {t['id']}"]
             if t.get("inventory"):
                 tip.append("Inventaire : " + t["inventory"])
             if t.get("description"):
                 tip.append(t["description"])
+            tip.append(f"Clic : choisir ce template · {CMD_KEY}clic : l'ajouter aux autres · double-clic : rechercher")
             it.setToolTip("\n".join(tip))
             self.tlist.addItem(it)
-            if on:
-                self.checked[key] = t
+            if key in self.checked or (restoring and key in want):
+                it.setSelected(True)
         self.tlist.blockSignals(False)
-        self._filter_templates(self.tfilter.text())
-        self._refresh_chips()
+        self.checked = OrderedDict()
+        self._sel_changed(order=keep)
+        self._filter_templates()
+        self.sv_timer.stop()
         self._load_surveys()
 
-    def _filter_templates(self, text):
-        words = [w for w in (text or "").casefold().split() if w]
-        shown = 0
+    def _filter_templates(self):
+        terms = self.tfilter.terms()
+        shown, first = 0, None
         for i in range(self.tlist.count()):
             it = self.tlist.item(i)
-            name = it.text().casefold()
-            ok = all(w in name for w in words)
+            ok = name_matches(it.text(), terms)
             it.setHidden(not ok)
             shown += ok
-        self.tcount.setText(f"{shown} template(s) affiché(s) sur {self.tlist.count()} · {len(self.checked)} coché(s)"
-                            if self.tlist.count() else "")
-
-    def _tpl_changed(self, it):
-        t = it.data(TPL_ROLE)
-        if not t:
-            return
-        key = (t["kind"], t["id"])
-        if it.checkState() == Qt.CheckState.Checked:
-            self.checked[key] = t
+            if ok and first is None:
+                first = it
+        n = self.tlist.count()
+        if not n:
+            self.tcount.setText("")
+        elif terms and not shown:
+            self.tcount.setText(f"Aucun nom ne contient tous ces mots (sur {n} templates). Retire un mot.")
         else:
-            self.checked.pop(key, None)
-        self._refresh_chips()
-        self._filter_templates(self.tfilter.text())
-        self.win.config.settings["lastTemplates"] = [list(k) for k in self.checked]
-        self._load_surveys()
+            self.tcount.setText((f"{shown} sur {n} templates" if terms else f"{n} templates")
+                                + f" · clic : choisir · {CMD_KEY}clic : ajouter")
 
-    def _uncheck(self, key):
+    def _focus_list(self):
+        self.tlist.setFocus()
+        cur = self.tlist.currentItem()
+        if cur is None or cur.isHidden():
+            for i in range(self.tlist.count()):
+                if not self.tlist.item(i).isHidden():
+                    self.tlist.setCurrentItem(self.tlist.item(i))
+                    break
+
+    def _sel_changed(self, order=None):
+        """Sélection de la liste (clic, Cmd+clic, Maj+clic, flèches) : garde l'ordre dans lequel on a choisi."""
+        sel = OrderedDict()
+        for it in self.tlist.selectedItems():
+            t = it.data(TPL_ROLE)
+            if t:
+                sel[(t["kind"], t["id"])] = t
+        new = OrderedDict()
+        for k in list(order or []) + list(self.checked):
+            if k in sel and k not in new:
+                new[k] = sel[k]
+        for i in range(self.tlist.count()):
+            t = self.tlist.item(i).data(TPL_ROLE)
+            k = (t["kind"], t["id"]) if t else None
+            if k in sel and k not in new:
+                new[k] = sel[k]
+        changed = list(new) != list(self.checked)
+        self.checked = new
+        self._refresh_chips()
+        if changed:
+            self.win.config.settings["lastTemplates"] = [list(k) for k in self.checked]
+            self._suggest()
+            self.sv_timer.start()
+
+    def _unselect(self, key):
         for i in range(self.tlist.count()):
             it = self.tlist.item(i)
             t = it.data(TPL_ROLE)
             if t and (t["kind"], t["id"]) == key:
-                it.setCheckState(Qt.CheckState.Unchecked)
+                it.setSelected(False)
                 return
         self.checked.pop(key, None)
         self._refresh_chips()
@@ -6300,19 +6612,25 @@ class SearchView(QWidget):
         drop_layout_items(self.chips)
         for key, t in self.checked.items():
             chip = QFrame()
-            chip.setObjectName("chip")
+            chip.setObjectName("selChip")
             cl = QHBoxLayout(chip)
-            cl.setContentsMargins(6, 2, 2, 2)
-            cl.setSpacing(2)
+            cl.setContentsMargins(4, 2, 2, 2)
+            cl.setSpacing(3)
+            ic = QLabel()
+            ic.setPixmap(Icons.get("workflow" if key[0] == "workflow" else "jobtpl").pixmap(14, 14))
+            cl.addWidget(ic)
             name = t["name"] if len(t["name"]) <= 34 else t["name"][:33] + "…"
             lab = plain_label(name, None)
             lab.setToolTip(t["name"])
             cl.addWidget(lab)
-            x = tool_button("", "close", lambda k=key: self._uncheck(k), "Retirer")
+            x = tool_button("", "close", lambda k=key: self._unselect(k), "Retirer ce template")
             x.setIconSize(QSize(10, 10))
             cl.addWidget(x)
             self.chips.addWidget(chip)
-        self.chips_box.setVisible(bool(self.checked))
+        n = len(self.checked)
+        self.sel_title.setText("Template choisi" if n == 1 else f"{n} templates choisis")
+        self.sel_title.setToolTip("La recherche porte sur tous les templates choisis." if n > 1 else "")
+        self.sel_box.setVisible(bool(n))
 
     def _tpl_menu(self, pos):
         it = self.tlist.itemAt(pos)
@@ -6324,7 +6642,7 @@ class SearchView(QWidget):
         popup(m, self.tlist.viewport().mapToGlobal(pos))
 
     def _load_surveys(self):
-        """Questionnaires des templates cochés (une requête par template, gardée) : noms et choix proposés."""
+        """Questionnaires des templates choisis (une requête par template, gardée) : noms et choix proposés."""
         todo = [(k, t) for k, t in self.checked.items() if k not in self.survey_specs and t.get("survey")]
         if not todo or not self.win.connected():
             self._live()
@@ -6341,7 +6659,7 @@ class SearchView(QWidget):
                         raise
                     out[k] = []
             return out
-        run_async(fetch, self._surveys_loaded)
+        run_async(fetch, self._surveys_loaded, spinner=self.tspin)
 
     def _surveys_loaded(self, res, err):
         if err:
@@ -6378,12 +6696,12 @@ class SearchView(QWidget):
         return now_utc() - _dt.timedelta(days=self.days.value())
 
     def _covered(self):
-        """Les jobs déjà lus couvrent-ils les templates cochés sur la période choisie ?"""
+        """Les jobs déjà lus couvrent-ils les templates choisis sur la période choisie ?"""
         since = self._since() + _dt.timedelta(minutes=5)
         return bool(self.checked) and all(k in self.cache and self.cache[k]["since"] <= since for k in self.checked)
 
     def _pool(self, with_people=True):
-        """Jobs déjà lus des templates cochés, sur la période (et filtrés par « lancé par » / planification)."""
+        """Jobs déjà lus des templates choisis, sur la période (et filtrés par « lancé par » / planification)."""
         since = self._since()
         who = self.who.text().strip().casefold()
         sched = self.sched.text().strip().casefold()
@@ -6489,7 +6807,8 @@ class SearchView(QWidget):
             self.win.ask_login()
             return
         if not self.checked:
-            inform(self, "Coche au moins un template à gauche (le filtre par nom aide à les trouver).")
+            inform(self, "Choisis au moins un template à gauche : clic dans la liste (tape des mots du nom puis "
+                         "Entrée pour la réduire).")
             return
         days = self.days.value()
         self.win.config.settings["searchDays"] = days
@@ -6504,7 +6823,7 @@ class SearchView(QWidget):
         self.summary.setText("Comptage des jobs à lire…")
         self.go.setEnabled(False)
         run_async(lambda: [c.search_count(kind, ids, a, b) for kind, ids, a, b in plan],
-                  lambda counts, err: self._counted(plan, since, now, days, counts, err))
+                  lambda counts, err: self._counted(plan, since, now, days, counts, err), spinner=self.rspin)
 
     def _counted(self, plan, since, now, days, counts, err):
         self.go.setEnabled(True)
@@ -6542,7 +6861,8 @@ class SearchView(QWidget):
                 done[0] += len(jobs)
                 out.append((kind, jobs))
             return out
-        run_async(fetch, lambda res, e: self._fetched(plan, since, now, res, e))
+        self.summary.setText(f"Lecture de {fr_int(total)} jobs…")
+        run_async(fetch, lambda res, e: self._fetched(plan, since, now, res, e), spinner=self.rspin)
 
     def _fetched(self, plan, since, now, res, err):
         self.go.setEnabled(True)
@@ -6635,8 +6955,15 @@ class LaunchDialog(QDialog):
         self.form.setVerticalSpacing(8)
         self.scroll.setWidget(body)
         lay.addWidget(self.scroll, 1)
-        self.loading = plain_label("Chargement du questionnaire…", "sub")
-        self.form.addRow(self.loading)
+        self.loading_row = QWidget()
+        lr = QHBoxLayout(self.loading_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.setSpacing(8)
+        self.lspin = Spinner(16, delay=0, tip="Chargement du questionnaire…")
+        lr.addWidget(self.lspin)
+        self.loading = plain_label("Chargement du questionnaire…", "sub", True)
+        lr.addWidget(self.loading, 1)
+        self.form.addRow(self.loading_row)
         self.error = plain_label("", "bad", True)
         lay.addWidget(self.error)
         lay.addWidget(_hint("Les champs « mot de passe » restent vides : tu les tapes à chaque lancement, ils ne sont "
@@ -6647,6 +6974,8 @@ class LaunchDialog(QDialog):
         self.check_btn.hide()
         bb.addWidget(self.check_btn)
         bb.addStretch(1)
+        self.spin = Spinner(16, delay=0, tip="Envoi à AAP…")
+        bb.addWidget(self.spin)
         cancel = QPushButton("Annuler")
         cancel.clicked.connect(self.reject)
         bb.addWidget(cancel)
@@ -6669,7 +6998,7 @@ class LaunchDialog(QDialog):
                     raise
                 recent = []
             return info, spec, recent
-        run_async(fetch, self._loaded)
+        run_async(fetch, self._loaded, spinner=self.lspin)
 
     def _loaded(self, res, err):
         if err:
@@ -6677,7 +7006,7 @@ class LaunchDialog(QDialog):
             self.win.handle_error(err)
             return
         self.info, self.spec, self.recent = res
-        self.loading.hide()
+        self.loading_row.hide()
         seen = {}
         for j in self.recent:
             for k, v in parse_vars(j.get("extra_vars")).items():
@@ -6861,7 +7190,7 @@ class LaunchDialog(QDialog):
         self.ok.setEnabled(False)
         self.check_btn.setEnabled(False)
         kind, tid = self.tpl["kind"], self.tpl["id"]
-        run_async(lambda: self.client.launch(kind, tid, payload), self._launched)
+        run_async(lambda: self.client.launch(kind, tid, payload), self._launched, spinner=self.spin)
 
     def _launched(self, jid, err):
         self.ok.setEnabled(True)
@@ -6994,6 +7323,8 @@ class LoginDialog(QDialog):
         demo.clicked.connect(self._demo)
         bb.addWidget(demo)
         bb.addStretch(1)
+        self.spin = Spinner(16, delay=100, tip="En attente de la réponse d'AAP…")
+        bb.addWidget(self.spin)
         cancel = QPushButton("Annuler")
         cancel.clicked.connect(self.reject)
         bb.addWidget(cancel)
@@ -7035,7 +7366,7 @@ class LoginDialog(QDialog):
         self.state.setStyleSheet("")
         self.state.setText(f"Vérification de {url} …")
         client = AapClient(url)
-        run_async(client.probe, lambda info, e: self._probed(client, url, info, e, then))
+        run_async(client.probe, lambda info, e: self._probed(client, url, info, e, then), spinner=self.spin)
 
     def _probed(self, client, url, info, err, then):
         self._probing = False
@@ -7082,7 +7413,7 @@ class LoginDialog(QDialog):
         self._busy = True
         self.go.setEnabled(False)
         client = self.client
-        run_async(lambda: client.login(auth), lambda me, e: self._logged(auth, me, e))
+        run_async(lambda: client.login(auth), lambda me, e: self._logged(auth, me, e), spinner=self.spin)
 
     def _logged(self, auth, me, err):
         self._busy = False
@@ -7188,6 +7519,10 @@ class SettingsDialog(QDialog):
     def _ok(self):
         ca = self.ca.text().strip()
         if ca:
+            if not os.path.isfile(os.path.expanduser(ca)):
+                inform(self, f"Ce certificat n'est pas un fichier ordinaire, ou il n'existe pas :\n{ca}",
+                       QMessageBox.Icon.Warning)
+                return
             try:
                 ssl.create_default_context().load_verify_locations(cafile=os.path.expanduser(ca))
             except (OSError, ssl.SSLError) as exc:
@@ -7200,7 +7535,7 @@ class SettingsDialog(QDialog):
 
 
 class TemplatePicker(QDialog):
-    """Choix d'un template à lancer : filtre par nom (plusieurs mots), double-clic ou Entrée."""
+    """Choix d'un template à lancer : recherche par étiquettes (comme dans AAP), double-clic ou Entrée."""
 
     def __init__(self, parent, templates):
         super().__init__(parent)
@@ -7208,9 +7543,7 @@ class TemplatePicker(QDialog):
         self.setMinimumSize(520, 480)
         self.choice = None
         lay = QVBoxLayout(self)
-        self.filter = QLineEdit()
-        self.filter.setPlaceholderText("Filtrer par nom (plusieurs mots, dans n'importe quel ordre)")
-        self.filter.setClearButtonEnabled(True)
+        self.filter = ChipSearch("Mot du nom, puis Entrée (ex. : deploy)", "Ajouter un autre mot du nom…")
         lay.addWidget(self.filter)
         self.list = QListWidget()
         self.list.setObjectName("tpls")
@@ -7219,29 +7552,43 @@ class TemplatePicker(QDialog):
             it.setData(TPL_ROLE, t)
             self.list.addItem(it)
         lay.addWidget(self.list, 1)
-        self.filter.textChanged.connect(self._filter)
-        self.filter.returnPressed.connect(self._first)
+        self.count = plain_label("", "sub", True)
+        lay.addWidget(self.count)
+        self.filter.changed.connect(self._filter)
+        self.filter.empty_return.connect(self._first)
+        self.filter.down.connect(self.list.setFocus)
         self.list.itemDoubleClicked.connect(self._pick)
+        sc = QShortcut(QKeySequence(Qt.Key.Key_Return), self.list)
+        sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc.activated.connect(lambda: self._pick(self.list.currentItem()))
         bb = QDialogButtonBox()
         ok = bb.addButton("Choisir", QDialogButtonBox.ButtonRole.AcceptRole)
-        ok.setDefault(True)
+        ok.setAutoDefault(False)
         bb.addButton("Annuler", QDialogButtonBox.ButtonRole.RejectRole)
         bb.accepted.connect(lambda: self._pick(self.list.currentItem()))
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+        self._filter()
         self.filter.setFocus()
 
-    def _filter(self, text):
-        words = text.casefold().split()
-        first = None
+    def _filter(self):
+        terms = self.filter.terms()
+        first, shown = None, 0
         for i in range(self.list.count()):
             it = self.list.item(i)
-            ok = all(w in it.text().casefold() for w in words)
+            ok = name_matches(it.text(), terms)
             it.setHidden(not ok)
+            shown += ok
             if ok and first is None:
                 first = it
         if first is not None:
             self.list.setCurrentItem(first)
+        n = self.list.count()
+        if terms and not shown:
+            self.count.setText("Aucun nom ne contient tous ces mots. Retire un mot (× ou Retour arrière).")
+        else:
+            self.count.setText((f"{shown} sur {n} templates" if terms else f"{n} templates")
+                               + " · Entrée : ajouter le mot · Entrée encore, ou double-clic : choisir")
 
     def _first(self):
         it = self.list.currentItem()
@@ -7249,7 +7596,7 @@ class TemplatePicker(QDialog):
             self._pick(it)
 
     def _pick(self, it):
-        if it is None:
+        if it is None or it.isHidden():
             return
         self.choice = it.data(TPL_ROLE)
         self.accept()
@@ -7270,7 +7617,7 @@ class MainWindow(QMainWindow):
         self._asking = False
         self._tray = None
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(Icons.get("app"))
+        self.setWindowIcon(icone_outil("aap"))
         self.flashed.connect(lambda t: self.flash(t, 30000), Qt.ConnectionType.QueuedConnection)
         self._build_actions()
         self._build_menus()
@@ -7394,6 +7741,13 @@ class MainWindow(QMainWindow):
                                "sauf le suivi d'un job en cours.")
         self.st_ver = plain_label(f"v{VERSION}", None)
         self.st_ver.setToolTip(version_details())
+        self.st_spin = Spinner(14, delay=250, tip="Chargement en cours (requêtes vers AAP)…")
+        self.st_busy = plain_label("Chargement…", "sub")
+        self.st_busy.hide()
+        self.st_spin.shown.connect(self.st_busy.setVisible)
+        busy().changed.connect(self._busy_changed)
+        sb.addPermanentWidget(self.st_spin)
+        sb.addPermanentWidget(self.st_busy)
         sb.addPermanentWidget(self.st_req)
         sb.addPermanentWidget(self.st_ver)
         self._req_timer = QTimer(self)                 # simple relecture du compteur : aucune requête réseau
@@ -7429,6 +7783,13 @@ class MainWindow(QMainWindow):
             self.config.save()
         except OSError as exc:
             self.flash(f"Réglages non enregistrés : {exc}", 10000)
+
+    def _busy_changed(self, n):
+        """Roue de la barre d'état : tourne tant qu'un chargement est en cours, où qu'il soit."""
+        if n and not self.st_spin.running():
+            self.st_spin.start()
+        elif not n and self.st_spin.running():
+            self.st_spin.stop()
 
     def _update_req(self):
         if self.client is None:
@@ -7721,8 +8082,10 @@ class MainWindow(QMainWindow):
         self.flash(f"{title} — {text}", 15000)
         QApplication.alert(self, 0)
         if QSystemTrayIcon.isSystemTrayAvailable():
+            icon = icone_ou_rien("aap") or Icons.get(JOB_ICON.get(st, "off"))   # sans l'image : l'état du job
             if self._tray is None:
-                self._tray = QSystemTrayIcon(Icons.get("app"), self)
+                self._tray = QSystemTrayIcon(icon, self)
+            self._tray.setIcon(icon)
             self._tray.show()
             icon = QSystemTrayIcon.MessageIcon.Information if st == "successful" else QSystemTrayIcon.MessageIcon.Warning
             self._tray.showMessage(title, text, icon, 10000)
@@ -7770,8 +8133,14 @@ class MainWindow(QMainWindow):
                      "  Entrée / Maj+Entrée : occurrence suivante / précédente\n\n"
                      "Dans le détail : clic droit sur une valeur pour copier la valeur ou son chemin ;\n"
                      "le bouton ⧉ ouvre le détail dans une fenêtre, pour comparer deux VM.\n\n"
-                     "Recherche : après une première lecture, chaque champ propose les variables et les valeurs "
-                     "trouvées ; le filtre s'applique en direct, sans requête.")
+                     "Recherche : tape un mot du nom d'un template puis Entrée (il devient une étiquette), "
+                     "ajoute-en d'autres : tous doivent être dans le nom ;\n"
+                     "  Retour arrière dans le champ vide retire le dernier mot.\n"
+                     f"  Clic : choisir un template    {cmd}clic : en ajouter un    double-clic ou Entrée : rechercher\n"
+                     "  Après une première lecture, chaque champ propose les variables et les valeurs trouvées ; "
+                     "le filtre s'applique en direct, sans requête.\n\n"
+                     "Une petite roue tourne (en bas à droite, et à côté de ce qui se charge) tant qu'une "
+                     "réponse d'AAP est attendue.")
 
     def about(self):
         inform(self, f"{version_details()}\n\nClient Ansible Automation Platform (controller), sans droits "
@@ -7813,10 +8182,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     os.environ.setdefault("QT_MAC_WANTS_LAYER", "1")
@@ -7833,7 +8199,7 @@ def main():
     app.setApplicationVersion(VERSION)
     app.setOrganizationName(ORG_NAME)
     apply_theme(app)
-    app.setWindowIcon(Icons.get("app"))
+    app.setWindowIcon(icone_outil("aap"))
     win = MainWindow(config)
     win.show()
     problems = controle_reseau()
@@ -7843,7 +8209,6 @@ def main():
         QTimer.singleShot(200, win.start_demo)
     else:
         QTimer.singleShot(300, win.ask_login)
-    QTimer.singleShot(500, avertir_si_abime)
     return app.exec()
 
 

@@ -29,7 +29,7 @@ import time
 import unicodedata
 
 APP_NAME = "Bloc-notes Pro"
-VERSION = "1.7"          # à augmenter à chaque modification
+VERSION = "1.8"          # à augmenter à chaque modification
 VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 IS_MAC = sys.platform == "darwin"
@@ -175,6 +175,12 @@ _CODECS = {"utf-8": "utf-8", "utf-8-bom": "utf-8", "ansi": "cp1252", "latin-1": 
 _BOMS = {"utf-8-bom": codecs.BOM_UTF8, "utf-16-le": codecs.BOM_UTF16_LE, "utf-16-be": codecs.BOM_UTF16_BE}
 EOL_LABELS = {"\r\n": "Windows (CR LF)", "\n": "Unix (LF)", "\r": "Mac (CR)"}
 _EOL_RE = re.compile(r"\r\n|\n|\r")
+
+
+def texte_brut(text):
+    """Texte d'un message : jamais lu comme du HTML (un fichier nommé « <h1>… » s'affiche tel quel). Qt ne regarde
+    que la première ligne : un « < » suivi d'un espace de largeur nulle n'est plus une balise."""
+    return str(text).replace("<", "<\u200b")
 
 
 def decode_bytes(data, forced=None):
@@ -4510,10 +4516,10 @@ class FindDialog(QDialog):
             return
         self._remember(self.repl_edit, "history_repl")
         answer = QMessageBox.question(
-            self, "Remplacer dans les fichiers",
-            f"Remplacer « {self.find_edit.currentText()} » par « {self.repl_edit.currentText()} » dans les "
-            f"fichiers {args[1]} de :\n{args[0]}{' (et sous-dossiers)' if args[2] else ''} ?\n\n"
-            "Une copie de sécurité de chaque fichier modifié est gardée.")
+            self, "Remplacer dans les fichiers", texte_brut(
+                f"Remplacer « {self.find_edit.currentText()} » par « {self.repl_edit.currentText()} » dans les "
+                f"fichiers {args[1]} de :\n{args[0]}{' (et sous-dossiers)' if args[2] else ''} ?\n\n"
+                "Une copie de sécurité de chaque fichier modifié est gardée."))
         if answer != QMessageBox.StandardButton.Yes:
             return
         repl = make_replacer(self.repl_edit.currentText(), self.mode())
@@ -6169,7 +6175,7 @@ class RegexDialog(QDialog):
         if not data or not data[4]:
             return
         name, regex = data[0], data[1]
-        answer = QMessageBox.question(self, "Mes expressions", f"Retirer « {name} » de tes expressions ?")
+        answer = QMessageBox.question(self, "Mes expressions", texte_brut(f"Retirer « {name} » de tes expressions ?"))
         if answer != QMessageBox.StandardButton.Yes:
             return
         conf().setValue("regex_custom", json.dumps([d for d in self._custom() if d["regex"] != regex],
@@ -6953,29 +6959,34 @@ class MainWindow(QMainWindow):
         if os.path.isdir(path):
             self.say(f"« {path} » est un dossier.")
             return None
+        if os.path.exists(path) and not os.path.isfile(path):   # tube nommé, périphérique : la lecture bloquerait
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"« {path} » n'est pas un fichier ordinaire (tube, "
+                                                           "périphérique…) : il ne peut pas être ouvert."))
+            return None
         try:
             size = os.path.getsize(path)
         except OSError as exc:
-            QMessageBox.warning(self, APP_NAME, f"Impossible d'ouvrir « {path} » :\n{exc.strerror}")
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"Impossible d'ouvrir « {path} » :\n{exc.strerror}"))
             return None
         if size > HUGE_FILE:
-            QMessageBox.warning(self, APP_NAME, f"« {os.path.basename(path)} » fait {size // (1024 * 1024)} Mo : "
-                                "c'est trop gros pour l'éditeur.")
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"« {os.path.basename(path)} » fait "
+                                                           f"{size // (1024 * 1024)} Mo : c'est trop gros pour "
+                                                           "l'éditeur."))
             return None
         if size > BIG_FILE and QMessageBox.question(
-                self, APP_NAME, f"« {os.path.basename(path)} » fait {size // (1024 * 1024)} Mo.\nL'ouvrir en mode "
-                "allégé (sans coloration ni repli) ?") != QMessageBox.StandardButton.Yes:
+                self, APP_NAME, texte_brut(f"« {os.path.basename(path)} » fait {size // (1024 * 1024)} Mo.\n"
+                                           "L'ouvrir en mode allégé (sans coloration ni repli) ?")) != QMessageBox.StandardButton.Yes:
             return None
         try:
             with open(path, "rb") as fh:
                 data = fh.read()
         except OSError as exc:
-            QMessageBox.warning(self, APP_NAME, f"Impossible de lire « {path} » :\n{exc.strerror}")
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"Impossible de lire « {path} » :\n{exc.strerror}"))
             return None
         binary = looks_binary(data)
         if binary and QMessageBox.question(
-                self, APP_NAME, f"« {os.path.basename(path)} » ressemble à un fichier binaire.\n"
-                "L'ouvrir quand même, en lecture seule ?") != QMessageBox.StandardButton.Yes:
+                self, APP_NAME, texte_brut(f"« {os.path.basename(path)} » ressemble à un fichier binaire.\n"
+                                           "L'ouvrir quand même, en lecture seule ?")) != QMessageBox.StandardButton.Yes:
             return None
         text, enc = decode_bytes(data, "latin-1" if binary else encoding)
         cur = self.current()
@@ -7012,8 +7023,8 @@ class MainWindow(QMainWindow):
         if not ed.path or not os.path.exists(ed.path):
             return False
         if ask and ed.document().isModified() and QMessageBox.question(
-                self, APP_NAME, f"Recharger « {ed.display_name()} » ?\nLes modifications non enregistrées seront "
-                "perdues.") != QMessageBox.StandardButton.Yes:
+                self, APP_NAME, texte_brut(f"Recharger « {ed.display_name()} » ?\nLes modifications non "
+                                           "enregistrées seront perdues.")) != QMessageBox.StandardButton.Yes:
             return False
         try:
             with open(ed.path, "rb") as fh:
@@ -7059,8 +7070,8 @@ class MainWindow(QMainWindow):
             if bad:
                 sample = " ".join(bad[:10])
                 if QMessageBox.question(
-                        self, APP_NAME, f"Ces caractères n'existent pas en {ENCODINGS[ed.encoding]} : {sample}\n\n"
-                        "Enregistrer en UTF-8 à la place ?") != QMessageBox.StandardButton.Yes:
+                        self, APP_NAME, texte_brut(f"Ces caractères n'existent pas en {ENCODINGS[ed.encoding]} : "
+                                                   f"{sample}\n\nEnregistrer en UTF-8 à la place ?")) != QMessageBox.StandardButton.Yes:
                     return None
                 ed.encoding = "utf-8"
         return encode_text(text, ed.encoding)
@@ -7079,7 +7090,7 @@ class MainWindow(QMainWindow):
             with open(path, "wb") as fh:
                 fh.write(data)
         except OSError as exc:
-            QMessageBox.critical(self, APP_NAME, f"Impossible d'enregistrer « {path} » :\n{exc.strerror}")
+            QMessageBox.critical(self, APP_NAME, texte_brut(f"Impossible d'enregistrer « {path} » :\n{exc.strerror}"))
             self._watch(ed.path)
             return False
         if not keep_state:
@@ -7142,7 +7153,7 @@ class MainWindow(QMainWindow):
             return
         target = os.path.join(os.path.dirname(ed.path), name)
         if os.path.exists(target):
-            QMessageBox.warning(self, APP_NAME, f"« {name} » existe déjà.")
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"« {name} » existe déjà."))
             return
         try:
             self._unwatch(ed.path)
@@ -7293,8 +7304,8 @@ class MainWindow(QMainWindow):
         if stamp is None or stamp == ed.disk_stamp:
             return
         extra = "\nVos modifications non enregistrées seront perdues." if ed.document().isModified() else ""
-        answer = QMessageBox.question(self, APP_NAME, f"« {ed.path} »\n\na été modifié par un autre programme.\n"
-                                      f"Voulez-vous le recharger ?{extra}")
+        answer = QMessageBox.question(self, APP_NAME, texte_brut(f"« {ed.path} »\n\na été modifié par un autre "
+                                                                 f"programme.\nVoulez-vous le recharger ?{extra}"))
         if answer == QMessageBox.StandardButton.Yes:
             self.reload(ed, ask=False)
         else:
@@ -7477,7 +7488,7 @@ class MainWindow(QMainWindow):
         try:
             pattern = dlg.pattern()
         except ValueError as exc:
-            QMessageBox.warning(self, APP_NAME, str(exc))
+            QMessageBox.warning(self, APP_NAME, texte_brut(exc))
             return
         keep = dlg.keep.isChecked()
         self._whole_lines(ed, lambda ls: [l for l in ls if bool(pattern.search(l)) == keep], "Filtrer les lignes")
@@ -7679,7 +7690,7 @@ class MainWindow(QMainWindow):
             cur.setPosition(min(pos, ed.document().characterCount() - 1))
             ed.setTextCursor(cur)
             ed.centerCursor()
-            QMessageBox.warning(self, APP_NAME, f"JSON invalide : {exc}\n(ligne {line}, colonne {col})")
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"JSON invalide : {exc}\n(ligne {line}, colonne {col})"))
             return
         if ed.isReadOnly():
             self.new_tab_with(new, "JSON formaté", "json")
@@ -7696,7 +7707,7 @@ class MainWindow(QMainWindow):
         try:
             new = fn(text)
         except ValueError as exc:
-            QMessageBox.warning(self, APP_NAME, str(exc).capitalize())
+            QMessageBox.warning(self, APP_NAME, texte_brut(str(exc).capitalize()))
             return
         if ed.isReadOnly():
             self.new_tab_with(new, "résultat")
@@ -7708,7 +7719,7 @@ class MainWindow(QMainWindow):
         try:
             data = fn(text)
         except ValueError as exc:
-            QMessageBox.warning(self, APP_NAME, f"{label} invalide : {exc}")
+            QMessageBox.warning(self, APP_NAME, texte_brut(f"{label} invalide : {exc}"))
             return
         result = bytes_to_text(data)
         if result is None:
@@ -7733,7 +7744,7 @@ class MainWindow(QMainWindow):
         try:
             pretty = jwt_decode(text)
         except ValueError as exc:
-            QMessageBox.warning(self, APP_NAME, str(exc).capitalize())
+            QMessageBox.warning(self, APP_NAME, texte_brut(str(exc).capitalize()))
             return
         self.new_tab_with(pretty, "JWT décodé", "json").document().setModified(False)
 

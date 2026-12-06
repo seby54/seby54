@@ -91,7 +91,7 @@ IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
 _P = os.path   # module de chemins (remplaçable dans les tests)
 APP_NAME = "Explorateur"
-VERSION = "1.7"          # à augmenter à chaque modification
+VERSION = "1.8"          # à augmenter à chaque modification
 VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 
@@ -1524,6 +1524,33 @@ def zip_is_clean(src):
         return False
 
 
+ZIP_ASK_SIZE = 1 << 30                 # au-delà de 1 Go décompressé : on demande
+ZIP_MAX_RATIO = 100                    # plus de 100 fois sa taille (et plus de 50 Mo) : archive suspecte
+
+
+def zip_risk(src, parent):
+    """(refus, avertissement) avant d'extraire : place libre insuffisante, ou archive démesurée (« bombe zip »).
+    Lit seulement le sommaire de l'archive."""
+    try:
+        with zipfile.ZipFile(src) as archive:
+            total = sum(max(0, i.file_size) for i in archive.infolist())
+    except (zipfile.BadZipFile, OSError) as exc:
+        return f"Archive illisible : {exc}", ""
+    try:
+        free = shutil.disk_usage(parent).free
+    except OSError:
+        free = None
+    name = os.path.basename(src)
+    if free is not None and total > free:
+        return (f"« {name} » se décompresse en {fmt_human(total)}, mais il ne reste que {fmt_human(free)} de "
+                "libre sur le disque."), ""
+    ratio = total / max(1, os.path.getsize(src))
+    if total > ZIP_ASK_SIZE or (ratio > ZIP_MAX_RATIO and total > 50 * 1024 * 1024):
+        return "", (f"« {name} » se décompresse en {fmt_human(total)} ({int(ratio)} fois sa taille). "
+                    "Une archive aussi démesurée peut remplir le disque. Extraire quand même ?")
+    return "", ""
+
+
 def unzip_item(src, parent):
     """Extrait à côté de l'archive, sans créer « dossier/dossier » inutile."""
     tmp = tempfile.mkdtemp(prefix=".extraction-", dir=parent)
@@ -1693,6 +1720,8 @@ class ThumbCache(QObject):
                 path, mtime, size = self.queue.pop()   # les plus récents d'abord (zone visible)
             image = QImage()
             try:
+                if not is_regular_file(path):              # un tube nommé « x.png » bloquerait la lecture
+                    raise OSError(errno.EINVAL, "pas un fichier ordinaire")
                 reader = QImageReader(path, IMAGE_FORMATS.get(ext_of(path), b""))
                 reader.setAutoDetectImageFormat(False)   # pas d'essai des autres lecteurs
                 reader.setDecideFormatFromContent(False)
@@ -2921,10 +2950,20 @@ SECRET_EXTS = {".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"}
 PREVIEW_TEXT_MAX = 256 * 1024
 
 
+def is_regular_file(path):
+    """Vrai fichier (pas un tube nommé, un périphérique ou une socket, qu'on ne doit jamais lire : ça bloque)."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 def preview_kind(path):
-    """« dir », « image », « text », « secret » (jamais affiché) ou « other »."""
+    """« dir », « image », « text », « secret » (jamais affiché), « special » (jamais lu) ou « other »."""
     if os.path.isdir(path):
         return "dir"
+    if not is_regular_file(path):
+        return "special"
     ext = ext_of(path)
     if ext in SECRET_EXTS:
         return "secret"
@@ -2946,6 +2985,8 @@ def preview_kind(path):
 
 def read_preview_text(path):
     """(texte, tronqué ?) : au plus PREVIEW_TEXT_MAX octets, en UTF-8 (sinon Latin-1)."""
+    if not is_regular_file(path):
+        raise OSError(errno.EINVAL, "pas un fichier ordinaire")
     with open(path, "rb") as fh:
         raw = fh.read(PREVIEW_TEXT_MAX + 1)
     cut = len(raw) > PREVIEW_TEXT_MAX
@@ -3088,7 +3129,9 @@ class PreviewPane(QFrame):
             self._icon(Icons.big("folder").pixmap(96, 96))
             return
         self._set(info.fileName(), f"{type_text(info)} · {fmt_human(info.size())} · modifié le {date}")
-        if kind == "secret":
+        if kind == "special":
+            self._message("Fichier spécial (tube, périphérique…) : pas d'aperçu.")
+        elif kind == "secret":
             self._message("Clé ou coffre de secrets : pas d'aperçu.")
         elif kind == "image":
             reader = QImageReader(path, IMAGE_FORMATS.get(ext_of(path), b""))
@@ -5011,6 +5054,13 @@ class MainWindow(QMainWindow):
 
     def extract_selection(self):
         zips = [p for p in self.targets() if ext_of(p) == ".zip" and os.path.isfile(p)]
+        for p in list(zips):
+            refuse, ask = zip_risk(p, pdir(p))
+            if refuse:
+                self.warn(refuse)
+                zips.remove(p)
+            elif ask and not self.confirm(ask):
+                zips.remove(p)
         if zips:
             self.run_ops([("unzip", p, pdir(p), False) for p in zips], "Extraction…", "Extraire " + undo_what(zips))
 

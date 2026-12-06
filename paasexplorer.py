@@ -68,7 +68,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.18"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION = "2.19"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
 VERSION_DATE = "06/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -7041,12 +7041,14 @@ class DetailsPane(QScrollArea):
         ic.setPixmap(Icons.get(res.get("icon", row.get("icon", "doc"))).pixmap(32, 32))
         head.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
         title = QLabel(str(md.get("name") or row["values"][0]))
+        title.setTextFormat(Qt.TextFormat.PlainText)
         title.setObjectName("detTitle")
         title.setWordWrap(True)
         title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         head.addWidget(title, 1)
         self.lay.addLayout(head)
         kind = QLabel(res.get("kind") or row.get("kind_label", ""))
+        kind.setTextFormat(Qt.TextFormat.PlainText)
         kind.setObjectName("detKind")
         self.lay.addWidget(kind)
         props = []

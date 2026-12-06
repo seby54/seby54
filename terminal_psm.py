@@ -35,7 +35,7 @@ from functools import lru_cache
 
 APP_NAME = "Terminal Pro"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.7"          # à augmenter à chaque modification
+VERSION = "1.8"          # à augmenter à chaque modification
 VERSION_DATE = "06/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -534,12 +534,86 @@ class SshPlan:
     psmp: bool = False
 
 
+# Options ssh qui font lancer un programme ou charger une bibliothèque sur le Mac, ou qui coupent la vérification du
+# serveur : on les signale quand elles arrivent d'un fichier importé.
+_RISKY_SSH = {"proxycommand": "lance une commande sur ton Mac", "localcommand": "lance une commande sur ton Mac",
+              "permitlocalcommand": "autorise une commande sur ton Mac", "knownhostscommand": "lance une commande sur "
+              "ton Mac", "pkcs11provider": "charge une bibliothèque sur ton Mac", "securitykeyprovider": "charge une "
+              "bibliothèque sur ton Mac", "stricthostkeychecking": "change la vérification du serveur",
+              "userknownhostsfile": "change la liste des serveurs connus", "include": "lit un autre fichier de réglages"}
+_RISKY_FLAGS = {"-F": "lit un autre fichier de réglages ssh", "-I": "charge une bibliothèque sur ton Mac",
+                "-E": "écrit dans un fichier de ton Mac"}
+
+
+def risky_ssh_options(extra):
+    """Options dangereuses d'une ligne « Options ssh » : [(option telle qu'écrite, ce qu'elle fait)]."""
+    try:
+        toks = shlex.split(extra or "")
+    except ValueError:
+        return [(extra, "illisible")] if (extra or "").strip() else []
+    out, i = [], 0
+    while i < len(toks):
+        tok = toks[i]
+        opt = None
+        if tok == "-o" and i + 1 < len(toks):
+            opt, i = toks[i + 1], i + 1
+        elif tok.startswith("-o") and len(tok) > 2:
+            opt = tok[2:]
+        elif tok[:2] in _RISKY_FLAGS:
+            val = tok[2:] or (toks[i + 1] if i + 1 < len(toks) else "")
+            if not tok[2:]:
+                i += 1
+            out.append((f"{tok[:2]} {val}".strip(), _RISKY_FLAGS[tok[:2]]))
+        if opt is not None:
+            name = re.split(r"[=\s]", opt.strip(), maxsplit=1)[0].lower()
+            value = opt.strip()[len(name):].lstrip("= ").lower()
+            if name in _RISKY_SSH and not (name == "stricthostkeychecking" and value in ("yes", "ask", "accept-new")) \
+                    and not (name == "permitlocalcommand" and value == "no"):
+                out.append((f"-o {opt}", _RISKY_SSH[name]))
+        i += 1
+    return out
+
+
+def strip_risky_ssh_options(extra):
+    """La même ligne sans les options dangereuses."""
+    try:
+        toks = shlex.split(extra or "")
+    except ValueError:
+        return ""
+    keep, i = [], 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok == "-o" and i + 1 < len(toks):
+            if risky_ssh_options(shlex.join(["-o", toks[i + 1]])):
+                i += 2
+                continue
+            keep += [tok, toks[i + 1]]
+            i += 2
+            continue
+        if risky_ssh_options(shlex.join([tok])):
+            i += 2 if tok in _RISKY_FLAGS else 1
+            continue
+        keep.append(tok)
+        i += 1
+    return shlex.join(keep)
+
+
+def _no_option(value, what):
+    """Un hôte, un utilisateur ou un login qui commence par « - » serait pris pour une option de ssh."""
+    if value.startswith("-") or any(c.isspace() or ord(c) < 32 for c in value):
+        raise ValueError(f"{what} invalide : « {value} » (ni « - » au début, ni espace)")
+    return value
+
+
 def build_plan(conn, variables, psmp_default_login="", ssh=None):
     ssh = ssh or ssh_path()
     host = resolve(conn.get("host"), variables).strip()
     if not host:
         raise ValueError("hôte manquant")
+    _no_option(host, "hôte")
     user = resolve(conn.get("username"), variables).strip()
+    if user:
+        _no_option(user, "utilisateur")
     port = _int(resolve(conn.get("port"), variables))
     extra = shlex.split(resolve(conn.get("extraArgs", ""), variables)) if conn.get("extraArgs") else []
     auth = conn.get("authType", "agent")
@@ -547,10 +621,14 @@ def build_plan(conn, variables, psmp_default_login="", ssh=None):
         gw = resolve(conn.get("psmpHost"), variables).strip()
         if not gw:
             raise ValueError("passerelle PSMP manquante")
+        _no_option(gw, "passerelle PSMP")
         gw_port = _int(resolve(conn.get("psmpPort"), variables))
         target = f"{host}:{port}" if port != 22 else host
         tech = resolve(conn.get("psmpTechnicalAccount"), variables).strip()
         login = resolve(conn.get("psmpUserLogin"), variables).strip() or psmp_default_login
+        for value, what in ((tech, "compte technique PSMP"), (login, "login PSMP")):
+            if value:
+                _no_option(value, what)
         if tech:
             if not login:
                 raise ValueError("login PSMP personnel manquant (Paramètres)")
@@ -1932,23 +2010,38 @@ def _clean_node(src):
     return node
 
 
-def _import_tree(store, nodes, nid, parent_id):
+def risky_imports(ssh_data):
+    """Connexions d'un fichier importé dont les options ssh sont dangereuses : [(nom, [(option, effet)])]."""
+    out = []
+    for n in ((ssh_data or {}).get("nodes") or {}).values():
+        found = risky_ssh_options(n.get("extraArgs", "")) if n.get("extraArgs") else []
+        if found:
+            out.append((n.get("name") or n.get("host") or "?", found))
+    return out
+
+
+def _import_tree(store, nodes, nid, parent_id, keep_risky=False):
     src = nodes.get(nid)
     if not src or nid in store.nodes:
         return 0
     node = _clean_node(src)
+    if node.get("extraArgs") and not keep_risky:
+        node["extraArgs"] = strip_risky_ssh_options(node["extraArgs"])
     node["id"] = nid
     store.add(node, parent_id)
-    return 1 + sum(_import_tree(store, nodes, c, nid) for c in src.get("children", []) or [])
+    return 1 + sum(_import_tree(store, nodes, c, nid, keep_risky) for c in src.get("children", []) or [])
 
 
-def import_data(config, store, ssh_data=None, dbs=None, mappings=None, psmp_login=""):
-    """Fusionne sans rien écraser : ce qui existe déjà est gardé."""
+def import_data(config, store, ssh_data=None, dbs=None, mappings=None, psmp_login="", on_risky=None):
+    """Fusionne sans rien écraser : ce qui existe déjà est gardé. Options ssh dangereuses (une commande lancée sur le
+    Mac…) : on_risky(liste) décide de les garder (True) ; sans réponse, elles sont retirées."""
     n_nodes = n_dbs = n_map = 0
     if ssh_data:
         nodes = ssh_data.get("nodes", {})
+        risky = [r for r in risky_imports(ssh_data)]
+        keep = bool(risky) and bool(on_risky and on_risky(risky))
         for rid in ssh_data.get("rootIds", []):
-            n_nodes += _import_tree(store, nodes, rid, None)
+            n_nodes += _import_tree(store, nodes, rid, None, keep)
     existing = {d["name"] for d in config.data["es"]["databases"]}
     for d in dbs or []:
         if d.get("name") and d["name"] not in existing:
@@ -1964,11 +2057,11 @@ def import_data(config, store, ssh_data=None, dbs=None, mappings=None, psmp_logi
     return n_nodes, n_dbs, n_map
 
 
-def import_winterm(config, store, path):
+def import_winterm(config, store, path, on_risky=None):
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     return import_data(config, store, data.get("ssh"), (data.get("es") or {}).get("databases"),
-                       data.get("psmpNodeMappings"), (data.get("settings") or {}).get("psmpUserLogin", ""))
+                       data.get("psmpNodeMappings"), (data.get("settings") or {}).get("psmpUserLogin", ""), on_risky)
 
 
 def _load_jsonc(path):
@@ -2001,7 +2094,7 @@ def _load_jsonc(path):
     return json.loads(re.sub(r",(\s*[}\]])", r"\1", "".join(out)) or "{}")
 
 
-def import_vscode(config, store):
+def import_vscode(config, store, on_risky=None):
     import sqlite3
     totals, found = [0, 0, 0], False
     for base in _support_dirs():
@@ -2021,7 +2114,7 @@ def import_vscode(config, store):
                     found = True
                     state = json.loads(value)
                     res = import_data(config, store, state.get("sshManager.data"), None,
-                                      state.get("sshManager.es.nodeMapping"))
+                                      state.get("sshManager.es.nodeMapping"), on_risky=on_risky)
                     totals = [a + b for a, b in zip(totals, res)]
             sp = os.path.join(udir, "settings.json")
             if os.path.isfile(sp):
@@ -3394,8 +3487,13 @@ def es_secret(parent, db, ask=True):
     if not ask:
         return None
     label = "Clé API (encodée base64)" if auth == "apiKey" else f"Mot de passe de {db.get('basicAuthUsername')}"
+    try:
+        host, port, _base = es_address(db)
+        where = f"\nEnvoyé à : https://{host}:{port}  (vérifie que c'est bien ta base)"
+    except EsError:
+        where = ""
     text, ok = QInputDialog.getText(parent, f"Elasticsearch — {db.get('name')}",
-                                    label + "\n(gardé en mémoire jusqu'à la fermeture, jamais enregistré)",
+                                    label + where + "\n(gardé en mémoire jusqu'à la fermeture, jamais enregistré)",
                                     QLineEdit.EchoMode.Password)
     if not ok:
         return None
@@ -3417,8 +3515,11 @@ def hint(text):
     return lab
 
 
-def confirm(parent, title, text, ok="Oui"):
+def confirm(parent, title, text, ok="Oui", cancel=None):
     box = QMessageBox(QMessageBox.Icon.Question, title, text, QMessageBox.StandardButton.Cancel, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)            # le texte peut venir d'un fichier importé
+    if cancel:
+        box.button(QMessageBox.StandardButton.Cancel).setText(cancel)
     yes = box.addButton(ok, QMessageBox.ButtonRole.AcceptRole)
     box.setDefaultButton(QMessageBox.StandardButton.Cancel)
     box.exec()
@@ -4334,7 +4435,25 @@ class SettingsDialog(QDialog):
                 return
         self.accept()
 
+    def _ask_risky(self, risky):
+        """Options ssh d'un fichier importé qui lancent un programme sur le Mac : les garder ou les retirer."""
+        lines = []
+        for name, opts in risky[:12]:
+            lines.append(f"• {name}")
+            lines += [f"      {opt}   ({what})" for opt, what in opts]
+        if len(risky) > 12:
+            lines.append(f"• … et {len(risky) - 12} autre(s)")
+        keep = confirm(self, "Options ssh à vérifier",
+                       "Ce fichier contient des options ssh qui peuvent lancer un programme sur ton Mac ou changer la "
+                       "vérification du serveur :\n\n" + "\n".join(lines) +
+                       "\n\nNe les garde que si tu sais d'où elles viennent. Sinon, elles sont retirées : le reste de la "
+                       "connexion est importé normalement.", ok="Les garder", cancel="Les retirer")
+        self.import_note = ("options gardées" if keep else "options dangereuses retirées") + \
+            f" ({sum(len(o) for _n, o in risky)})"
+        return keep
+
     def _import_winterm(self):
+        self.import_note = ""
         files = winterm_configs()
         if not files:
             path, _ = QFileDialog.getOpenFileName(self, "config.json de WinTerm", os.path.expanduser("~"),
@@ -4345,24 +4464,28 @@ class SettingsDialog(QDialog):
         total = [0, 0, 0]
         for f in files:
             try:
-                total = [a + b for a, b in zip(total, import_winterm(self.app.config, self.app.store, f))]
+                total = [a + b for a, b in zip(total, import_winterm(self.app.config, self.app.store, f,
+                                                                     on_risky=self._ask_risky))]
             except (OSError, ValueError) as exc:
                 self.import_lbl.setText(f"Lecture impossible de {f} : {exc}")
                 return
         self.app.save()
         self.app.refresh_sidebar()
-        self.import_lbl.setText(f"WinTerm : {total[0]} élément(s), {total[1]} base(s), {total[2]} nœud(s) ajoutés.")
+        self.import_lbl.setText(f"WinTerm : {total[0]} élément(s), {total[1]} base(s), {total[2]} nœud(s) ajoutés."
+                                + (f" — {self.import_note}." if self.import_note else ""))
 
     def _import_vscode(self):
         try:
-            found, total = import_vscode(self.app.config, self.app.store)
+            self.import_note = ""
+            found, total = import_vscode(self.app.config, self.app.store, on_risky=self._ask_risky)
         except Exception as exc:  # noqa: BLE001
             self.import_lbl.setText(f"Import impossible : {exc}")
             return
         self.app.save()
         self.app.refresh_sidebar()
-        self.import_lbl.setText(f"VS Code : {total[0]} élément(s), {total[1]} base(s), {total[2]} nœud(s) "
-                                "ajoutés." if found else "Aucune donnée SSH Manager trouvée dans VS Code.")
+        self.import_lbl.setText((f"VS Code : {total[0]} élément(s), {total[1]} base(s), {total[2]} nœud(s) "
+                                 "ajoutés." + (f" — {self.import_note}." if self.import_note else ""))
+                                if found else "Aucune donnée SSH Manager trouvée dans VS Code.")
 
     def values(self):
         return {"fontFamily": self.font.currentText().strip(), "fontSize": self.size.value(),

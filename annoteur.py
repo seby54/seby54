@@ -52,7 +52,7 @@ except ImportError:
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
 APP_NAME = "Annoteur"
-VERSION = "1.4"          # à augmenter à chaque modification
+VERSION = "1.5"          # à augmenter à chaque modification
 VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 
@@ -117,7 +117,7 @@ def key_text(seq):
 def load_image(path):
     """Lit une image en n'utilisant que le lecteur correspondant à son extension."""
     fmt = IMAGE_FORMATS.get(os.path.splitext(path)[1].lower())
-    if not fmt:
+    if not fmt or not os.path.isfile(path):      # pas un vrai fichier (tube nommé…) : sa lecture bloquerait
         return QImage()
     reader = QImageReader(path, fmt)
     reader.setAutoDetectImageFormat(False)

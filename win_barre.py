@@ -29,7 +29,7 @@ import time
 import unicodedata
 
 APP_NAME = "Barre des tâches"
-VERSION = "1.6"          # à augmenter à chaque modification
+VERSION = "1.7"          # à augmenter à chaque modification
 VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 IS_MAC = sys.platform == "darwin"
@@ -67,6 +67,7 @@ SCRIPTS = {
     "script:blocnotes": ("Bloc-notes Pro", ("blocnotespro.py", "blocnotes.py")),
     "script:terminal": ("Terminal Pro", ("terminal_psm.py", "terminal.py")),
     "script:paas": ("PaaS Explorer", ("paasexplorer.py",)),
+    "script:aap": ("AAP Explorer", ("aapexplorer.py",)),
 }
 
 FINDER = "/System/Library/CoreServices/Finder.app"
@@ -393,7 +394,7 @@ def read_network():
 
 
 def detect_script(pid):
-    """Reconnaît l'explorateur ou l'annoteur parmi les processus Python."""
+    """Reconnaît un de tes outils (explorateur, annoteur, PaaS Explorer, AAP Explorer…) parmi les processus Python."""
     out = run_cmd([CMD["ps"], "-o", "command=", "-p", str(int(pid))], timeout=1)
     tokens = out.split()
     for key in SCRIPTS:
@@ -1228,6 +1229,7 @@ ICONES_OUTILS = {
     "blocnotes": "icone-blocnotespro.png",
     "terminal": "icone-terminal.png",
     "paas": "icone-paasexplorer.png",
+    "aap": "icone-aapexplorer.png",
 }
 _ICONES_CHARGEES = {}
 

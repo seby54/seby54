@@ -29,8 +29,8 @@ import time
 import unicodedata
 
 APP_NAME = "Barre des tâches"
-VERSION = "1.3"          # à augmenter à chaque modification
-VERSION_DATE = "26/11/2026"
+VERSION = "1.6"          # à augmenter à chaque modification
+VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,82 +47,7 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "932d744885416495"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "3896:de136a9f,814da036,b6a3a771,6dfc2cc4,00524c0d,7bd588e9,60cac986,a1db85eb,63f6f98a,d2a185a5,976600d6,9e21a13b,263c8941,02437163,412631fa,366d073b"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    import re as _re
-    import unicodedata
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = _re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=_re.M)
-    return _re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=_re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    import hashlib
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    import hashlib
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 # Toujours le chemin complet : un programme du même nom posé ailleurs ne peut pas
 # être lancé à la place du vrai.
@@ -141,6 +66,7 @@ SCRIPTS = {
     "script:annoteur": ("Annoteur", ("annoteur.py", "annoter.py")),
     "script:blocnotes": ("Bloc-notes Pro", ("blocnotespro.py", "blocnotes.py")),
     "script:terminal": ("Terminal Pro", ("terminal_psm.py", "terminal.py")),
+    "script:paas": ("PaaS Explorer", ("paasexplorer.py",)),
 }
 
 FINDER = "/System/Library/CoreServices/Finder.app"
@@ -165,7 +91,6 @@ def script_path(key):
 
 _VERSION_RE = re.compile(r'^VERSION\s*=\s*"([^"\n]{1,20})"', re.M)
 _DATE_RE = re.compile(r'^VERSION_DATE\s*=\s*"([^"\n]{1,20})"', re.M)
-_EMPREINTE_RE = re.compile(r'^EMPREINTE = "([0-9a-f]*)"', re.M)
 
 
 def script_version(path):
@@ -179,22 +104,9 @@ def script_version(path):
     return (v.group(1) if v else ""), (d.group(1) if d else "")
 
 
-def script_intact(path):
-    """True / False (abîmé ou modifié) / None (pas d'empreinte dans le fichier)."""
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            m = _EMPREINTE_RE.search(f.read(30000))
-    except OSError:
-        return None
-    if not m or not m.group(1):
-        return None
-    return empreinte_fichier(path) == m.group(1)
-
-
 def versions_text():
     """Une ligne par outil : utile pour voir d'un coup ce qui est à mettre à jour ou à retélécharger."""
-    abime = " — fichier abîmé ou modifié : à retélécharger"
-    lines = [f"{APP_NAME} {VERSION} du {VERSION_DATE}" + (abime if fichier_intact() is False else "")]
+    lines = [f"{APP_NAME} {VERSION} du {VERSION_DATE}"]
     for key, (name, _files) in SCRIPTS.items():
         path = script_path(key)
         if not path:
@@ -202,8 +114,6 @@ def versions_text():
         ver, date = script_version(path)
         line = (f"{name} {ver}" + (f" du {date}" if date else "") if ver
                 else f"{name} : ancienne version, à mettre à jour")
-        if ver and script_intact(path) is False:
-            line += abime
         lines.append(line)
     return "\n".join(lines)
 
@@ -904,7 +814,7 @@ from PySide6.QtCore import (QDate, QDir, QEasingCurve, QEvent, QFileInfo, QLocal
                             QObject, QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSettings,
                             QSize, QTime, QTimer, Qt, Signal)
 from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon,  # noqa: E402
-                           QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF)
+                           QImageReader, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QComboBox,  # noqa: E402
                                QFileIconProvider, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QListView, QListWidget, QListWidgetItem, QMenu, QPushButton, QSlider,
@@ -1215,54 +1125,6 @@ def _(p, c):
     p.drawPath(front)
 
 
-@_glyph("annoteur")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    grad = QLinearGradient(0, 2, 0, 14)
-    grad.setColorAt(0, QColor("#5FB6F8"))
-    grad.setColorAt(1, QColor("#2B7FDA"))
-    p.setBrush(grad)
-    p.drawRoundedRect(QRectF(1.2, 2.2, 13.6, 11.6), 2.0, 2.0)
-    _pen(p, "#FFFFFF", 1.4)
-    p.drawRoundedRect(QRectF(4.0, 5.0, 6.4, 4.6), 0.8, 0.8)
-    _pen(p, "#E81123", 1.6)
-    p.drawLine(QPointF(13.0, 12.0), QPointF(9.2, 8.2))
-
-
-@_glyph("blocnotes")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#FFFFFF"))
-    p.drawRect(QRectF(2.5, 1.2, 11, 13.6))
-    _pen(p, "#7A8696", 0.8)
-    p.drawRect(QRectF(2.5, 1.2, 11, 13.6))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#1A9E8F"))
-    p.drawRect(QRectF(2.5, 1.2, 11, 2.6))
-    p.setBrush(QColor("#5B6B7F"))
-    for y, w in ((6.2, 8.0), (8.3, 6.2), (10.4, 7.2), (12.5, 4.8)):
-        p.drawRoundedRect(QRectF(4.0, y, w, 0.9), 0.4, 0.4)
-    _pen(p, "#E8A317", 1.7)
-    p.drawLine(QPointF(15.0, 7.0), QPointF(10.2, 13.4))
-
-
-@_glyph("terminalpro")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#1B1D21"))
-    p.drawRoundedRect(QRectF(1.0, 2.0, 14.0, 12.0), 2.2, 2.2)
-    p.setBrush(QColor("#3A3F47"))
-    p.drawRoundedRect(QRectF(1.0, 2.0, 14.0, 2.6), 2.2, 2.2)
-    p.drawRect(QRectF(1.0, 3.6, 14.0, 1.0))
-    _pen(p, "#4CC2FF", 1.5)
-    p.drawPolyline(QPolygonF([QPointF(3.6, 6.8), QPointF(6.2, 9.0), QPointF(3.6, 11.2)]))
-    _pen(p, "#FFFFFF", 1.4)
-    p.drawLine(QPointF(7.6, 11.4), QPointF(10.4, 11.4))
-    _pen(p, "#FCE100", 1.1)
-    p.drawEllipse(QPointF(12.4, 7.4), 1.2, 1.2)
-    p.drawLine(QPointF(12.4, 8.6), QPointF(12.4, 12.4))
-
-
 @_glyph("appwin")
 def _(p, c):
     p.setPen(Qt.PenStyle.NoPen)
@@ -1354,6 +1216,57 @@ def _(p, c, direction="right"):
 
 # ---- icônes des applications ---------------------------------------------------------
 
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
+
+
 _ICONS = {}
 _PROVIDER = []
 
@@ -1367,14 +1280,8 @@ def icon_provider():
 def icon_for(key, path=""):
     icon = _ICONS.get(key)
     if icon is None:
-        if key == "script:explorateur":
-            icon = glyph_icon("folder")
-        elif key == "script:annoteur":
-            icon = glyph_icon("annoteur")
-        elif key == "script:blocnotes":
-            icon = glyph_icon("blocnotes")
-        elif key == "script:terminal":
-            icon = glyph_icon("terminalpro")
+        if key in SCRIPTS:                 # tes outils : l'image du dossier « icones »
+            icon = icone_outil(key.split(":", 1)[1])
         elif path and os.path.exists(path):
             icon = icon_provider().icon(QFileInfo(path))
         else:
@@ -2107,7 +2014,10 @@ class StartMenu(Flyout):
         self.search.actions()[0].setIcon(glyph_icon("search", Theme.c("sub")))
         for b in self.foot_buttons:
             name = b.property("glyph")
-            b.setIcon(glyph_icon(name) if name == "folder" else glyph_icon(name, Theme.c("text")))
+            if name == "folder":            # bouton de l'Explorateur : son icône
+                b.setIcon(icon_for("script:explorateur"))
+            else:
+                b.setIcon(glyph_icon(name, Theme.c("text")))
         self.user_btn.setIcon(glyph_icon("user"))
         self.user_btn.setText("  " + (account_name() if opt("show_name") else "Utilisateur"))
         self.update()
@@ -3846,10 +3756,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     global NATIVE
@@ -3862,6 +3769,7 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(VERSION)
     app.setOrganizationName(ORG_NAME)
+    app.setWindowIcon(icone_outil("barre"))
     app.setQuitOnLastWindowClosed(False)
     lock = QLockFile(os.path.join(QDir.tempPath(), "barre-des-taches.lock"))
     lock.setStaleLockTime(0)
@@ -3886,7 +3794,6 @@ def main():
         app.styleHints().colorSchemeChanged.connect(on_scheme)
     except AttributeError:
         pass
-    QTimer.singleShot(500, avertir_si_abime)
     code = app.exec()
     lock.unlock()
     return code

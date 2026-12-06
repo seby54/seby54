@@ -36,7 +36,7 @@ try:
     from PySide6.QtCore import (QEvent, QLineF, QPoint, QPointF, QProcess, QRect, QRectF, QSettings,
                                 QSize, QTimer, Qt)
     from PySide6.QtGui import (QAction, QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage,
-                               QImageReader, QKeySequence, QLinearGradient, QPainter, QPainterPath,
+                               QImageReader, QKeySequence, QPainter, QPainterPath,
                                QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF)
     from PySide6.QtWidgets import (QApplication, QColorDialog, QFileDialog, QFrame,
                                    QGraphicsEllipseItem, QGraphicsItem, QGraphicsPathItem,
@@ -52,8 +52,8 @@ except ImportError:
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
 APP_NAME = "Annoteur"
-VERSION = "1.2"          # à augmenter à chaque modification
-VERSION_DATE = "26/11/2026"
+VERSION = "1.4"          # à augmenter à chaque modification
+VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 
 
@@ -67,82 +67,7 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "5317d0935f6e146b"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "1870:075cbf62,60f1b875,c9fe23dc,f2a9102d,12d34e83,aaa66f99,744b46b8,0dde038e"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
 
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    import re as _re
-    import unicodedata
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = _re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=_re.M)
-    return _re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=_re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    import hashlib
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    import hashlib
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 C = {
     "chrome": "#F7F9FC", "body": "#FFFFFF", "border": "#E3E3E3", "line": "#EBEBEB",
@@ -199,6 +124,57 @@ def load_image(path):
     reader.setDecideFormatFromContent(False)
     reader.setAutoTransform(True)
     return reader.read()
+
+
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
 
 
 # ======================================================================================
@@ -439,20 +415,6 @@ def _(p, c):
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QColor(c))
     p.drawEllipse(QPointF(8, 8), 2.6, 2.6)
-
-
-@_icon("app")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    grad = QLinearGradient(0, 2, 0, 14)
-    grad.setColorAt(0, QColor("#5FB6F8"))
-    grad.setColorAt(1, QColor("#2B7FDA"))
-    p.setBrush(grad)
-    p.drawRoundedRect(QRectF(1.2, 2.2, 13.6, 11.6), 2.0, 2.0)
-    _pen(p, "#FFFFFF", 1.4)
-    p.drawRoundedRect(QRectF(4.0, 5.0, 6.4, 4.6), 0.8, 0.8)
-    _pen(p, "#E81123", 1.6)
-    _line(p, 13.0, 12.0, 9.2, 8.2)
 
 
 class Icons:
@@ -1396,7 +1358,7 @@ class MainWindow(QMainWindow):
         self.canvas = Canvas(self)
         self._build_ui()
         self.set_tool("select")
-        self.setWindowIcon(Icons.get("app", 32))
+        self.setWindowIcon(icone_outil("annoteur"))
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
@@ -1847,10 +1809,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     args = [a for a in sys.argv[1:] if not a.startswith("-psn")]
@@ -1859,10 +1818,9 @@ def main():
     app.setApplicationVersion(VERSION)
     app.setOrganizationName(ORG_NAME)
     apply_theme(app)
-    app.setWindowIcon(Icons.get("app", 64))
+    app.setWindowIcon(icone_outil("annoteur"))
     win = MainWindow(args[0] if args else None)
     win.show()
-    QTimer.singleShot(500, avertir_si_abime)
     return app.exec()
 
 

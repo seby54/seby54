@@ -29,8 +29,8 @@ import time
 import unicodedata
 
 APP_NAME = "Bloc-notes Pro"
-VERSION = "1.5"          # à augmenter à chaque modification
-VERSION_DATE = "30/11/2026"
+VERSION = "1.7"          # à augmenter à chaque modification
+VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
@@ -50,82 +50,6 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "9bec7f850f2ea2e3"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "8109:b843d290,7e167596,506dbdc8,3ccd7dc3,aafa9145,b9a3f501,6aa403bb,4c73ec8d,ee29dac2,91c897e0,71d2d341,2c0471a8,21303b01,becf5a80,7d31d8d7,8b72c0c3,b4c27acf,1f767c5d,d7c1fa65,afcbe579,b61ea7d7,67dd7303,38fcad52,b34ac754,2698553a,127a0c29,94c340fa,34a8d27d,d40cc5ff,68fc198d,2eeb7586,b2a21c6f,72e61b0c"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
-
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    import re as _re
-    import unicodedata
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = _re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=_re.M)
-    return _re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=_re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    import hashlib
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    import hashlib
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 
 def explorer_script():
@@ -1886,7 +1810,7 @@ from PySide6.QtCore import (QByteArray, QEvent, QFileSystemWatcher, QLockFile, Q
                             QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize,
                             QStandardPaths, Qt, QTimer, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QFontDatabase,  # noqa: E402
-                           QFontMetricsF, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath,
+                           QFontMetricsF, QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath,
                            QPalette, QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat,
                            QTextCursor, QTextFormat, QTextOption)
 from PySide6.QtWidgets import (QApplication, QCheckBox,  # noqa: E402
@@ -1896,6 +1820,57 @@ from PySide6.QtWidgets import (QApplication, QCheckBox,  # noqa: E402
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton,
                                QScrollArea, QSpinBox, QSplitter, QStatusBar, QTabBar, QTabWidget, QTextEdit,
                                QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
+
 
 EOL_PROP = QTextFormat.Property.UserProperty.value + 1
 RECT_MIME = "application/x-blocnotes-colonne"
@@ -2363,30 +2338,6 @@ def glyph_icon(name, color=None, **kw):
         p.end()
         icon.addPixmap(pm)
     return icon
-
-
-@_glyph("app")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#FFFFFF"))
-    page = QPainterPath()
-    page.moveTo(2.5, 1.2)
-    page.lineTo(10.6, 1.2)
-    page.lineTo(13.5, 4.1)
-    page.lineTo(13.5, 14.8)
-    page.lineTo(2.5, 14.8)
-    page.closeSubpath()
-    p.drawPath(page)
-    _pen(p, "#7A8696", 0.8)
-    p.drawPath(page)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#1A9E8F"))
-    p.drawRect(QRectF(2.5, 1.2, 8.1, 2.6))
-    for y, w in ((6.2, 8.0), (8.3, 6.2), (10.4, 7.2), (12.5, 4.8)):
-        p.setBrush(QColor("#5B6B7F"))
-        p.drawRoundedRect(QRectF(4.0, y, w, 0.9), 0.4, 0.4)
-    _pen(p, "#E8A317", 1.7)
-    p.drawLine(QPointF(15.0, 7.0), QPointF(10.2, 13.4))
 
 
 @_glyph("new")
@@ -5297,7 +5248,7 @@ class CompareWindow(QWidget):
         self.opts = {key: pref(f"cmp_{key}") for key in DIFF_DEFAULTS}
         self.rows, self.hunks, self.pos = [], [], -1
         self._job, self._keep, self._first = None, None, True
-        self.setWindowIcon(glyph_icon("app"))
+        self.setWindowIcon(icone_outil("blocnotes"))
         self.resize(1200, 760)
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -6366,7 +6317,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(glyph_icon("app"))
+        self.setWindowIcon(icone_outil("blocnotes"))
         self.resize(1150, 780)
         self.setAcceptDrops(True)
         self.menuBar().setNativeMenuBar(False)
@@ -8061,10 +8012,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     installer_verrou()
@@ -8072,7 +8020,7 @@ def main():
     QApplication.setApplicationName(APP_NAME)
     QApplication.setApplicationVersion(VERSION)
     app = QApplication(sys.argv[:1])
-    app.setWindowIcon(glyph_icon("app"))
+    app.setWindowIcon(icone_outil("blocnotes"))
     paths = [os.path.abspath(a) for a in sys.argv[1:] if not a.startswith("-psn")]
     lock = QLockFile(os.path.join(data_dir(), "instance.lock"))
     lock.setStaleLockTime(0)
@@ -8099,7 +8047,6 @@ def main():
         app.styleHints().colorSchemeChanged.connect(lambda *_a: pref("theme") == "auto" and win.apply_theme())
     except AttributeError:
         pass
-    QTimer.singleShot(500, avertir_si_abime)
     code = app.exec()
     lock.unlock()
     return code

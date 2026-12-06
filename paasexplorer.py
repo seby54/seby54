@@ -23,12 +23,19 @@ façon Explorateur de fichiers Windows 11, pour le Mac du travail.
   de ralentir. Les valeurs des secrets ne sont jamais téléchargées pour les lister, ni affichées.
 * Panneau « Santé » : les problèmes constatés dans un namespace, avec leur preuve et le lien vers la console.
 * Dossiers d'application dans les favoris (code AP, environnement dev / hors-prod / prod), page du dossier
-  avec l'état et les versions déployées ; « Qui contacter ? » sur la vue d'ensemble.
+  avec l'état, les certificats des routes (alerte 60 jours avant l'expiration) et les versions déployées ;
+  « Qui contacter ? » sur la vue d'ensemble.
+* « Configuration » d'un déploiement (clic droit) : chaque variable et son origine (écrite en dur, ConfigMap,
+  Secret : nom et clé seulement), fichiers montés, chemins Vault ; éléments manquants signalés.
+  « Où est-ce utilisé ? » sur un ConfigMap, un Secret ou un volume.
+* « Comparer deux environnements » (deux namespaces d'un dossier, ou clic droit › Comparer avec) : seulement
+  les écarts de configuration ; écarts attendus (nom de l'environnement dans une valeur) masqués au choix.
 * « Changements » : chronologie du namespace, photo enregistrée sur le Mac et comparaison avec maintenant.
 * « Revue avant mise en prod » : règles déterministes, désactivables une par une.
 * Logs de tous les pods d'un deployment mélangés (5 au plus) ; « Copier la commande oc » de chaque vue.
 * GreenOps (par namespace) : quota commandé (Terraform), besoin calculé, réservé, consommé ; ce qui peut être
   rendu sans risque et texte prêt pour la demande Terraform.
+* Une clé privée écrite dans une route est masquée (YAML affiché, photos enregistrées).
 * Liens d'un dossier (GitLab CI, ArgoCD, Vault, Dynatrace, Jira, Espace DevOps…) avec une icône par type,
   reconnu d'après l'adresse ; ouverts dans le navigateur, sans aucune requête de l'outil vers ces services.
 
@@ -53,7 +60,6 @@ import ssl
 import sys
 import threading
 import time
-import unicodedata
 import zipfile
 from collections import deque
 from contextlib import contextmanager
@@ -62,8 +68,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.15"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
-VERSION_DATE = "30/11/2026"
+VERSION = "2.18"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION_DATE = "06/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -78,78 +84,6 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "4cdd0dae6a1982a5"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "10020:ae53d384,e7d6247a,1923a062,bf234928,b2267916,70d8738d,0769a088,f62e1ea4,4d4a1109,72c66458,d2394b60,f9a2fad9,a949b4d2,17e1d1d0,92ca2c92,274e6664,89e0a3ca,e03ad409,dd3ec29b,f8e159ba,b5a1f425,ca13df34,12e1ff7c,b2cc681b,f2cfa8b3,a0c272ac,847e9b13,ac0da3da,9d0e1182,5085b069,bbc6e358,b91988d8,51ed3a48,e420fa70,d5174022,053e5bff,d315d698,11d9ec5a,c4cd53d5,94147e09,3ae4a0fb"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
-
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=re.M)
-    return re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 
 # ======================================================================================
@@ -2301,8 +2235,20 @@ _SNAP_DROP_ANN = ("kubectl.kubernetes.io/last-applied-configuration", "deploymen
                   "openshift.io/generated-by")
 
 
+def mask_route_key(o):
+    """Route dont la clé privée TLS (écrite dans la route elle-même) est masquée."""
+    tls = (o.get("spec") or {}).get("tls") or {}
+    if o.get("kind") != "Route" or not tls.get("key"):
+        return o
+    o = json.loads(json.dumps(o))
+    o["spec"]["tls"]["key"] = f"<clé privée masquée : {len(str(tls['key']))} caractères>"
+    return o
+
+
 def snapshot_object(o):
-    """Objet ramené à ce qui compte pour comparer : sans état, sans champs techniques, sans valeur de secret."""
+    """Objet ramené à ce qui compte pour comparer : sans état, sans champs techniques, sans valeur de secret, sans
+    clé privée de route."""
+    o = mask_route_key(o)
     md = {k: v for k, v in (o.get("metadata") or {}).items() if k not in _SNAP_DROP_META}
     if md.get("annotations"):
         md["annotations"] = {k: v for k, v in md["annotations"].items() if k not in _SNAP_DROP_ANN}
@@ -2891,6 +2837,614 @@ def health_report(findings, ns, cluster, link=None, contacts=None):
 
 
 # ================================================================== Helm
+# ================================================================== Certificats des routes
+CERT_SOON_DAYS = 60                                   # « Vérifier le dossier » : prévenir 60 jours avant
+
+
+def _day(ts):
+    return _dt.datetime.fromtimestamp(ts).strftime("%d/%m/%Y")
+
+
+def route_certificates(routes, now=None):
+    """Certificats écrits dans les routes : [(route, hôte, expiration, jours restants)], le plus proche d'abord.
+    Une route sans certificat (celui du routeur par défaut) ne compte pas."""
+    now = time.time() if now is None else now
+    out = []
+    for rt in routes or []:
+        sp = rt.get("spec") or {}
+        exp = cert_not_after((sp.get("tls") or {}).get("certificate", ""))
+        if exp is not None:
+            out.append(((rt.get("metadata") or {}).get("name", ""), sp.get("host", ""), exp, (exp - now) / 86400))
+    return sorted(out, key=lambda c: c[2])
+
+
+def certs_state(routes, now=None):
+    """(niveau, texte, détails) des certificats de routes d'un namespace, pour « Vérifier le dossier »."""
+    certs = route_certificates(routes, now)
+    details = [f"{n} ({h}) : expire le {_day(exp)}" for n, h, exp, _d in certs]
+    if not certs:
+        return "ok", "—", details
+    bad = []
+    for name, _host, exp, days in certs:
+        if days < 0:
+            bad.append(f"{name} expiré le {_day(exp)}")
+        elif days < CERT_SOON_DAYS:
+            d = int(days)
+            bad.append(f"{name} expire dans {d} jour{'s' if d > 1 else ''} ({_day(exp)})")
+    if not bad:
+        return "ok", f"OK · {len(certs)} certificat{'s' if len(certs) > 1 else ''}, prochaine expiration le " \
+                     f"{_day(certs[0][2])}", details
+    level = "err" if any(c[3] < 0 for c in certs) else "warn"
+    return level, " · ".join(bad[:3]) + ("…" if len(bad) > 3 else ""), details
+
+
+# ================================================================== Configuration d'un déploiement
+WORKLOAD_KEYS = ["deployments", "statefulsets", "daemonsets", "deploymentconfigs", "cronjobs", "jobs"]
+CONFIG_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "DeploymentConfig", "CronJob", "Job", "ReplicaSet", "Pod"}
+USAGE_KINDS = {"ConfigMap", "Secret", "PersistentVolumeClaim"}
+_FIELD_LABEL = {"metadata.name": "nom du pod", "metadata.namespace": "namespace", "spec.nodeName": "nom du nœud",
+                "status.podIP": "adresse IP du pod", "status.hostIP": "adresse IP du nœud",
+                "spec.serviceAccountName": "compte de service"}
+VAULT_PREFIX = "vault.hashicorp.com/"
+
+
+def pod_template(obj):
+    """(annotations du modèle de pod, spec du pod) de tout objet qui lance des pods."""
+    spec = obj.get("spec") or {}
+    if obj.get("kind") == "Pod":
+        return (obj.get("metadata") or {}).get("annotations") or {}, spec
+    if obj.get("kind") == "CronJob":
+        spec = (spec.get("jobTemplate") or {}).get("spec") or {}
+    tpl = spec.get("template") or {}
+    return (tpl.get("metadata") or {}).get("annotations") or {}, tpl.get("spec") or {}
+
+
+def _index(items):
+    """{nom: objet} ; None si la liste n'a pas pu être lue (on ne signale alors aucun manque)."""
+    return None if items is None else {(o.get("metadata") or {}).get("name"): o for o in items}
+
+
+class _Unknown(dict):
+    """Liste non lue : tout nom est « peut-être là »."""
+    def get(self, key, default=None):
+        return {}
+
+
+def _one_line(value, n=70):
+    s = str(value)
+    if "\n" in s.strip():
+        lines = s.strip().splitlines()
+        return _clip(lines[0], n - 14) + f"  (… {len(lines)} lignes)"
+    return _clip(s, n)
+
+
+def container_env(c, configmaps, secrets):
+    """Variables d'environnement réelles d'un conteneur, dans l'ordre où Kubernetes les pose : d'abord « envFrom »
+    (une source plus bas remplace la même clé plus haut), puis « env » (qui gagne toujours).
+    → [{name, value, source, problem, secret, replaced}] ; une variable remplacée garde replaced=True.
+    Les valeurs des secrets ne sont jamais lues : seuls le nom du secret et la clé sont connus."""
+    cms, secs = _index(configmaps), _index(secrets)
+    cm_unknown, sec_unknown = cms is None, secs is None
+    cms, secs = cms if cms is not None else _Unknown(), secs if secs is not None else _Unknown()
+    out = []
+
+    def put(entry):
+        for e in out:
+            if e["name"] == entry["name"] and not e["replaced"]:
+                e["replaced"] = True
+        entry.setdefault("problem", "")
+        entry.setdefault("secret", False)
+        entry["replaced"] = False
+        out.append(entry)
+
+    for src in c.get("envFrom") or []:
+        prefix = src.get("prefix", "")
+        if src.get("configMapRef"):
+            name = src["configMapRef"].get("name", "")
+            cm = cms.get(name)
+            if cm_unknown:
+                put({"name": f"{prefix}*", "value": "(ConfigMap non lu)", "source": f"ConfigMap {name} (tout le ConfigMap)"})
+                continue
+            if cm is None:
+                put({"name": f"{prefix}*", "value": "", "source": f"ConfigMap {name} (tout le ConfigMap)",
+                     "problem": "" if src["configMapRef"].get("optional") else f"ConfigMap {name} introuvable"})
+                continue
+            for k, v in sorted((cm.get("data") or {}).items()):
+                put({"name": prefix + k, "value": v, "source": f"ConfigMap {name} (tout le ConfigMap)"})
+        elif src.get("secretRef"):
+            name = src["secretRef"].get("name", "")
+            sec = secs.get(name)
+            n = sec.get("_keys", len(sec.get("data") or {})) if sec else 0
+            put({"name": f"{prefix}*", "secret": True, "source": f"Secret {name} (toutes ses clés)",
+                 "value": "noms et valeurs jamais lus" if sec_unknown else
+                 f"{n} clé{'s' if n > 1 else ''}, noms et valeurs jamais lus" if sec else "",
+                 "problem": "" if sec or sec_unknown or src["secretRef"].get("optional")
+                 else f"Secret {name} introuvable"})
+    for e in c.get("env") or []:
+        name = e.get("name", "")
+        vf = e.get("valueFrom") or {}
+        if "value" in e or not vf:
+            v = e.get("value", "")
+            put({"name": name, "value": v, "source": "écrite dans le déploiement" +
+                 (" (Vault : remplacée au démarrage)" if str(v).startswith("vault:") else "")})
+        elif vf.get("configMapKeyRef"):
+            ref = vf["configMapKeyRef"]
+            cm, key = cms.get(ref.get("name", "")), ref.get("key", "")
+            data = (cm or {}).get("data") or {}
+            problem = ""
+            if cm_unknown:
+                data = {key: "(ConfigMap non lu)"}
+            elif cm is None:
+                problem = f"ConfigMap {ref.get('name', '')} introuvable"
+            elif key not in data:
+                problem = f"clé « {key} » absente du ConfigMap {ref.get('name', '')}"
+            if problem and ref.get("optional"):
+                problem = ""
+                v = "(absente : facultative, la variable n'est pas posée)"
+            else:
+                v = data.get(key, "")
+            put({"name": name, "value": v, "source": f"ConfigMap {ref.get('name', '')} › {key}", "problem": problem})
+        elif vf.get("secretKeyRef"):
+            ref = vf["secretKeyRef"]
+            sec = secs.get(ref.get("name", ""))
+            put({"name": name, "value": "•••• (secret, jamais lu)", "secret": True,
+                 "source": f"Secret {ref.get('name', '')} › {ref.get('key', '')}",
+                 "problem": "" if sec or sec_unknown or ref.get("optional")
+                 else f"Secret {ref.get('name', '')} introuvable"})
+        elif vf.get("fieldRef"):
+            path = vf["fieldRef"].get("fieldPath", "")
+            put({"name": name, "value": f"(calculée : {_FIELD_LABEL.get(path, path)})", "source": "Kubernetes"})
+        elif vf.get("resourceFieldRef"):
+            put({"name": name, "value": f"(calculée : {vf['resourceFieldRef'].get('resource', '')})",
+                 "source": "Kubernetes"})
+        else:
+            put({"name": name, "value": "", "source": "autre"})
+    return out
+
+
+def _volume_text(vol, configmaps, secrets):
+    """(description, problème) d'un volume du pod."""
+    cms, secs = _index(configmaps), _index(secrets)
+    if vol.get("configMap"):
+        name = vol["configMap"].get("name", "")
+        if cms is None:
+            return f"ConfigMap {name}", ""
+        cm = cms.get(name)
+        if cm is None:
+            return f"ConfigMap {name}", "" if vol["configMap"].get("optional") else f"ConfigMap {name} introuvable"
+        files = [i.get("path") or i.get("key") for i in vol["configMap"].get("items") or []] or \
+            sorted(list((cm.get("data") or {})) + list((cm.get("binaryData") or {})))
+        return f"ConfigMap {name} ({', '.join(files[:6])}{'…' if len(files) > 6 else ''})", ""
+    if vol.get("secret"):
+        name = vol["secret"].get("secretName", "")
+        if secs is None:
+            return f"Secret {name} (jamais lu)", ""
+        sec = secs.get(name)
+        if sec is None:
+            return f"Secret {name}", "" if vol["secret"].get("optional") else f"Secret {name} introuvable"
+        n = sec.get("_keys", len(sec.get("data") or {}))
+        return f"Secret {name} ({n} fichier{'s' if n > 1 else ''}, jamais lus)", ""
+    if vol.get("persistentVolumeClaim"):
+        return f"volume persistant {vol['persistentVolumeClaim'].get('claimName', '')}", ""
+    if vol.get("projected"):
+        parts = []
+        for s in vol["projected"].get("sources") or []:
+            if s.get("configMap"):
+                parts.append(f"ConfigMap {s['configMap'].get('name', '')}")
+            elif s.get("secret"):
+                parts.append(f"Secret {s['secret'].get('name', '')}")
+            elif s.get("serviceAccountToken"):
+                parts.append("jeton du compte de service")
+            elif s.get("downwardAPI"):
+                parts.append("infos du pod")
+        return "regroupe : " + (", ".join(parts) or "—"), ""
+    if vol.get("csi"):
+        drv = vol["csi"].get("driver", "")
+        spc = (vol["csi"].get("volumeAttributes") or {}).get("secretProviderClass")
+        if spc:
+            return f"secrets externes (pilote {drv}, SecretProviderClass {spc})", ""
+        return f"pilote CSI {drv}", ""
+    if "emptyDir" in vol:
+        return "dossier vide temporaire", ""
+    if vol.get("downwardAPI"):
+        return "infos du pod (étiquettes, annotations…)", ""
+    if vol.get("hostPath"):
+        return f"dossier du nœud {vol['hostPath'].get('path', '')}", ""
+    if vol.get("nfs"):
+        return f"partage NFS {vol['nfs'].get('server', '')}:{vol['nfs'].get('path', '')}", ""
+    other = [k for k in vol if k != "name"]
+    return (other[0] if other else "volume"), ""
+
+
+def vault_config(annotations, containers):
+    """Ce que Vault injecte : [(libellé, valeur)]. Agent Vault (annotations vault.hashicorp.com/…), valeurs
+    « vault:… » remplacées au démarrage (Bank-Vaults). Rien n'est lu dans Vault."""
+    out = []
+    ann = annotations or {}
+    if str(ann.get(VAULT_PREFIX + "agent-inject", "")).lower() == "true":
+        out.append(("Injection", "agent Vault" + (" (au démarrage seulement)"
+                                                   if str(ann.get(VAULT_PREFIX + "agent-pre-populate-only", "")).lower()
+                                                   == "true" else "")))
+        if ann.get(VAULT_PREFIX + "role"):
+            out.append(("Rôle Vault", ann[VAULT_PREFIX + "role"]))
+        base = ann.get(VAULT_PREFIX + "secret-volume-path", "/vault/secrets").rstrip("/")
+        for k in sorted(ann):
+            if k.startswith(VAULT_PREFIX + "agent-inject-secret-"):
+                f = k[len(VAULT_PREFIX + "agent-inject-secret-"):]
+                path = ann.get(VAULT_PREFIX + f"secret-volume-path-{f}", base).rstrip("/")
+                fname = ann.get(VAULT_PREFIX + f"agent-inject-file-{f}", f)
+                tpl = " (avec un modèle)" if ann.get(VAULT_PREFIX + f"agent-inject-template-{f}") else ""
+                out.append((f"{path}/{fname}", f"← {ann[k]}{tpl}"))
+    for c in containers or []:
+        for e in c.get("env") or []:
+            if str(e.get("value", "")).startswith("vault:"):
+                out.append((f"{c.get('name', '')} : {e.get('name', '')}", f"← {e['value'][6:]}"))
+    return out
+
+
+def config_report(obj, configmaps, secrets):
+    """Configuration d'un objet qui lance des pods : comptes, Vault, et par conteneur ses variables (avec leur
+    origine) et ses fichiers montés. Aucune requête : les listes de ConfigMaps et de secrets (sans valeurs) suffisent."""
+    ann, spec = pod_template(obj)
+    vols = {v.get("name"): v for v in spec.get("volumes") or []}
+    conts = [("init", c) for c in spec.get("initContainers") or []] + [("", c) for c in spec.get("containers") or []]
+    rep = {"kind": obj.get("kind", ""), "name": (obj.get("metadata") or {}).get("name", ""),
+           "sa": spec.get("serviceAccountName") or spec.get("serviceAccount") or "default",
+           "pull": [s.get("name", "") for s in spec.get("imagePullSecrets") or []],
+           "vault": vault_config(ann, [c for _k, c in conts]), "containers": [], "problems": [],
+           "unread": [x for x, v in (("ConfigMaps", configmaps), ("secrets", secrets)) if v is None]}
+    for kind, c in conts:
+        env = container_env(c, configmaps, secrets)
+        mounts = []
+        for m in c.get("volumeMounts") or []:
+            text, problem = _volume_text(vols.get(m.get("name"), {"name": m.get("name")}), configmaps, secrets)
+            sub = f" (fichier {m['subPath']})" if m.get("subPath") else ""
+            ro = "" if not m.get("readOnly") else " · lecture seule"
+            mounts.append({"path": m.get("mountPath", "") + sub, "what": text + ro, "problem": problem})
+        rep["containers"].append({"name": c.get("name", ""), "init": bool(kind), "image": c.get("image", ""),
+                                  "env": env, "mounts": mounts})
+        rep["problems"] += [e["problem"] for e in env if e["problem"]] + [m["problem"] for m in mounts if m["problem"]]
+    return rep
+
+
+def config_text(rep, ns, cluster):
+    w = max([len(e["name"]) for c in rep["containers"] for e in c["env"]] + [len(k) for k, _v in rep["vault"]] +
+            [len(m["path"]) for c in rep["containers"] for m in c["mounts"]] + [12])
+    w = min(w, 38)
+    lines = [f"Configuration de {rep['kind']} {rep['name']} — namespace {ns} ({cluster})",
+             "Les valeurs des secrets ne sont jamais lues : seuls le nom du secret et la clé sont affichés."]
+    if rep.get("unread"):
+        lines.append(f"Liste des {' et des '.join(rep['unread'])} refusée par le cluster : leur présence n'est pas "
+                     "vérifiée.")
+    lines.append("")
+    probs = list(dict.fromkeys(rep["problems"]))
+    if probs:
+        lines.append(f"⚠ {len(probs)} problème{'s' if len(probs) > 1 else ''} (le pod ne démarrera pas tant qu'il "
+                     "manque un élément obligatoire) :")
+        lines += [f"⚠   {p}" for p in probs]
+        lines.append("")
+    lines.append(f"Compte de service : {rep['sa']}")
+    if rep["pull"]:
+        lines.append(f"Secrets de téléchargement d'image : {', '.join(rep['pull'])}")
+    if rep["vault"]:
+        lines += ["", "Vault"] + [f"  {k:<{w}}  {v}" for k, v in rep["vault"]]
+    for c in rep["containers"]:
+        lines += ["", f"Conteneur {'d’initialisation ' if c['init'] else ''}« {c['name']} » — {c['image']}"]
+        live = [e for e in c["env"] if not e["replaced"]]
+        lines.append(f"  Variables ({len(live)})" if c["env"] else "  Variables : aucune")
+
+        def short(src):
+            return src.replace(" (tout le ConfigMap)", " (envFrom)").replace(" (toutes ses clés)", " (envFrom)")
+        sw = min(max([len(short(e["source"])) for e in c["env"]] + [10]), 56)
+        for e in c["env"]:
+            mark = "⚠ " if e["problem"] else "  "
+            val = e["value"] if e["secret"] or str(e["value"]).startswith("(") else json.dumps(
+                _one_line(e["value"]), ensure_ascii=False)
+            if e["problem"]:
+                val = e["problem"]
+            tail = "   (remplacée plus bas)" if e["replaced"] else ""
+            lines.append(f"{mark}  {e['name']:<{w}}  {_clip(short(e['source']), sw):<{sw}}  {_clip(val, 70)}{tail}")
+        if c["mounts"]:
+            lines.append(f"  Fichiers montés ({len(c['mounts'])})")
+            for m in c["mounts"]:
+                mark = "⚠ " if m["problem"] else "  "
+                lines.append(f"{mark}  {m['path']:<{w}}  ← {m['problem'] or m['what']}")
+    return "\n".join(lines)
+
+
+def config_usage(kind, name, workloads):
+    """Qui utilise un ConfigMap, un Secret ou un volume persistant : [(type, nom, [comment])]."""
+    found = []
+    for o in workloads or []:
+        md = o.get("metadata") or {}
+        if o.get("kind") == "Job" and any(r.get("kind") == "CronJob" for r in md.get("ownerReferences") or []):
+            continue                                   # les jobs d'un CronJob : on cite le CronJob
+        _ann, spec = pod_template(o)
+        how = []
+        vols = {}
+        for v in spec.get("volumes") or []:
+            hit = (kind == "ConfigMap" and (v.get("configMap") or {}).get("name") == name) or \
+                  (kind == "Secret" and (v.get("secret") or {}).get("secretName") == name) or \
+                  (kind == "PersistentVolumeClaim" and (v.get("persistentVolumeClaim") or {}).get("claimName") == name)
+            for s in (v.get("projected") or {}).get("sources") or []:
+                hit = hit or (kind == "ConfigMap" and (s.get("configMap") or {}).get("name") == name) or \
+                    (kind == "Secret" and (s.get("secret") or {}).get("name") == name)
+            if hit:
+                vols[v.get("name")] = False
+        for c in (spec.get("initContainers") or []) + (spec.get("containers") or []):
+            cn = c.get("name", "")
+            keys = []
+            for e in c.get("env") or []:
+                vf = e.get("valueFrom") or {}
+                ref = vf.get("configMapKeyRef") if kind == "ConfigMap" else vf.get("secretKeyRef") \
+                    if kind == "Secret" else None
+                if ref and ref.get("name") == name:
+                    keys.append(f"{e.get('name', '')} ← {ref.get('key', '')}")
+            if keys:
+                how.append(f"conteneur {cn} : variable{'s' if len(keys) > 1 else ''} {', '.join(keys)}")
+            for src in c.get("envFrom") or []:
+                ref = src.get("configMapRef") if kind == "ConfigMap" else src.get("secretRef") \
+                    if kind == "Secret" else None
+                if ref and ref.get("name") == name:
+                    how.append(f"conteneur {cn} : toutes ses clés en variables"
+                               + (f" (préfixe {src['prefix']})" if src.get("prefix") else ""))
+            for m in c.get("volumeMounts") or []:
+                if m.get("name") in vols:
+                    vols[m["name"]] = True
+                    how.append(f"conteneur {cn} : monté dans {m.get('mountPath', '')}"
+                               + (f" (fichier {m['subPath']})" if m.get("subPath") else ""))
+        how += [f"volume « {v} » déclaré mais monté dans aucun conteneur" for v, used in vols.items() if not used]
+        if kind == "Secret" and name in [s.get("name") for s in spec.get("imagePullSecrets") or []]:
+            how.append("secret de téléchargement d'image")
+        if how:
+            found.append((o.get("kind", ""), md.get("name", ""), how))
+    return sorted(found)
+
+
+def usage_text(kind, name, found, ns, cluster):
+    label = {"ConfigMap": "le ConfigMap", "Secret": "le Secret",
+             "PersistentVolumeClaim": "le volume persistant"}.get(kind, kind)
+    lines = [f"Où est utilisé {label} « {name} » — namespace {ns} ({cluster})", ""]
+    if not found:
+        lines.append("Aucun déploiement, statefulset, daemonset, deploymentconfig, cronjob ni job ne l'utilise dans "
+                     "ce namespace.")
+        lines.append("Il peut encore servir à un opérateur, à un outil extérieur ou à un pod lancé à la main.")
+        return "\n".join(lines)
+    for kd, nm, how in found:
+        lines.append(f"{kd} {nm}")
+        lines += [f"    · {h}" for h in how]
+    lines += ["", f"{len(found)} objet{'s' if len(found) > 1 else ''} l'utilise{'nt' if len(found) > 1 else ''}."]
+    return "\n".join(lines)
+
+
+# ================================================================== Comparer deux environnements
+COMPARE_KEYS = ["deployments", "statefulsets", "daemonsets", "deploymentconfigs", "cronjobs", "configmaps", "secrets",
+                "routes", "services", "hpa", "pvc", "resourcequotas"]
+ENV_WORDS = {"dev", "devel", "int", "inte", "integ", "rec", "recette", "qua", "qual", "qualif", "uat", "hom", "homol",
+             "homologation", "preprod", "pprod", "ppd", "pre", "hprod", "horsprod", "hors-prod", "prod", "prd", "prod1",
+             "stg", "staging", "test", "tst", "tests", "sandbox", "sbx", "demo", "perf"}
+_SKIP_CM = {"kube-root-ca.crt", "openshift-service-ca.crt", "config-service-cabundle", "config-trusted-cabundle"}
+_AUTO_SECRET = re.compile(r"^(builder|deployer|default|pipeline)-(dockercfg|token)-[a-z0-9]{5}$")
+_RES_LABEL = (("requests", "cpu", "demande CPU"), ("limits", "cpu", "limite CPU"),
+              ("requests", "memory", "demande mémoire"), ("limits", "memory", "limite mémoire"))
+
+
+def _env_key(name, ns):
+    """Nom d'objet sans le namespace ni les mots d'environnement (« api-rec » et « api-prd » → « api »)."""
+    s = name.replace(ns, " ") if ns else name
+    parts = [p for p in re.split(r"[-_.]", s.lower()) if p.strip() and p.strip() not in ENV_WORDS]
+    return "-".join(p.strip() for p in parts)
+
+
+def expected_text(value, ns):
+    """Valeur où le nom du namespace et les mots d'environnement sont remplacés : sert à reconnaître un écart
+    attendu (« https://api-rec.exemple » et « https://api-prd.exemple »)."""
+    s = str(value)
+    if ns:
+        s = s.replace(ns, "‹ns›")
+    return re.sub(r"(?<![a-z0-9])(" + "|".join(sorted(ENV_WORDS, key=len, reverse=True)) + r")(?![a-z0-9])",
+                  "‹env›", s, flags=re.I)
+
+
+def _qfmt(kind, v):
+    if v in (None, ""):
+        return "—"
+    try:
+        return _fmt_qty("cpu" if kind == "cpu" else "memory", _qty("cpu" if kind == "cpu" else "memory", v))
+    except (ValueError, TypeError):
+        return str(v)
+
+
+def env_fields(obj, configmaps, secrets, hpas):
+    """Ce qui compte pour comparer un objet entre deux environnements : {champ: valeur}."""
+    kind, sp = obj.get("kind", ""), obj.get("spec") or {}
+    name = (obj.get("metadata") or {}).get("name", "")
+    f = {}
+    if kind in ("Deployment", "StatefulSet", "DeploymentConfig", "DaemonSet", "CronJob", "Job"):
+        hpa = next((h for h in hpas or [] if ((h.get("spec") or {}).get("scaleTargetRef") or {}).get("name") == name
+                    and ((h.get("spec") or {}).get("scaleTargetRef") or {}).get("kind") == kind), None)
+        if hpa:
+            hs = hpa.get("spec") or {}
+            f["réplicas (mise à l'échelle auto)"] = f"{hs.get('minReplicas', 1)} à {hs.get('maxReplicas', '?')}"
+        elif kind in ("Deployment", "StatefulSet", "DeploymentConfig"):
+            f["réplicas"] = sp.get("replicas", 1)
+        if kind == "CronJob":
+            f["horaire"] = sp.get("schedule", "")
+            f["suspendu"] = "oui" if sp.get("suspend") else "non"
+        ann, ps = pod_template(obj)
+        f["compte de service"] = ps.get("serviceAccountName") or ps.get("serviceAccount") or "default"
+        for k, v in vault_config(ann, ps.get("containers") or []):
+            f[f"Vault : {k}"] = v
+        vols = {v.get("name"): v for v in ps.get("volumes") or []}
+        for c in (ps.get("initContainers") or []) + (ps.get("containers") or []):
+            cn = c.get("name", "")
+            img = c.get("image", "")
+            f[f"{cn} : version"] = image_version(img)
+            f[f"{cn} : image"] = img.split("@")[0].rsplit(":", 1)[0] if ":" in img.rsplit("/", 1)[-1] else \
+                img.split("@")[0]
+            res = c.get("resources") or {}
+            for part, r, label in _RES_LABEL:
+                f[f"{cn} : {label}"] = _qfmt(r, (res.get(part) or {}).get(r))
+            for probe, label in (("readinessProbe", "sonde de disponibilité"), ("livenessProbe", "sonde de vie"),
+                                 ("startupProbe", "sonde de démarrage")):
+                f[f"{cn} : {label}"] = "oui" if c.get(probe) else "non"
+            whole = []
+            for e in container_env(c, configmaps, secrets):
+                if e["replaced"]:
+                    continue
+                src = e["source"]
+                if src.endswith(("(tout le ConfigMap)", "(toutes ses clés)")):
+                    whole.append(src.split(" (")[0])   # les valeurs se comparent dans le ConfigMap lui-même
+                    continue
+                f[f"{cn} : variable {e['name']}"] = src if e["secret"] or src.startswith("ConfigMap ") else e["value"]
+            if whole:
+                f[f"{cn} : variables de"] = ", ".join(sorted(set(whole)))
+            for m in c.get("volumeMounts") or []:
+                text, _p = _volume_text(vols.get(m.get("name"), {"name": m.get("name")}), configmaps, secrets)
+                f[f"{cn} : fichiers {m.get('mountPath', '')}"] = re.sub(r" \(.*\)$", "", text)
+    elif kind == "ConfigMap":
+        for k, v in (obj.get("data") or {}).items():
+            f[f"clé {k}"] = v
+        for k, v in (obj.get("binaryData") or {}).items():
+            f[f"clé {k}"] = f"<binaire, {len(v)} caractères>"
+    elif kind == "Secret":
+        f["type"] = obj.get("type", "")
+        f["nombre de clés"] = obj.get("_keys", len(obj.get("data") or {}))
+    elif kind == "Route":
+        tls = sp.get("tls") or {}
+        f["hôte"] = sp.get("host", "")
+        f["chemin"] = sp.get("path", "/") or "/"
+        f["service cible"] = (sp.get("to") or {}).get("name", "")
+        f["TLS"] = tls.get("termination", "aucun")
+        f["certificat dans la route"] = "oui" if tls.get("certificate") else "non"
+    elif kind == "Service":
+        f["type"] = sp.get("type", "ClusterIP")
+        f["ports"] = ", ".join(f"{p.get('port')}→{p.get('targetPort', p.get('port'))}" for p in sp.get("ports") or [])
+    elif kind == "PersistentVolumeClaim":
+        f["taille"] = ((sp.get("resources") or {}).get("requests") or {}).get("storage", "")
+        f["classe de stockage"] = sp.get("storageClassName", "")
+        f["accès"] = ", ".join(sp.get("accessModes") or [])
+    elif kind == "ResourceQuota":
+        for k, v in sorted((sp.get("hard") or {}).items()):
+            f[f"commandé : {QUOTA_LABEL.get(k, k)}"] = v
+    return f
+
+
+def env_objects(lists):
+    """{(type, nom): objet} des objets à comparer d'un namespace (sans les objets créés par la plateforme)."""
+    out = {}
+    for key in COMPARE_KEYS:
+        if key == "hpa":
+            continue
+        for o in lists.get(key) or []:
+            md = o.get("metadata") or {}
+            name = md.get("name", "")
+            kind = o.get("kind") or (CATALOG_BY_KEY.get(key) or {}).get("kind", key)
+            if kind == "ConfigMap" and name in _SKIP_CM:
+                continue
+            if kind == "Secret" and (name.startswith("sh.helm.release.") or _AUTO_SECRET.match(name)
+                                     or o.get("type") == "kubernetes.io/service-account-token"):
+                continue
+            out[(kind, name)] = o
+    return out
+
+
+def _pair(a_objs, b_objs, ns_a, ns_b):
+    """Met en face les objets des deux côtés : même nom, sinon même nom sans les mots d'environnement."""
+    pairs, left_a, left_b = [], dict(a_objs), dict(b_objs)
+    for k in sorted(set(left_a) & set(left_b)):
+        pairs.append((k, k))
+        left_a.pop(k)
+        left_b.pop(k)
+    by_key = {}
+    for kind, name in left_b:
+        by_key.setdefault((kind, _env_key(name, ns_b)), []).append((kind, name))
+    for kind, name in sorted(left_a):
+        cands = by_key.get((kind, _env_key(name, ns_a)), [])
+        if len(cands) == 1 and cands[0] in left_b:
+            pairs.append(((kind, name), cands[0]))
+            left_a.pop((kind, name))
+            left_b.pop(cands[0])
+    return pairs, sorted(left_a), sorted(left_b)
+
+
+def _line_diff(a, b, limit=4):
+    """Lignes qui diffèrent entre deux textes de plusieurs lignes : [(« A » | « B », ligne)]."""
+    import difflib
+    out = []
+    for ln in difflib.unified_diff(str(a).splitlines(), str(b).splitlines(), lineterm="", n=0):
+        if ln.startswith(("---", "+++", "@@")):
+            continue
+        out.append(("A" if ln.startswith("-") else "B", ln[1:]))
+    return out[:limit * 2], max(0, len(out) - limit * 2)
+
+
+def compare_envs(lists_a, lists_b, ns_a, ns_b, hide_expected=True):
+    """Écarts de configuration entre deux namespaces. → dict : only_a, only_b, changed [(titre, [(champ, a, b)])],
+    same (nombre d'objets identiques), hidden (écarts attendus masqués)."""
+    def fields(lists, objs):
+        cms, secs, hpas = lists.get("configmaps"), lists.get("secrets"), lists.get("hpa") or []
+        return {k: env_fields(o, cms, secs, hpas) for k, o in objs.items()}
+    oa, ob = env_objects(lists_a), env_objects(lists_b)
+    fa, fb = fields(lists_a, oa), fields(lists_b, ob)
+    pairs, only_a, only_b = _pair(oa, ob, ns_a, ns_b)
+    changed, same, hidden = [], 0, 0
+    for ka, kb in pairs:
+        da, db = fa[ka], fb[kb]
+        rows = []
+        for field in sorted(set(da) | set(db), key=lambda x: (x.split(" : ")[0] if " : " in x else "", x)):
+            va, vb = da.get(field, "(absent)"), db.get(field, "(absent)")
+            if va == vb:
+                continue
+            if hide_expected and expected_text(va, ns_a) == expected_text(vb, ns_b):
+                hidden += 1
+                continue
+            rows.append((field, va, vb))
+        title = f"{ka[0]} {ka[1]}" + (f"  ↔  {kb[1]}" if ka[1] != kb[1] else "")
+        if rows:
+            changed.append((title, rows))
+        else:
+            same += 1
+    return {"only_a": only_a, "only_b": only_b, "changed": changed, "same": same, "hidden": hidden}
+
+
+def compare_envs_text(res, side_a, side_b, hide_expected=True):
+    """side_* : (libellé court, namespace, cluster)."""
+    la, lb = side_a[0], side_b[0]
+    lines = ["Comparaison de deux environnements",
+             f"  A : {la} — namespace {side_a[1]} ({side_a[2]})",
+             f"  B : {lb} — namespace {side_b[1]} ({side_b[2]})",
+             "Seules les différences sont affichées. Les valeurs des secrets ne sont jamais lues : seuls leur "
+             "présence, leur type et leur nombre de clés sont comparés."]
+    if hide_expected:
+        lines.append(f"{res['hidden']} écart{'s' if res['hidden'] > 1 else ''} attendu{'s' if res['hidden'] > 1 else ''}"
+                     " masqué" + ("s" if res["hidden"] > 1 else "") + " (nom du namespace ou de l'environnement "
+                     "dans la valeur).")
+    n = len(res["changed"]) + len(res["only_a"]) + len(res["only_b"])
+    lines += ["", f"Résumé : {len(res['changed'])} objet{'s' if len(res['changed']) > 1 else ''} différent"
+                  f"{'s' if len(res['changed']) > 1 else ''} · {len(res['only_a'])} seulement dans A · "
+                  f"{len(res['only_b'])} seulement dans B · {res['same']} identique{'s' if res['same'] > 1 else ''}"]
+    if not n:
+        lines += ["", "Aucune différence de configuration."]
+        return "\n".join(lines)
+    for key, label in (("only_a", f"Seulement dans A ({la})"), ("only_b", f"Seulement dans B ({lb})")):
+        if res[key]:
+            lines += ["", label] + [f"  {k} {nm}" for k, nm in res[key]]
+    wf, wv = 40, 30
+    for title, rows in res["changed"]:
+        lines += ["", f"{title:<{wf + 2}}{_clip('A · ' + la, wv):<{wv + 2}}{_clip('B · ' + lb, wv)}"]
+        for field, va, vb in rows:
+            if "\n" in str(va).strip() or "\n" in str(vb).strip():
+                diff, more = _line_diff(va, vb)
+                lines.append(f"  {_clip(field, wf):<{wf}}lignes différentes :")
+                lines += [f"  {'':<{wf}}{side} │ {_clip(t, 90)}" for side, t in diff]
+                if more:
+                    lines.append(f"  {'':<{wf}}… et {more} autre{'s' if more > 1 else ''}")
+                continue
+            lines.append(f"  {_clip(field, wf):<{wf}}{_clip(_one_line(va, wv), wv):<{wv + 2}}{_clip(_one_line(vb, 60), 60)}")
+    return "\n".join(lines)
+
+
 def helm_releases(secrets: list) -> list:
     """Décode les releases Helm 3 (secrets type helm.sh/release.v1). Une entrée par release (dernière révision)."""
     revs = []
@@ -2994,7 +3548,7 @@ def to_yaml(obj, indent=0) -> str:
 
 
 def clean_for_display(obj, keep_managed=False):
-    o = json.loads(json.dumps(obj))
+    o = json.loads(json.dumps(mask_route_key(obj)))
     md = o.get('metadata', {})
     if not keep_managed:
         md.pop('managedFields', None)
@@ -3135,6 +3689,29 @@ def _ts(minutes_ago):
 
 def _h(s, n=5):
     return hashlib.md5(s.encode()).hexdigest()[:n]
+
+
+def _der(tag, body):
+    n = len(body)
+    if n < 128:
+        head = bytes([n])
+    else:
+        lb = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        head = bytes([0x80 | len(lb)]) + lb
+    return bytes([tag]) + head + body
+
+
+def demo_cert(days, cn="demo"):
+    """Certificat de démonstration : structure X.509 minimale (non signée), qui expire dans « days » jours."""
+    def utc(d):
+        return _der(0x17, d.strftime("%y%m%d%H%M%SZ").encode())
+    alg = _der(0x30, _der(0x06, bytes([0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 1, 11])))
+    name = _der(0x30, _der(0x31, _der(0x30, _der(0x06, bytes([0x55, 4, 3])) + _der(0x0C, cn.encode()))))
+    tbs = _der(0x30, _der(0xA0, _der(0x02, b"\x02")) + _der(0x02, b"\x01") + alg + name +
+               _der(0x30, utc(_NOW - _dt.timedelta(days=90)) + utc(_NOW + _dt.timedelta(days=days))) + name)
+    b64 = base64.b64encode(_der(0x30, tbs + alg + _der(0x03, b"\x00"))).decode()
+    return ("-----BEGIN CERTIFICATE-----\n" + "\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) +
+            "\n-----END CERTIFICATE-----\n")
 
 
 DEMO_CLUSTERS = [
@@ -3280,12 +3857,35 @@ class DemoKube:
                     st = 'OOMKilled'
                 pods_status.append(st)
             ready = sum(1 for s in pods_status if s in ('Running', 'OOMKilled'))
-            tpl = {'metadata': {'labels': labels},
+            rec = self.cluster['id'] == 'c0demo3rec'
+            if rec and name == 'api':                  # la recette a déjà la version suivante
+                image = image.rsplit(':', 1)[0] + ':3.3.0-rc1'
+            env = []
+            if name in ('api', 'paiement') and not system:
+                env = [{'name': 'DB_USER', 'valueFrom': {'secretKeyRef': {'name': f'{ns}-db-credentials',
+                                                                          'key': 'username'}}},
+                       {'name': 'DB_PASSWORD', 'valueFrom': {'secretKeyRef': {'name': f'{ns}-db-credentials',
+                                                                              'key': 'password'}}},
+                       {'name': 'POD_NAME', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.name'}}},
+                       {'name': 'DB_URL', 'value': f'jdbc:postgresql://db-{ns}.{"rec" if rec else "prod"}.demo:5432/app'}]
+            if name == 'panier':
+                env = [{'name': 'NOUVEAU_PANIER', 'valueFrom': {'configMapKeyRef': {
+                    'name': 'panier-config', 'key': 'FEATURE_PANIER_V2', 'optional': True}}}]
+            mounts = [{'name': 'config', 'mountPath': '/etc/app', 'readOnly': True}] + \
+                ([{'name': 'tls', 'mountPath': '/etc/tls', 'readOnly': True}] if port == 8443 else [])
+            tpl_ann = {}
+            if name == 'paiement':
+                tpl_ann = {'vault.hashicorp.com/agent-inject': 'true', 'vault.hashicorp.com/role': 'paiement',
+                           'vault.hashicorp.com/agent-inject-secret-db': 'secret/data/paiement/db',
+                           'vault.hashicorp.com/agent-inject-secret-cle-api': 'secret/data/paiement/cle-api',
+                           'vault.hashicorp.com/agent-inject-template-cle-api': '{{ with secret "secret/data/paiement/cle-api" }}…'}
+            tpl = {'metadata': {'labels': labels, **({'annotations': tpl_ann} if tpl_ann else {})},
                    'spec': {'containers': [{'name': name, 'image': image, 'ports': [{'containerPort': port}],
                                             'resources': {'requests': {'cpu': f'{rng.choice([50, 100, 250, 500])}m',
                                                                        'memory': f'{rng.choice([128, 256, 512, 1024])}Mi'},
                                                           'limits': {'cpu': '1', 'memory': '1Gi'}},
-                                            'envFrom': [{'configMapRef': {'name': f'{name}-config'}}]},
+                                            'envFrom': [{'configMapRef': {'name': f'{name}-config'}}],
+                                            **({'env': env} if env else {}), 'volumeMounts': mounts},
                                            ] + ([{'name': 'log-shipper', 'image': 'fluent/fluent-bit:2.2', 'resources': {}}]
                                                 if name in ('api', 'paiement') else []),
                             'volumes': [{'name': 'config', 'configMap': {'name': f'{name}-config'}}] +
@@ -3316,8 +3916,11 @@ class DemoKube:
                                                             'targetPort': port, 'protocol': 'TCP'}]}})
             self._add('configmaps', ns, {'kind': 'ConfigMap', 'apiVersion': 'v1',
                                          'metadata': self._meta(f'{name}-config', ns, labels=labels),
-                                         'data': {'LOG_LEVEL': 'INFO', 'TZ': 'Europe/Paris',
-                                                  'application.yaml': f'server:\n  port: {port}\nfeatures:\n  cache: true\n'}})
+                                         'data': dict({'LOG_LEVEL': 'DEBUG' if rec else 'INFO', 'TZ': 'Europe/Paris',
+                                                       'application.yaml': f'server:\n  port: {port}\nfeatures:\n'
+                                                                           f'  cache: {"false" if rec else "true"}\n'},
+                                                      **({'FEATURE_PANIER_V2': 'true'} if rec and name == 'panier'
+                                                         else {}))})
             if port == 8443:
                 self._add('secrets', ns, {'kind': 'Secret', 'apiVersion': 'v1', 'type': 'kubernetes.io/tls',
                                           'metadata': self._meta(f'{name}-tls', ns),
@@ -3328,7 +3931,13 @@ class DemoKube:
                     self._add('routes', ns, {'kind': 'Route', 'apiVersion': 'route.openshift.io/v1',
                                              'metadata': self._meta(name, ns, labels=labels),
                                              'spec': {'host': host, 'path': '/', 'to': {'kind': 'Service', 'name': name},
-                                                      'tls': {'termination': 'edge'}}})
+                                                      'tls': dict({'termination': 'edge'}, **(
+                                                          {'certificate': demo_cert({('front', False): 210,
+                                                                                     ('front', True): 21,
+                                                                                     ('api', False): 45,
+                                                                                     ('api', True): 300}[(name, rec)],
+                                                                                    host)}
+                                                          if name in ('front', 'api') else {}))}})
                 else:
                     self._add('ingresses', ns, {'kind': 'Ingress', 'apiVersion': 'networking.k8s.io/v1',
                                                 'metadata': self._meta(name, ns, labels=labels),
@@ -3682,7 +4291,7 @@ class DemoKube:
 from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize,  # noqa: E402
                             Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase,  # noqa: E402
-                           QFontMetricsF, QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
+                           QFontMetricsF, QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette,
                            QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # noqa: E402
                                QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
@@ -3691,6 +4300,57 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # no
                                QPushButton, QScrollArea, QSplitter, QSplitterHandle,
                                QStackedWidget, QTabBar, QTabWidget, QTextEdit, QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
+
+
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
 
 
 # ======================================================================================
@@ -4223,6 +4883,9 @@ SHAPES = {
     "history": [("c", 8, 8, 7.2, "#6b69d6"), ("o", 8, 8, 5.2, 0.9, _W), ("r", 7.4, 4, 8.6, 8.6, _W),
                 ("r", 7.4, 7.4, 11.5, 8.6, _W)],
     "review": [("r", 1, 1, 15, 15, "#0f7b0f"), ("p", [(3.5, 8.5), (5, 7), (7, 9), (11.5, 4.5), (13, 6), (7, 12)], _W)],
+    "compare": [("r", 1, 2, 7.4, 14, "#2b88d8"), ("r", 2, 3, 6.4, 13, _W), ("r", 8.6, 2, 15, 14, "#ca5010"),
+                ("r", 9.6, 3, 14, 13, _W), ("r", 3, 5, 5.4, 6, "#2b88d8"), ("r", 3, 8, 5.4, 9, "#2b88d8"),
+                ("r", 10.6, 5, 13, 6, "#ca5010"), ("r", 10.6, 10, 13, 11, "#ca5010")],
     # liens d'un dossier : une icône par type d'outil (dessins maison, pas les logos des marques)
     "lk_gitlabci": [("l", [(3, 8), (13, 8)], 1.2, "#8a8886"), ("c", 3, 8, 2.6, "#108548"), ("c", 8, 8, 2.6, "#108548"),
                     ("c", 13, 8, 2.6, _W), ("o", 13, 8, 2.1, 1.1, "#1f75cb"), ("c", 13, 8, 0.9, "#1f75cb")],
@@ -6014,6 +6677,47 @@ class TextTab(QWidget):
         self.app.flash(f"{len(sels)} occurrence(s) de « {q} »" if q else "")
 
 
+class ReportHighlighter(QSyntaxHighlighter):
+    """Rapports en texte (configuration, utilisation, comparaison) : titres en gras, problèmes en rouge."""
+
+    def __init__(self, doc):
+        super().__init__(doc)
+        self.title = QTextCharFormat()
+        self.title.setFontWeight(QFont.Weight.Bold)
+        self.warn = QTextCharFormat()
+        self.warn.setForeground(QColor("#C42B1C"))
+        self.side_a = QTextCharFormat()
+        self.side_a.setForeground(QColor("#2B88D8"))
+        self.side_b = QTextCharFormat()
+        self.side_b.setForeground(QColor("#CA5010"))
+
+    _HEAD = re.compile(r"^(Vault$|Conteneur |Seulement dans |Résumé |(" + "|".join(sorted(
+        {r["kind"] for r in CATALOG}, key=len, reverse=True)) + r") \S)")
+
+    def highlightBlock(self, line):
+        if line.startswith("⚠"):
+            self.setFormat(0, len(line), self.warn)
+        elif self.currentBlock().blockNumber() == 0 or self._HEAD.match(line):
+            self.setFormat(0, len(line), self.title)
+        else:
+            m = re.search(r"\s(A|B) │ ", line)
+            if m:
+                self.setFormat(m.start(1), len(line) - m.start(1), self.side_a if m.group(1) == "A" else self.side_b)
+
+
+class ReportTab(TextTab):
+    """Rapport en texte, copiable et enregistrable ; refresh() le recalcule sans rien redemander au cluster."""
+
+    def __init__(self, app, text, filename, render=None):
+        super().__init__(app, text, filename, yaml_highlight=False)
+        self.highlighter = ReportHighlighter(self.text.document())
+        self.render = render
+
+    def refresh(self):
+        if self.render:
+            self.set_text(self.render())
+
+
 class YamlTab(TextTab):
     def __init__(self, app, kube, res, ns, name, obj=None):
         super().__init__(app, filename=f"{name}.yaml")
@@ -6783,7 +7487,7 @@ class PaaSWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(Icons.get("kubernetes"))
+        self.setWindowIcon(icone_outil("paas"))
         self.account_meta = {a["name"]: a for a in config.accounts}
         self.accounts = {}       # nom -> IbmAccount | DemoAccount (seulement quand la clé est connue)
         self.clusters = {}       # (compte, id) -> cluster
@@ -8790,6 +9494,14 @@ class PaaSWindow(QMainWindow):
             f = a.font()
             f.setBold(True)
             a.setFont(f)
+        pair = [r for r in sel if (r.get("loc") or {}).get("ns")] if self.loc["view"] == "folder" else []
+        if len(pair) == 2 and len(sel) == 2:
+            m.addAction(Icons.get("compare"), "Comparer ces deux environnements",
+                        lambda: self.compare_locs((pair[0]["loc"], self._side_label(pair[0])),
+                                                  (pair[1]["loc"], self._side_label(pair[1]))))
+        elif self.loc["view"] == "folder" and sel:
+            a = m.addAction(Icons.get("compare"), "Comparer : sélectionne deux namespaces (⌘+clic)")
+            a.setEnabled(False)
         if objs:
             kinds = {r["res"]["kind"] for r in objs}
             one = len(objs) == 1
@@ -8805,6 +9517,11 @@ class PaaSWindow(QMainWindow):
             elif one and kinds & {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "DeploymentConfig", "Job"}:
                 m.addAction(Glyphs.get("logs"), f"Logs de tous les pods ({MergedLogsTab.MAX_PODS} au plus)",
                             lambda: self.open_merged_logs(objs[0]["obj"]))
+            if one and kinds <= CONFIG_KINDS:
+                m.addAction(Icons.get("config"), "Configuration (variables, fichiers, Vault)",
+                            lambda: self.open_config(objs[0]["obj"]))
+            if one and kinds <= USAGE_KINDS:
+                m.addAction(Icons.get("topology"), "Où est-ce utilisé ?", lambda: self.open_usage(objs[0]["obj"]))
             if one:
                 m.addAction(self.act_yaml)
             m.addSeparator()
@@ -8893,6 +9610,8 @@ class PaaSWindow(QMainWindow):
             down = m.addAction(Glyphs.get("chevdown"), "Descendre\t⌥↓", lambda: self.move_favorite_order(i, 1))
             down.setEnabled(sib.index(i) < len(sib) - 1)
             m.addAction(Glyphs.get("star"), "Retirer des favoris", lambda: self.remove_favorite(i))
+            if fav.get("ns"):
+                self._compare_menu(m, self._fav_loc(fav), self._fav_side(fav), skip=i, folder=fav.get("folder", ""))
         elif loc and loc.get("cid") and kind in ("N", "V", "C"):
             in_fav = self._fav_index(self._fav_key(loc)) is not None
             m.addAction(Glyphs.get("starfill" if in_fav else "star"),
@@ -8900,6 +9619,8 @@ class PaaSWindow(QMainWindow):
             if kind == "N":
                 self._folder_menu(m, lambda n: self.add_to_folder(loc, n) if n else None, None,
                                   lambda: self.new_folder(loc=loc))
+                self._compare_menu(m, {"view": "overview", "acc": loc["acc"], "cid": loc["cid"], "ns": loc["ns"]},
+                                   self.env_for(loc["acc"], loc["cid"], loc["ns"]) or loc["ns"])
         if loc and loc.get("cid") and kind in ("N", "V", "C", "FAV"):
             m.addAction(Glyphs.get("external"), "Ouvrir dans la console OpenShift",
                         lambda: (self.navigate(loc) if self.loc != loc else None, self.open_console()))
@@ -9027,6 +9748,141 @@ class PaaSWindow(QMainWindow):
             self._add_tab(tab, f"Logs · {name[:28]} ({min(len(pods), MergedLogsTab.MAX_PODS)} pods)", "logs")
         self.bg(lambda: kube.list(CATALOG_BY_KEY["pods"], ns, selector), ok,
                 lambda e: self.flash(f"Pods illisibles : {e}", 8000))
+
+    # ------------------------------------------------------------------ configuration, utilisation, comparaison
+    def _cluster_name(self, loc):
+        return self.clusters.get((loc.get("acc"), loc.get("cid")), {}).get("name") or loc.get("acc", "")
+
+    def _report_tab(self, text, filename, title, icon, render=None):
+        tab = ReportTab(self, text, filename, render)
+        self._add_tab(tab, title, icon)
+        return tab
+
+    def open_config(self, obj):
+        """Variables (avec leur origine), fichiers montés et Vault d'un objet qui lance des pods. Lit les ConfigMaps
+        et la liste des secrets sans valeurs : 2 requêtes au plus, souvent 0 (cache)."""
+        kube, loc = self._kube(), dict(self.loc)
+        if kube is None:
+            return
+        ns = obj["metadata"].get("namespace") or loc.get("ns")
+        name = obj["metadata"]["name"]
+
+        def fetch():
+            failed = set()
+            lists = self._parallel_lists(kube, ["configmaps", "secrets"], ns, failed)
+            return config_report(obj, None if "configmaps" in failed else lists["configmaps"],
+                                 None if "secrets" in failed else lists["secrets"])
+
+        def ok(rep):
+            self._report_tab(config_text(rep, ns, self._cluster_name(loc)), f"configuration-{name}.txt",
+                             f"Configuration · {name[:28]}", "config")
+            n = len(set(rep["problems"]))
+            if n:
+                self.flash(f"{n} élément{'s' if n > 1 else ''} manquant{'s' if n > 1 else ''} dans la configuration "
+                           f"de {name}.", 8000)
+        self.bg(fetch, ok, lambda e: self.flash(f"Configuration illisible : {e}", 8000))
+
+    def open_usage(self, obj):
+        """Qui utilise ce ConfigMap, ce Secret ou ce volume : les objets qui lancent des pods dans le namespace
+        (6 listes au plus, souvent en cache)."""
+        kube, loc = self._kube(), dict(self.loc)
+        if kube is None:
+            return
+        ns = obj["metadata"].get("namespace") or loc.get("ns")
+        kind, name = obj.get("kind", ""), obj["metadata"]["name"]
+        ocp = self.clusters.get((loc.get("acc"), loc.get("cid")), {}).get("type") == "openshift"
+        keys = [k for k in WORKLOAD_KEYS if ocp or k not in OPENSHIFT_ONLY]
+
+        def fetch():
+            lists = self._parallel_lists(kube, keys, ns)
+            return config_usage(kind, name, [o for k in keys for o in lists.get(k, [])])
+
+        def ok(found):
+            self._report_tab(usage_text(kind, name, found, ns, self._cluster_name(loc)), f"utilisation-{name}.txt",
+                             f"Utilisation · {name[:28]}", "topology")
+        self.bg(fetch, ok, lambda e: self.flash(f"Lecture impossible : {e}", 8000))
+
+    def _side_label(self, row):
+        """Libellé court d'un côté de la comparaison : l'environnement du favori, sinon son nom."""
+        env, label = row["values"][0], row["values"][1]
+        return env if env and env != "—" else label or (row.get("loc") or {}).get("ns", "")
+
+    def _fav_side(self, fav):
+        return fav.get("env") or fav.get("label") or fav.get("ns", "")
+
+    def _compare_menu(self, m, loc, label, skip=None, folder=""):
+        """Sous-menu « Comparer avec » : les favoris de namespace (ceux du même dossier d'abord)."""
+        favs = self.config.data.get("favorites", [])
+        others = [(i, f) for i, f in enumerate(favs) if i != skip and f.get("ns")
+                  and (f.get("acc"), f.get("cid"), f.get("ns")) != (loc.get("acc"), loc.get("cid"), loc.get("ns"))]
+        if not others:
+            return
+        sub = m.addMenu(Icons.get("compare"), "Comparer avec")
+        same = [x for x in others if folder and x[1].get("folder", "") == folder]
+        rest = [x for x in others if x not in same]
+        for group in (same, rest):
+            if group and sub.actions():
+                sub.addSeparator()
+            for i, f in group:
+                text = f"{f.get('label') or f['ns']}" + (f"  · {f['env']}" if f.get("env") else "")
+                sub.addAction(text, lambda f=f: self.compare_locs((loc, label), (self._fav_loc(f), self._fav_side(f))))
+        style_menu(sub)
+
+    def compare_locs(self, side_a, side_b):
+        """Compare la configuration de deux namespaces (même cluster ou deux clusters : un code par cluster si sa
+        session n'est pas ouverte). 12 listes au plus de chaque côté, passées au limiteur et au cache."""
+        (la, lab_a), (lb, lab_b) = side_a, side_b
+        if not la or not lb:
+            return
+        if lab_a == lab_b:
+            lab_a, lab_b = f"{lab_a} ({la['ns']})", f"{lab_b} ({lb['ns']})"
+
+        def fail(e):
+            self.flash(f"Comparaison impossible : {e}", 8000)
+        self._connect(la["acc"], la["cid"], lambda _k: self._connect(
+            lb["acc"], lb["cid"], lambda _k2: self._compare_go((la, lab_a), (lb, lab_b)), on_err=fail), on_err=fail)
+
+    def _compare_keys(self, loc):
+        ocp = self.clusters.get((loc["acc"], loc["cid"]), {}).get("type") == "openshift"
+        return [k for k in COMPARE_KEYS if ocp or k not in OPENSHIFT_ONLY]
+
+    def _compare_go(self, side_a, side_b):
+        (la, lab_a), (lb, lab_b) = side_a, side_b
+        ka, kb = self.kubes.get((la["acc"], la["cid"])), self.kubes.get((lb["acc"], lb["cid"]))
+        if ka is None or kb is None:
+            return
+
+        def fetch():
+            fa, fb = set(), set()
+            a = self._parallel_lists(ka, self._compare_keys(la), la["ns"], fa)
+            b = self._parallel_lists(kb, self._compare_keys(lb), lb["ns"], fb)
+            for k in fa | fb:                          # refusé d'un côté : on ne compare pas ce type
+                a.pop(k, None)
+                b.pop(k, None)
+            return a, b, sorted(fa | fb)
+
+        def ok(res):
+            a, b, failed = res
+            state = {"hide": True}
+            sides = ((lab_a, la["ns"], self._cluster_name(la)), (lab_b, lb["ns"], self._cluster_name(lb)))
+
+            def render():
+                txt = compare_envs_text(compare_envs(a, b, la["ns"], lb["ns"], state["hide"]), *sides,
+                                        hide_expected=state["hide"])
+                if failed:
+                    txt += "\n\nNon comparés (lecture refusée d'un côté) : " + ", ".join(
+                        CATALOG_BY_KEY[k]["label"] for k in failed)
+                return txt
+            tab = self._report_tab(render(), f"comparaison-{la['ns']}-{lb['ns']}.txt",
+                                   f"Comparer · {lab_a[:18]} ↔ {lab_b[:18]}", "compare", render)
+            cb = QCheckBox("Masquer les écarts attendus")
+            cb.setChecked(True)
+            cb.setToolTip("Écart attendu : la seule différence est le nom du namespace ou d'un environnement "
+                          "(« api-rec » / « api-prd »).")
+            cb.toggled.connect(lambda on: (state.update(hide=on), tab.refresh()))
+            tab.add_tool(cb)
+            tab.hide_expected = cb
+        self.bg(fetch, ok, lambda e: self.flash(f"Comparaison impossible : {e}", 8000))
 
     def action_yaml(self):
         objs = self._sel_objects()
@@ -9803,16 +10659,17 @@ class PaaSWindow(QMainWindow):
                 else "—"
             row = {"id": f"fav{i}", "loc": floc, "icon": "off", "level": "off", "kind_label": "Favori",
                    "values": [f.get("env") or "—", f.get("label", ""), f.get("ns", ""), cl.get("name", f.get("acc", "")),
-                              state, ""],
+                              state, "", ""],
                    "props": [("Connexion", f.get("acc", "")), ("Namespace", f.get("ns", "") or "—"),
                              ("Environnement", f.get("env") or "non indiqué")]}
             rows.append(row)
             if kube is not None and f.get("ns"):
-                todo.append((row, kube, f["ns"]))
+                todo.append((row, kube, f["ns"], cl.get("type") == "openshift"))
             elif f.get("acc") == DEMO_NAME and DEMO_NAME in self.accounts and f.get("ns"):
                 demo_pending.add((f["acc"], f["cid"]))     # démo : connexion sans code, on la fait tout de suite
-        self.listview.configure_columns([("Environnement", 110, "w"), ("Favori", 220, "w"), ("Namespace", 150, "w"),
-                                         ("Cluster", 170, "w"), ("État", 280, "w"), ("Versions déployées", 380, "w")])
+        self.listview.configure_columns([("Environnement", 110, "w"), ("Favori", 180, "w"), ("Namespace", 130, "w"),
+                                         ("Cluster", 140, "w"), ("État", 230, "w"), ("Certificats", 300, "w"),
+                                         ("Versions déployées", 380, "w")])
         self.listview.set_rows(rows, f"Le dossier « {folder['name']} » est vide : glisse un namespace ou un favori "
                                      "dessus, ou clic droit › Ranger dans le dossier.")
         self._show(self.listview)
@@ -9826,26 +10683,38 @@ class PaaSWindow(QMainWindow):
         relay.done.connect(lambda row, res: self._folder_row_done(seq, row, res), Qt.ConnectionType.QueuedConnection)
         lock = threading.Lock()
 
-        def worker():                                  # 2 requêtes par namespace connecté (pods, deployments)
+        def worker():                    # 3 requêtes par namespace connecté (pods, deployments, routes)
             while True:
                 with lock:
                     if not todo or seq != self._load_seq:
                         return
-                    row, kube, ns = todo.pop(0)
+                    row, kube, ns, ocp = todo.pop(0)
                 try:
                     res = quick_state(kube.list(CATALOG_BY_KEY["pods"], ns), kube.list(CATALOG_BY_KEY["deployments"], ns))
                 except KubeError as exc:
                     res = ("warn", f"illisible : {exc}", "")
-                relay.done.emit(row, res)
+                certs = ("ok", "—", [])                # les certificats ne sont lisibles que dans les routes OpenShift
+                if ocp:
+                    try:
+                        certs = certs_state(kube.list(CATALOG_BY_KEY["routes"], ns))
+                    except KubeError as exc:
+                        certs = ("warn", f"illisibles : {_clip(str(exc), 60)}", [])
+                relay.done.emit(row, res + (certs,))
         for _ in range(min(2, len(todo))):
             threading.Thread(target=worker, daemon=True).start()
 
     def _folder_row_done(self, seq, row, res):
         if seq != self._load_seq:
             return
-        level, text, versions = res
-        row["values"][4], row["values"][5] = text, versions
-        row["level"] = row["icon"] = level
+        level, text, versions = res[:3]
+        clevel, ctext, cdetails = res[3] if len(res) > 3 else ("ok", "—", [])
+        if clevel != "ok" and not ctext.startswith("illisible"):   # la couleur de la ligne s'explique sans défiler
+            text = ("" if text == "OK" else text + " · ") + "certificat " + \
+                ("expiré" if clevel == "err" else "à renouveler")
+        row["values"][4], row["values"][5], row["values"][6] = text, ctext, versions
+        order = ("ok", "warn", "err")
+        row["level"] = row["icon"] = max(level, clevel, key=lambda x: order.index(x) if x in order else 0)
+        row["props"] = [p for p in row["props"] if p[0] != "Certificat"] + [("Certificat", d) for d in cdetails]
         self.listview.update_row(row)
 
     # ------------------------------------------------------------------ recherche dans l'arbre
@@ -9938,10 +10807,8 @@ class PaaSWindow(QMainWindow):
         QMessageBox.information(self, "Verrou réseau", text)
 
     def about(self):
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
         QMessageBox.about(self, f"À propos de {APP_NAME}",
-                          f"<b>{APP_NAME} {VERSION}</b> du {VERSION_DATE}<br>{etat}<br><br>"
+                          f"<b>{APP_NAME} {VERSION}</b> du {VERSION_DATE}<br><br>"
                           "Explorateur de clusters IBM Cloud Kubernetes Service et Red Hat OpenShift on IBM Cloud, "
                           "d'après le PaaSExplorer d'origine.<br><br>"
                           f"{version_details()}<br>"
@@ -9986,10 +10853,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     os.environ.setdefault("QT_MAC_WANTS_LAYER", "1")
@@ -10006,13 +10870,12 @@ def main():
     app.setApplicationVersion(VERSION)
     app.setOrganizationName(ORG_NAME)
     apply_theme(app)
-    app.setWindowIcon(Icons.get("kubernetes"))
+    app.setWindowIcon(icone_outil("paas"))
     win = PaaSWindow(config)
     win.show()
     problems = controle_reseau()
     if problems:
         QMessageBox.critical(win, APP_NAME, "Le verrou a détecté un module interdit :\n" + "\n".join(problems))
-    QTimer.singleShot(500, avertir_si_abime)
     return app.exec()
 
 

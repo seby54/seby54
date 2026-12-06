@@ -35,8 +35,8 @@ from functools import lru_cache
 
 APP_NAME = "Terminal Pro"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.5"          # à augmenter à chaque modification
-VERSION_DATE = "26/11/2026"
+VERSION = "1.7"          # à augmenter à chaque modification
+VERSION_DATE = "06/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -51,82 +51,6 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "7afbec98083497f9"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "5886:fb2d0896,ebd4df67,6fe1e671,2c6edb0e,ca3a5989,ce384413,661b26a9,dded1fa4,e544d794,aae2f5a9,d522b676,395ba65d,8ab900ba,3c554dbf,453c71ef,40479c38,eb5f144d,b2735806,38eff1ba,867318b3,aba67b7e,80d06bbd,03365c9f,3fa10d8f"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
-
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    import re as _re
-    import unicodedata
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = _re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=_re.M)
-    return _re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=_re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    import hashlib
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    import hashlib
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 
 def explorer_script():
@@ -2120,7 +2044,7 @@ def import_vscode(config, store):
 from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize,  # noqa: E402
                             QSocketNotifier, Qt, QTimer, Signal)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QFontMetricsF,  # noqa: E402
-                           QGuiApplication, QIcon, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
+                           QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPainterPath, QPalette, QPen,
                            QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox,  # noqa: E402
                                QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
@@ -2129,6 +2053,57 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QRadioButton, QScrollArea, QScrollBar, QSpinBox, QSplitter,
                                QStackedWidget, QTabBar, QTabWidget, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
+
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
+
 
 # ---- interface sombre façon Windows Terminal --------------------------------------------
 
@@ -2248,22 +2223,6 @@ def _(p, c):
     p.drawRoundedRect(QRectF(1.5, 2.5, 13, 11), 2, 2)
     p.drawPolyline(QPolygonF([QPointF(4.5, 6), QPointF(7, 8), QPointF(4.5, 10)]))
     p.drawLine(QPointF(8.5, 10.5), QPointF(11.5, 10.5))
-
-
-@_glyph("app")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#1B1B1B"))
-    p.drawRoundedRect(QRectF(0.8, 1.6, 14.4, 12.8), 2.6, 2.6)
-    p.setBrush(QColor("#2E2E2E"))
-    p.drawRoundedRect(QRectF(0.8, 1.6, 14.4, 3.4), 2.6, 2.6)
-    p.drawRect(QRectF(0.8, 3.6, 14.4, 1.4))
-    p.setBrush(QColor("#4CC2FF"))
-    p.drawEllipse(QPointF(3, 3.3), 0.7, 0.7)
-    _pen(p, "#4CC2FF", 1.5)
-    p.drawPolyline(QPolygonF([QPointF(3.6, 7.2), QPointF(6.2, 9.4), QPointF(3.6, 11.6)]))
-    _pen(p, "#FFFFFF", 1.5)
-    p.drawLine(QPointF(7.6, 11.8), QPointF(11.8, 11.8))
 
 
 @_glyph("ssh")
@@ -5269,7 +5228,7 @@ class MainWindow(QMainWindow):
     def __init__(self, cwd=None):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(glyph_icon("app"))
+        self.setWindowIcon(icone_outil("terminal"))
         self.config = Config()
         self.store = SshStore(self.config.data["ssh"])
         self.profiles = detect_profiles()
@@ -5838,10 +5797,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
@@ -5872,13 +5828,12 @@ def main():
         pal.setColor(role, QColor(col))
     app.setPalette(pal)
     app.setStyleSheet(app_css())
-    app.setWindowIcon(glyph_icon("app"))
+    app.setWindowIcon(icone_outil("terminal"))
     win = MainWindow(cwd)
     win.show()
     problems = controle_reseau()
     if problems:
         QMessageBox.critical(win, APP_NAME, "Le verrou a détecté un module interdit :\n" + "\n".join(problems))
-    QTimer.singleShot(500, avertir_si_abime)
     return app.exec()
 
 

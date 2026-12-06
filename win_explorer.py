@@ -7,12 +7,16 @@ Lancement :   python win_explorer.py [dossier]
 Dépendance :  PySide6   (python -m pip install PySide6)
 
 Pas de réseau, pas d'admin, rien d'installé dans le système : c'est un script.
+(« Se connecter à un serveur » demande à macOS de monter le partage : c'est macOS qui se connecte,
+et qui demande lui-même l'identifiant et le mot de passe.)
 Les icônes sont dessinées par le programme (aucune image de Microsoft).
 
 Sécurité (vérifié) :
   - aucun accès réseau : seuls QtCore, QtGui et QtWidgets sont chargés, jamais QtNetwork ;
-  - aucune donnée envoyée nulle part ; seuls réglages enregistrés : taille de fenêtre,
-    dernier dossier, dossiers épinglés, mode d'affichage (registre Windows / préférences Mac) ;
+  - aucune donnée envoyée nulle part ; seuls réglages enregistrés : taille de fenêtre, onglets ouverts,
+    dossiers épinglés, mode d'affichage, adresses des serveurs récents (jamais de mot de passe)
+    (registre Windows / préférences Mac) ;
+  - le volet de visualisation n'affiche jamais une clé privée ;
   - les commandes système sont lancées par leur chemin complet, sans passer par un shell ;
   - les archives ZIP piégées (« zip-slip ») sont détectées à l'extraction.
 
@@ -26,6 +30,8 @@ Raccourcis (Cmd et Ctrl marchent tous les deux) :
   Ctrl+L, Alt+D, F4   barre d'adresse             Ctrl+F, F3        rechercher (Entrée = sous-dossiers)
   Ctrl+Maj+1…6        changer d'affichage         Ctrl+molette      zoom des icônes
   F5                  actualiser                  Alt+Entrée        propriétés
+  Ctrl+Z / Ctrl+Y     annuler / rétablir          Alt+P (⌥P)        volet de visualisation
+  Ctrl+K              se connecter à un serveur   Ctrl+Alt+Y        aperçu (Quick Look)
 Sur un clavier Mac, la touche Suppr s'obtient avec fn+⌫.
 """
 
@@ -39,6 +45,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -54,7 +61,7 @@ try:
                                 QSortFilterProxyModel, QStandardPaths, QStorageInfo, QTimer,
                                 QUrl, Qt, Signal, Slot)
     from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QDrag,
-                               QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader,
+                               QFontDatabase, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader,
                                QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette,
                                QPen, QPixmap, QPolygonF)
     try:
@@ -65,7 +72,7 @@ try:
                                    QDialogButtonBox, QFileDialog, QFileIconProvider,
                                    QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel,
                                    QLineEdit, QListView, QListWidget, QListWidgetItem,
-                                   QMainWindow, QMenu, QMessageBox, QProgressDialog,
+                                   QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressDialog,
                                    QPushButton, QSplitter, QStackedLayout, QStackedWidget,
                                    QStyle, QStyledItemDelegate, QTabBar, QToolButton,
                                    QTreeView, QTreeWidget, QTreeWidgetItem,
@@ -84,8 +91,8 @@ IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
 _P = os.path   # module de chemins (remplaçable dans les tests)
 APP_NAME = "Explorateur"
-VERSION = "1.3"          # à augmenter à chaque modification
-VERSION_DATE = "26/11/2026"
+VERSION = "1.7"          # à augmenter à chaque modification
+VERSION_DATE = "06/12/2026"
 ORG_NAME = "explorateur-maison"
 
 
@@ -99,82 +106,6 @@ def version_details():
     return f"{APP_NAME} {VERSION} du {VERSION_DATE} — Python {sys.version.split()[0]}, PySide6 {qt}"
 
 
-EMPREINTE = "98d9946b29c5d345"          # remplie à la livraison : sert à voir si le fichier a été abîmé en le copiant
-REPERES = "4584:fe81d23f,389ff00f,07f0585b,17e2634c,3ad2a979,7e139a14,b87824e1,f0a5d498,b1a7abba,70466495,a4979cce,de18d29e,1330828a,6c2466f8,9e5b43c5,7b540b13,35b18003,4b936442,daeb6641"            # remplis à la livraison : nombre de lignes et empreinte de chaque tranche de 250 lignes
-
-
-def _texte_compare(path):
-    """Texte du script tel qu'on le compare. Les différences sans effet sur le programme sont gommées :
-    fins de ligne Windows, BOM, accents décomposés, espaces en fin de ligne, lignes vides en fin de fichier
-    (ce que font souvent un copier-coller ou un éditeur web comme celui de git)."""
-    import re as _re
-    import unicodedata
-    try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    text = unicodedata.normalize("NFC", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"))
-    text = "\n".join(line.rstrip(" \t") for line in text.split("\n")).rstrip("\n") + "\n"
-    text = _re.sub(r'^EMPREINTE = "[0-9a-f]*"', 'EMPREINTE = ""', text, count=1, flags=_re.M)
-    return _re.sub(r'^REPERES = "[0-9a-f:,]*"', 'REPERES = ""', text, count=1, flags=_re.M)
-
-
-def empreinte_fichier(path):
-    """Empreinte d'un script (voir _texte_compare) ; None si illisible."""
-    import hashlib
-    text = _texte_compare(path)
-    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-
-
-def reperes_fichier(path, tranche=250):
-    """« 7442:ab12cd34,… » : nombre de lignes puis une empreinte courte par tranche de lignes."""
-    import hashlib
-    text = _texte_compare(path)
-    if text is None:
-        return ""
-    lines = text.split("\n")[:-1]
-    parts = [hashlib.sha256("\n".join(lines[i:i + tranche]).encode("utf-8")).hexdigest()[:8]
-             for i in range(0, len(lines), tranche)]
-    return f"{len(lines)}:" + ",".join(parts)
-
-
-def ecart_fichier(path=None, reperes=None, tranche=250):
-    """Où le fichier diffère de la livraison, en clair ; "" si on ne peut pas le dire."""
-    reperes = REPERES if reperes is None else reperes
-    got = reperes_fichier(path or os.path.abspath(__file__), tranche) if ":" in (reperes or "") else ""
-    if not got:
-        return ""
-    (n_ref, ref), (n_got, cur) = reperes.split(":", 1), got.split(":", 1)
-    ref, cur = ref.split(","), cur.split(",")
-    out = [f"{n_got} lignes au lieu de {n_ref}"] if n_ref != n_got else []
-    first = next((i for i, (a, b) in enumerate(zip(ref, cur)) if a != b), None)
-    if first is None and len(ref) != len(cur):
-        first = min(len(ref), len(cur))
-    if first is not None:
-        out.append(f"première différence entre les lignes {first * tranche + 1} et {(first + 1) * tranche}")
-    return " ; ".join(out)
-
-
-def fichier_intact():
-    """True : tel que livré ; False : modifié ou abîmé pendant la copie ; None : impossible à dire."""
-    if not EMPREINTE:
-        return None
-    got = empreinte_fichier(os.path.abspath(__file__))
-    return None if got is None else got == EMPREINTE
-
-
-def avertir_si_abime():
-    if fichier_intact() is False:
-        from PySide6.QtWidgets import QMessageBox
-        name = os.path.basename(os.path.abspath(__file__))
-        ecart = ecart_fichier()
-        QMessageBox.warning(None, APP_NAME, f"Le fichier {name} n'est pas tel qu'il a été livré : il a été modifié "
-                                            "ou abîmé pendant sa copie (caractères disparus, fichier coupé…)."
-                                            + (f"\n\nÉcart repéré : {ecart}." if ecart else "") +
-                                            "\n\nCertaines fonctions peuvent mal marcher. Recopie-le en entier "
-                                            "depuis la dernière livraison, en vérifiant que la fin du fichier "
-                                            "(« sys.exit(main()) ») est bien là.")
 
 
 def chemin_court(path):
@@ -392,6 +323,21 @@ def local_paths(mime):
     return out
 
 
+def clipboard_paths():
+    """Fichiers à coller. Si le presse-papiers contient toujours ce que l'explorateur y a mis (même texte), on
+    reprend la liste complète gardée en mémoire : sur Mac, le presse-papiers du système peut ne rendre que le
+    premier des fichiers copiés. Sinon (copie faite dans une autre application), ceux du presse-papiers."""
+    mime = QGuiApplication.clipboard().mimeData()
+    if State.clip_paths and mime is not None and mime.hasText() and mime.text() == State.clip_text:
+        return [p for p in State.clip_paths if os.path.lexists(p)]
+    return local_paths(mime)
+
+
+def undo_what(paths):
+    """« « nom » » pour un élément, « 3 éléments » sinon (libellés d'Annuler / Rétablir)."""
+    return f"« {os.path.basename(paths[0])} »" if len(paths) == 1 else f"{len(paths)} éléments"
+
+
 def same_device(a, b):
     try:
         return os.lstat(a).st_dev == os.stat(b).st_dev
@@ -427,6 +373,8 @@ CMD = {
     "diskutil": "/usr/sbin/diskutil",
     "cp": "/bin/cp",
     "ditto": "/usr/bin/ditto",
+    "osascript": "/usr/bin/osascript",
+    "mount": "/sbin/mount",
     "explorer": _win_dir("explorer.exe"),
     "openwith": _win_dir("System32", "OpenWith.exe"),
     "powershell": _win_dir("System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
@@ -468,6 +416,57 @@ MAC_OPEN_WITH = (
 )
 
 
+# ======================================================================================
+# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
+# les raccourcis). Le programme ne dessine aucune icône d'application.
+# ======================================================================================
+
+ICONES_OUTILS = {
+    "explorateur": "icone-winexplorer.png",
+    "annoteur": "icone-annoteur.png",
+    "barre": "icone-winbarre.png",
+    "blocnotes": "icone-blocnotespro.png",
+    "terminal": "icone-terminal.png",
+    "paas": "icone-paasexplorer.png",
+}
+_ICONES_CHARGEES = {}
+
+
+def fichier_icone(outil):
+    """Image d'un outil : dans le dossier « icones » rangé à côté du script, sinon à côté du script ;
+    "" si elle n'y est pas."""
+    nom = ICONES_OUTILS.get(outil, "")
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
+        if nom and os.path.isfile(path):
+            return path
+    return ""
+
+
+def icone_outil(outil):
+    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
+    icon = _ICONES_CHARGEES.get(outil)
+    if icon is None:
+        icon = QIcon()
+        path = fichier_icone(outil)
+        if path:
+            reader = QImageReader(path, b"png")
+            reader.setAutoDetectImageFormat(False)
+            image = reader.read()
+            if not image.isNull():
+                for px in (16, 24, 32, 48, 64, 128, 256, 512):
+                    icon.addPixmap(QPixmap.fromImage(image.scaled(
+                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
+        _ICONES_CHARGEES[outil] = icon
+    return icon
+
+
+def icone_ou_rien(outil):
+    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
+    icon = icone_outil(outil)
+    return None if icon.isNull() else icon
+
+
 def _outil_voisin(*names):
     """Chemin du premier de ces scripts rangé à côté de ce programme (nom du dépôt script4mac d'abord,
     anciens noms ensuite) ; sinon le chemin attendu, que l'appelant vérifie."""
@@ -505,6 +504,34 @@ def detached(program, args, workdir=""):
         QProcess.startDetached(program, list(args))
 
 
+MAX_SAVED_TABS = 20
+
+
+def saved_tabs(s):
+    """Onglets ouverts à la dernière fermeture (ceux qui existent encore)."""
+    locs = s.value("open_tabs") or []
+    if isinstance(locs, str):        # un seul onglet : certains formats de réglages rendent une chaîne
+        locs = [locs]
+    out = []
+    for loc in list(locs)[:MAX_SAVED_TABS]:
+        loc = str(loc)
+        if loc in SPECIAL_LOCS or ((loc.startswith("/") or IS_WIN) and os.path.isdir(loc)):
+            out.append(loc)
+    return out
+
+
+def splitter_first_size(state):
+    """Largeur du premier volet dans un état QSplitter sauvegardé (0 si illisible)."""
+    try:
+        raw = bytes(state)
+        magic, _version, count = struct.unpack(">III", raw[:12])
+        if magic == 0xFF and count >= 1:
+            return struct.unpack(">i", raw[12:16])[0]
+    except (TypeError, ValueError, struct.error):
+        pass
+    return 0
+
+
 def system_volume_label():
     label = QStorageInfo("/").displayName()
     return label if label and label != "/" else ("Macintosh HD" if IS_MAC else "Disque local")
@@ -525,6 +552,77 @@ def volumes():
             out.append((vol.displayName() or os.path.basename(root), root))
     out.sort(key=lambda v: v[1].lower() if IS_WIN else ("" if v[1] == "/" else v[0].lower()))
     return out
+
+
+SERVER_SCHEMES = ("smb", "cifs", "afp", "nfs")
+MAX_SERVERS = 10
+
+
+def server_url(text):
+    """Adresse de serveur saisie → (adresse normalisée, "") ou ("", raison du refus).
+    « serveur/partage » et « \\\\serveur\\partage » deviennent « smb://serveur/partage »."""
+    text = (text or "").strip()
+    if not text:
+        return "", "Saisis l'adresse du serveur, par exemple smb://serveur/partage."
+    if text.startswith(("\\\\", "//")):
+        text = "smb://" + text.lstrip("\\/").replace("\\", "/")
+    if any(ord(c) < 32 or c in '"\\`' for c in text):
+        return "", "L'adresse contient un caractère non autorisé."
+    if "://" not in text:
+        text = "smb://" + text
+    url = QUrl(text, QUrl.ParsingMode.TolerantMode)
+    scheme = url.scheme().lower()
+    if not url.isValid() or not url.host():
+        return "", "Adresse non valide. Exemple : smb://serveur/partage"
+    if scheme not in SERVER_SCHEMES:
+        return "", f"Protocole « {scheme} » non pris en charge : utilise smb://, afp:// ou nfs://."
+    if url.password():
+        return "", ("Ne mets pas le mot de passe dans l'adresse : macOS te le demandera lui-même, "
+                    "dans sa propre fenêtre.")
+    url.setScheme(scheme)
+    return bytes(url.toEncoded()).decode("ascii"), ""
+
+
+def server_unc(url):
+    """smb://serveur/partage → \\\\serveur\\partage (Windows)."""
+    q = QUrl(url)
+    return "\\\\" + q.host() + q.path().rstrip("/").replace("/", "\\")
+
+
+def recent_servers():
+    value = settings().value("servers", [])
+    if isinstance(value, str):
+        value = [value]
+    return [v for v in (value or []) if isinstance(v, str) and server_url(v)[0] == v][:MAX_SERVERS]
+
+
+def remember_server(url):
+    settings().setValue("servers", [url] + [v for v in recent_servers() if v != url][:MAX_SERVERS - 1])
+
+
+def forget_server(url):
+    settings().setValue("servers", [v for v in recent_servers() if v != url])
+
+
+def mount_point_for(url, table=None):
+    """Dossier où le partage est monté (/Volumes/…), d'après la table des montages ; "" si absent."""
+    q = QUrl(url)
+    host = q.host().lower()
+    share = q.path().strip("/").split("/")[0].lower()
+    if table is None:
+        try:
+            table = subprocess.run([CMD["mount"]], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    for line in table.splitlines():
+        m = re.match(r"^(\S.*?) on (/Volumes/.+?) \((\w+)", line)
+        if not m:
+            continue
+        source = QUrl.fromPercentEncoding(m.group(1).encode("utf-8")).lower().rstrip("/")
+        source_host = source.lstrip("/").split("/")[0].split("@")[-1].split(":")[0]
+        if source_host == host and (not share or source.endswith("/" + share)):
+            return m.group(2)
+    return ""
 
 
 def volume_root(path):
@@ -607,7 +705,12 @@ def shortcut_keys(*sequences):
 
 class State:
     windows = []
+    undo = []            # [{"label": …, "steps": […]}] : de quoi défaire les dernières opérations (Ctrl+Z)
+    redo = []            # ce qu'on vient d'annuler (Ctrl+Y)
+    UNDO_MAX = 30
     cut_paths = set()
+    clip_paths = []      # derniers éléments copiés ou coupés ici, dans l'ordre
+    clip_text = ""       # texte mis avec eux dans le presse-papiers (sert à reconnaître notre copie)
     thumbs = None
 
 
@@ -762,6 +865,28 @@ def _(p, c):
     _pen(p, c, 1.3); _poly(p, (6, 3.5), (10.5, 8), (6, 12.5))
 
 
+def _turn_arrow(p, c, flip):
+    def pt(x, y):
+        return QPointF(16 - x if flip else x, y)
+    _pen(p, c, 1.3)
+    path = QPainterPath(pt(3, 6.5))
+    path.lineTo(pt(9.5, 6.5))
+    path.cubicTo(pt(12.6, 6.5), pt(13.6, 8.6), pt(13.6, 10.2))
+    path.cubicTo(pt(13.6, 11.9), pt(12.3, 13.2), pt(10.2, 13.2))
+    p.drawPath(path)
+    p.drawPolyline(QPolygonF([pt(5.9, 3.6), pt(3, 6.5), pt(5.9, 9.4)]))
+
+
+@_icon("undo")
+def _(p, c):
+    _turn_arrow(p, c, False)
+
+
+@_icon("redo")
+def _(p, c):
+    _turn_arrow(p, c, True)
+
+
 @_icon("chevleft")
 def _(p, c):
     _pen(p, c, 1.3); _poly(p, (10, 3.5), (5.5, 8), (10, 12.5))
@@ -846,30 +971,6 @@ def _(p, c):
     _poly(p, (5.4, 4.4), (2.2, 8.0), (5.4, 11.6))
     _poly(p, (10.6, 4.4), (13.8, 8.0), (10.6, 11.6))
     _line(p, 9.1, 3.2, 6.9, 12.8)
-
-
-@_icon("annotate")
-def _(p, c):
-    _pen(p, "#E81123", 1.3)
-    p.drawRoundedRect(QRectF(1.8, 3.2, 9.4, 7.4), 1.0, 1.0)
-    _pen(p, c, 1.2)
-    p.drawPolygon(QPolygonF([QPointF(12.6, 6.0), QPointF(14.4, 7.8), QPointF(8.4, 13.8), QPointF(6.2, 14.4),
-                             QPointF(6.8, 12.2)]))
-
-
-@_icon("notepad")
-def _(p, c):
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#FFFFFF"))
-    p.drawRect(QRectF(2.5, 1.5, 11, 13))
-    _pen(p, "#7A8696", 0.9)
-    p.drawRect(QRectF(2.5, 1.5, 11, 13))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#1A9E8F"))
-    p.drawRect(QRectF(2.5, 1.5, 11, 2.6))
-    p.setBrush(QColor("#5B6B7F"))
-    for y, w in ((6.2, 7.6), (8.4, 5.8), (10.6, 6.8)):
-        p.drawRect(QRectF(4.2, y, w, 0.9))
 
 
 @_icon("moreoptions")
@@ -970,6 +1071,17 @@ def _(p, c):
     path.cubicTo(4.0, 4.4, 8.6, 3.4, 10.0, 6.4); path.cubicTo(13.8, 5.8, 15.6, 11.6, 11.8, 12.4)
     path.closeSubpath()
     p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor("#2F86E0")); p.drawPath(path)
+
+
+@_icon("server")
+def _(p, c):
+    p.setPen(QPen(QColor("#4A5260"), 0.9))
+    grad = QLinearGradient(0, 3, 0, 9); grad.setColorAt(0, QColor("#EEF1F5")); grad.setColorAt(1, QColor("#C3CAD4"))
+    p.setBrush(grad); p.drawRoundedRect(QRectF(1.5, 2.6, 13.0, 6.4), 1.2, 1.2)
+    p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor("#3CB043")); p.drawEllipse(QRectF(11.0, 5.0, 1.8, 1.8))
+    _pen(p, "#4A5260", 1.0)
+    p.drawLine(QPointF(8, 9.2), QPointF(8, 11.6)); p.drawLine(QPointF(2.4, 12.9), QPointF(13.6, 12.9))
+    p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor("#2B7FDA")); p.drawRoundedRect(QRectF(6.4, 11.5, 3.2, 2.8), 0.6, 0.6)
 
 
 @_icon("pc")
@@ -1131,6 +1243,8 @@ QHeaderView::section:hover { background: #F5F5F5; color: @text; }
 QHeaderView::down-arrow { image: url(@img_chevup); subcontrol-position: top center; width: 9px; height: 7px; top: 1px; }
 QHeaderView::up-arrow { image: url(@img_chevdown); subcontrol-position: top center; width: 9px; height: 7px; top: 1px; }
 QSplitter::handle { background: @line; }
+QFrame#preview { background: @body; }
+QFrame#preview QPlainTextEdit { background: #FBFBFB; border: 1px solid @line; border-radius: 4px; }
 QSplitter::handle:horizontal { width: 1px; }
 QStatusBar { background: @body; color: @text; }
 QStatusBar::item { border: none; }
@@ -1320,8 +1434,16 @@ def remove_item(path):
         os.remove(path)
 
 
+def same_item(a, b):
+    """Deux chemins différents pour le même élément (Mac : « Rapport » et « rapport »)."""
+    try:
+        return a != b and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def move_item(src, dst):
-    if os.path.lexists(dst):
+    if os.path.lexists(dst) and not same_item(src, dst):
         raise FileExistsError(f"« {os.path.basename(dst)} » existe déjà")
     try:
         os.rename(src, dst)
@@ -1333,11 +1455,38 @@ def move_item(src, dst):
 
 
 def trash_item(path):
-    result = QFile.moveToTrash(path)
-    ok = result[0] if isinstance(result, tuple) else bool(result)
-    if not ok:
+    """Met à la corbeille ; renvoie l'emplacement dans la corbeille ("" si le système ne le donne pas)."""
+    f = QFile(path)
+    if not f.moveToTrash():
         raise RuntimeError("impossible de le mettre à la corbeille (volume réseau ?). "
                            "Maj+Suppr pour le supprimer définitivement.")
+    where = f.fileName()
+    return where if where and where != path and os.path.lexists(where) else ""
+
+
+def steps_possible(steps):
+    """Les étapes d'une annulation peuvent-elles se faire ? Renvoie "" si oui, sinon l'élément qui a changé.
+    Étapes : ("move", de, vers) et ("trash", chemin) ; on tient compte de l'effet des étapes précédentes."""
+    gone, present = set(), set()
+
+    def exists(path):
+        return path in present or (path not in gone and os.path.lexists(path))
+
+    for step in steps:
+        if step[0] == "move":
+            src, dst = step[1], step[2]
+            if not exists(src) or (exists(dst) and not same_item(src, dst)):
+                return os.path.basename(src if not exists(src) else dst)
+            gone.add(src)
+            present.discard(src)
+            present.add(dst)
+            gone.discard(dst)
+        elif step[0] == "trash":
+            if not exists(step[1]):
+                return os.path.basename(step[1])
+            gone.add(step[1])
+            present.discard(step[1])
+    return ""
 
 
 def zip_items(sources, dst):
@@ -1436,33 +1585,58 @@ class FileJob(QObject):
 
     def _run(self):
         created, errors = [], []
+        undo = []                 # étapes inverses, dans l'ordre où les opérations ont été faites
+        self.incomplete = False   # vrai si une étape ne pourra pas être défaite
         total = len(self.ops)
         for i, op in enumerate(self.ops):
             if self.cancelled:
                 errors.append("Opération annulée.")
                 break
             kind = op[0]
-            label = os.path.basename(op[1] if isinstance(op[1], str) else op[2])
+            if kind == "step":
+                label = os.path.basename(op[1][-1])
+            else:
+                label = os.path.basename(op[1] if isinstance(op[1], str) else op[2])
             self.progressed.emit(i, total, label)
             try:
                 if kind in ("copy", "move"):
                     src, dst, replace = op[1], op[2], op[3]
                     if replace and os.path.lexists(dst):
-                        trash_item(dst)   # l'élément remplacé part à la corbeille
+                        self._trashed(trash_item(dst), dst, undo)   # l'élément remplacé part à la corbeille
                     (copy_item if kind == "copy" else move_item)(src, dst)
                     created.append(dst)
+                    undo.append(("trash", dst) if kind == "copy" else ("move", dst, src))
                 elif kind == "trash":
-                    trash_item(op[1])
+                    self._trashed(trash_item(op[1]), op[1], undo)
                 elif kind == "delete":
                     remove_item(op[1])
+                    self.incomplete = True
                 elif kind == "zip":
                     zip_items(op[1], op[2])
                     created.append(op[2])
+                    undo.append(("trash", op[2]))
                 elif kind == "unzip":
-                    created.append(unzip_item(op[1], op[2]))
+                    folder = unzip_item(op[1], op[2])
+                    created.append(folder)
+                    undo.append(("trash", folder))
+                elif kind == "step":                           # annuler / rétablir
+                    step = op[1]
+                    if step[0] == "move":
+                        move_item(step[1], step[2])
+                        created.append(step[2])
+                        undo.append(("move", step[2], step[1]))
+                    else:
+                        self._trashed(trash_item(step[1]), step[1], undo)
             except Exception as exc:  # noqa: BLE001 — on remonte tout à l'utilisateur
                 errors.append(f"{label} : {getattr(exc, 'strerror', None) or exc}")
+        self.undo_steps = list(reversed(undo))
         self.completed.emit(created, errors)
+
+    def _trashed(self, where, path, undo):
+        if where:
+            undo.append(("move", where, path))
+        else:
+            self.incomplete = True
 
     @Slot(int, int, str)
     def _on_progress(self, i, total, label):
@@ -2328,7 +2502,7 @@ class NavTree(DragDropMixin, QTreeWidget):
     def rebuild(self):
         self._syncing = True
         try:
-            self.clear()
+            clear_tree(self)
             self._item(None, "Accueil", HOME_LOC, "special", Icons.get("home"), False)
             for label, path in cloud_entries():
                 self._item(None, label, path, "folder", Icons.big("cloud"), True)
@@ -2441,7 +2615,7 @@ class NavTree(DragDropMixin, QTreeWidget):
                 menu_item(menu, "Désépingler de l'Accès rapide", lambda: win.unpin(path), icon="pin")
             elif kind in ("folder", "drive"):
                 menu_item(menu, "Épingler dans Accès rapide", lambda: win.pin(path), icon="pin")
-            paste_ok = bool(local_paths(QGuiApplication.clipboard().mimeData()))
+            paste_ok = bool(clipboard_paths())
             menu_item(menu, "Coller dans ce dossier", lambda: win.paste(target=path), icon="paste", enabled=paste_ok)
             menu_item(menu, "Copier le chemin", lambda: win.copy_path([path]), icon="copy")
             if IS_MAC and kind == "drive" and path != "/":
@@ -2639,7 +2813,7 @@ class HomePage(QWidget):
     def _show_recent(self, data):
         if not data or data[0] != self._scan_id:
             return
-        self.recent.clear()
+        clear_tree(self.recent)
         provider = self.tab.win.icons
         for mtime, path in data[1:]:
             folder = pdir(path)
@@ -2714,11 +2888,13 @@ class ThisPCPage(QWidget):
 
     def _menu(self, pos):
         item = self.drives.itemAt(pos)
-        if item is None:
-            return
-        path = item.data(ROLE_PATH)
         win = self.tab.win
         menu = make_menu(self)
+        if item is None:
+            menu.addAction(win.act_connect)
+            popup(menu, self.drives.viewport().mapToGlobal(pos))
+            return
+        path = item.data(ROLE_PATH)
         menu_item(menu, "Ouvrir", lambda: self.tab.navigate(path))
         menu_item(menu, "Ouvrir dans un nouvel onglet", lambda: win.add_tab(path))
         menu_item(menu, "Ouvrir dans une nouvelle fenêtre", lambda: win.new_window(path))
@@ -2730,8 +2906,272 @@ class ThisPCPage(QWidget):
 
 
 # ======================================================================================
+# Volet de visualisation (Alt+P)
+# ======================================================================================
+
+TEXT_EXTS = {".txt", ".md", ".markdown", ".log", ".csv", ".tsv", ".json", ".yml", ".yaml", ".xml", ".ini", ".cfg",
+             ".conf", ".properties", ".toml", ".env", ".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".html", ".htm",
+             ".css", ".sql", ".j2", ".tf", ".tfvars", ".groovy", ".java", ".go", ".rb", ".pl", ".ps1", ".bat",
+             ".cmd", ".rst", ".adoc", ".kt", ".c", ".h", ".cpp", ".hpp", ".cs", ".php", ".lua", ".vue", ".svg",
+             ".crt", ".pub", ".plist", ".service", ".repo"}
+TEXT_NAMES = {"dockerfile", "makefile", "jenkinsfile", "readme", "license", "vagrantfile", "procfile", "hosts",
+              ".gitignore", ".dockerignore", ".editorconfig", ".env", ".gitlab-ci.yml", ".bashrc", ".zshrc",
+              ".profile"}
+SECRET_EXTS = {".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"}
+PREVIEW_TEXT_MAX = 256 * 1024
+
+
+def preview_kind(path):
+    """« dir », « image », « text », « secret » (jamais affiché) ou « other »."""
+    if os.path.isdir(path):
+        return "dir"
+    ext = ext_of(path)
+    if ext in SECRET_EXTS:
+        return "secret"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in TEXT_EXTS or os.path.basename(path).lower() in TEXT_NAMES:
+        return "text"
+    try:
+        if os.path.getsize(path) <= 2 * 1024 * 1024:
+            with open(path, "rb") as fh:
+                head = fh.read(4096)
+            if b"\0" not in head:
+                head.decode("utf-8")
+                return "text"
+    except (OSError, UnicodeDecodeError):
+        pass
+    return "other"
+
+
+def read_preview_text(path):
+    """(texte, tronqué ?) : au plus PREVIEW_TEXT_MAX octets, en UTF-8 (sinon Latin-1)."""
+    with open(path, "rb") as fh:
+        raw = fh.read(PREVIEW_TEXT_MAX + 1)
+    cut = len(raw) > PREVIEW_TEXT_MAX
+    raw = raw[:PREVIEW_TEXT_MAX]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", "ignore") if cut else raw.decode("latin-1")
+    return text, cut
+
+
+class PreviewPane(QFrame):
+    """Volet de visualisation, à droite (Alt+P) : contenu du fichier sélectionné sans l'ouvrir. Textes, images,
+    dossiers ; sur Mac, miniature Quick Look pour les autres (PDF, Word…). Rien n'est modifié ; une clé privée
+    n'est jamais affichée."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.setObjectName("preview")
+        self.setMinimumWidth(220)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        self.title = plain_label("")
+        f = self.title.font()
+        f.setBold(True)
+        self.title.setFont(f)
+        self.sub = plain_label("")
+        self.sub.setStyleSheet(f"color: {C['text2']};")
+        lay.addWidget(self.title)
+        lay.addWidget(self.sub)
+        self.pages = QStackedWidget()
+        self.msg = QLabel("Sélectionnez un fichier à afficher en aperçu.")
+        self.msg.setTextFormat(Qt.TextFormat.PlainText)
+        self.msg.setWordWrap(True)
+        self.msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.msg.setStyleSheet(f"color: {C['text2']};")
+        self.image = QLabel()
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image.setMinimumSize(1, 1)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        mono.setPointSize(max(10, mono.pointSize()))
+        self.text.setFont(mono)
+        for w in (self.msg, self.image, self.text):
+            self.pages.addWidget(w)
+        lay.addWidget(self.pages, 1)
+        self.note = plain_label("")
+        self.note.setStyleSheet(f"color: {C['text2']};")
+        lay.addWidget(self.note)
+        self._img = None
+        self._pending = []
+        self._shown = None
+        self._ql, self._ql_cache = None, {}
+        self._ql_dir = ""
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(120)
+        self._timer.timeout.connect(self._refresh)
+
+    def show_paths(self, paths):
+        self._pending = list(paths)
+        self._timer.start()
+
+    def _set(self, title, sub="", note=""):
+        self.title.setText(title)
+        self.sub.setText(sub)
+        self.sub.setVisible(bool(sub))
+        self.note.setText(note)
+        self.note.setVisible(bool(note))
+
+    def _message(self, text):
+        self._img = None
+        self.msg.setText(text)
+        self.pages.setCurrentWidget(self.msg)
+
+    def _icon(self, pixmap):
+        self._img = None
+        self.image.setPixmap(pixmap)
+        self.pages.setCurrentWidget(self.image)
+
+    def _show_image(self, img):
+        self._img = img
+        self.pages.setCurrentWidget(self.image)
+        self._fit()
+
+    def _fit(self):
+        if self._img is None or self._img.isNull():
+            return
+        size = self.image.size() * self.devicePixelRatioF()
+        pix = QPixmap.fromImage(self._img.scaled(size, Qt.AspectRatioMode.KeepAspectRatio,
+                                                 Qt.TransformationMode.SmoothTransformation))
+        pix.setDevicePixelRatio(self.devicePixelRatioF())
+        self.image.setPixmap(pix)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._fit()
+
+    def _refresh(self):
+        paths = [p for p in self._pending if p and p not in SPECIAL_LOCS]
+        if not paths:
+            self._shown = None
+            self._set("")
+            self._message("Sélectionnez un fichier à afficher en aperçu.")
+            return
+        if len(paths) > 1:
+            self._shown = None
+            size = sum(os.path.getsize(p) for p in paths if os.path.isfile(p))
+            self._set(f"{len(paths)} éléments sélectionnés", fmt_human(size) if size else "")
+            self._message("")
+            return
+        path = paths[0]
+        info = QFileInfo(path)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        if self._shown == (path, mtime):
+            return
+        self._shown = (path, mtime)
+        date = info.lastModified().toString("dd/MM/yyyy HH:mm")
+        kind = preview_kind(path)
+        if kind == "dir":
+            try:
+                n = 0
+                with os.scandir(path) as it:
+                    for entry in it:
+                        if self.win.show_hidden or not is_hidden_entry(entry):
+                            n += 1
+                            if n >= 5000:
+                                break
+                count = "plus de 5000 éléments" if n >= 5000 else f"{n} élément{'s' if n > 1 else ''}"
+            except OSError:
+                count = "contenu illisible"
+            self._set(info.fileName() or path, f"{type_text(info)} · {count} · modifié le {date}")
+            self._icon(Icons.big("folder").pixmap(96, 96))
+            return
+        self._set(info.fileName(), f"{type_text(info)} · {fmt_human(info.size())} · modifié le {date}")
+        if kind == "secret":
+            self._message("Clé ou coffre de secrets : pas d'aperçu.")
+        elif kind == "image":
+            reader = QImageReader(path, IMAGE_FORMATS.get(ext_of(path), b""))
+            reader.setAutoDetectImageFormat(False)
+            reader.setDecideFormatFromContent(False)
+            reader.setAutoTransform(True)
+            full = reader.size()
+            if full.isValid() and max(full.width(), full.height()) > 2000:
+                reader.setScaledSize(full.scaled(2000, 2000, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            if img.isNull():
+                self._message("Aperçu impossible pour cette image.")
+            else:
+                self._show_image(img)
+                if full.isValid():
+                    self.note.setText(f"{full.width()} × {full.height()} pixels")
+                    self.note.setVisible(True)
+        elif kind == "text":
+            try:
+                text, cut = read_preview_text(path)
+            except OSError as exc:
+                self._message(f"Lecture impossible : {exc.strerror or exc}")
+                return
+            if "PRIVATE KEY-----" in text:
+                self._message("Clé privée : pas d'aperçu.")
+                return
+            self._img = None
+            self.text.setPlainText(text)
+            self.pages.setCurrentWidget(self.text)
+            if cut:
+                self.note.setText(f"Aperçu limité aux {PREVIEW_TEXT_MAX // 1024} premiers Ko.")
+                self.note.setVisible(True)
+        else:
+            self._icon(self.win.icons.icon(info).pixmap(96, 96))
+            self._quicklook_thumb(path, mtime)
+
+    def _quicklook_thumb(self, path, mtime):
+        """Sur Mac, miniature Quick Look (PDF, Word, Excel…) faite par qlmanage dans un dossier temporaire."""
+        if not IS_MAC or not os.path.exists(CMD["qlmanage"]):
+            return
+        key = (path, mtime)
+        if key in self._ql_cache:
+            img = QImage(self._ql_cache[key])
+            if not img.isNull():
+                self._show_image(img)
+            return
+        if self._ql is not None:
+            self._ql.kill()
+            self._ql = None
+        if not self._ql_dir:
+            self._ql_dir = tempfile.mkdtemp(prefix="explorateur-apercu-")
+            atexit.register(shutil.rmtree, self._ql_dir, True)
+        out = tempfile.mkdtemp(dir=self._ql_dir)
+        proc = QProcess(self)
+        self._ql = proc
+
+        def done(*_args):
+            if self._ql is proc:
+                self._ql = None
+            png = os.path.join(out, os.path.basename(path) + ".png")
+            if os.path.isfile(png):
+                self._ql_cache[key] = png
+                if self._shown == key:
+                    img = QImage(png)
+                    if not img.isNull():
+                        self._show_image(img)
+            proc.deleteLater()
+
+        proc.finished.connect(done)
+        proc.start(CMD["qlmanage"], ["-t", "-s", "800", "-o", out, path])
+        QTimer.singleShot(8000, self, lambda: proc.kill() if self._ql is proc else None)
+
+
+# ======================================================================================
 # Dialogues
 # ======================================================================================
+
+def clear_tree(tree):
+    """Vide un QTreeWidget sans son clear() : avec PySide6 6.10 (celui de Python 3.9), clear() fait parfois
+    planter le programme quand les éléments ont été créés depuis Python (constaté sur le volet de navigation)."""
+    for i in reversed(range(tree.topLevelItemCount())):
+        tree.takeTopLevelItem(i)
+
 
 def plain_label(text):
     label = QLabel(text)
@@ -2739,6 +3179,82 @@ def plain_label(text):
     label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     label.setWordWrap(True)
     return label
+
+
+class ConnectDialog(QDialog):
+    """« Se connecter à un serveur » (Ctrl+K) : adresse smb://, afp:// ou nfs:// et serveurs récents.
+    Jamais de mot de passe ici : macOS le demande lui-même au moment de la connexion."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.setWindowTitle("Se connecter à un serveur")
+        self.setMinimumWidth(480)
+        self.url = ""
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        layout.addWidget(plain_label("Adresse du serveur :"))
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("\\\\serveur\\partage" if IS_WIN else "smb://serveur/partage")
+        self.edit.textChanged.connect(lambda _t: self.error.hide())
+        self.edit.returnPressed.connect(self._accept)
+        layout.addWidget(self.edit)
+        self.error = plain_label("")
+        self.error.setStyleSheet(f"color: {C['danger']};")
+        self.error.hide()
+        layout.addWidget(self.error)
+        help_text = ("Exemples : \\\\serveur\\partage — ou smb://serveur/partage" if IS_WIN else
+                     "Exemples : smb://serveur/partage · smb://10.0.0.5/echange\n"
+                     "macOS demande lui-même l'identifiant et le mot de passe.")
+        hint = plain_label(help_text)
+        hint.setStyleSheet(f"color: {C['text2']};")
+        layout.addWidget(hint)
+        layout.addWidget(plain_label("Serveurs récents :"))
+        self.recent = QListWidget()
+        self.recent.setObjectName("servers")
+        self.recent.setMinimumHeight(120)
+        for url in recent_servers():
+            item = QListWidgetItem(Icons.get("server"), QUrl(url).toDisplayString())
+            item.setData(ROLE_PATH, url)
+            self.recent.addItem(item)
+        self.recent.currentItemChanged.connect(
+            lambda item, _prev: item is not None and self.edit.setText(item.text()))
+        self.recent.itemActivated.connect(lambda _item: self._accept())
+        layout.addWidget(self.recent, 1)
+        row = QHBoxLayout()
+        self.forget = QPushButton("Retirer de la liste")
+        self.forget.clicked.connect(self._forget)
+        self.forget.setEnabled(self.recent.count() > 0)
+        row.addWidget(self.forget)
+        row.addStretch(1)
+        cancel = QPushButton("Annuler")
+        cancel.clicked.connect(self.reject)
+        self.ok = QPushButton("Se connecter")
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self._accept)
+        row.addWidget(cancel)
+        row.addWidget(self.ok)
+        layout.addLayout(row)
+        if self.recent.count():
+            self.recent.setCurrentRow(0)
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def _accept(self):
+        url, error = server_url(self.edit.text())
+        if error:
+            self.error.setText(error)
+            self.error.show()
+            return
+        self.url = url
+        self.accept()
+
+    def _forget(self):
+        item = self.recent.currentItem()
+        if item is None:
+            return
+        forget_server(item.data(ROLE_PATH))
+        self.recent.takeItem(self.recent.row(item))
+        self.forget.setEnabled(self.recent.count() > 0)
 
 
 class PropertiesDialog(QDialog):
@@ -2889,7 +3405,7 @@ class SearchDialog(QDialog):
     def start(self, spotlight):
         self._stop()
         self.results.setSortingEnabled(False)
-        self.results.clear()
+        clear_tree(self.results)
         self.seen = set()
         self.buffer = b""
         self.mode = "spotlight" if spotlight else "walk"
@@ -3374,10 +3890,19 @@ class MainWindow(QMainWindow):
             self._volume_watch.directoryChanged.connect(lambda _p: QTimer.singleShot(800, self, self.volumes_changed))
         QGuiApplication.clipboard().dataChanged.connect(self.update_commands)
 
-        start = start or s.value("last_location", HOME_LOC) or HOME_LOC
-        if start not in SPECIAL_LOCS and not os.path.isdir(str(start)):
-            start = HOME_LOC
-        self.add_tab(start)
+        first = len(State.windows) == 1
+        saved = saved_tabs(s) if start is None and first and self.act_restore_tabs.isChecked() else []
+        if saved:
+            for loc in saved:
+                self.add_tab(loc, activate=False, at_end=True)
+            index = s.value("open_tab_index", 0, type=int)
+            self.tabbar.setCurrentIndex(index if 0 <= index < self.tabbar.count() else 0)
+            self._on_tab_changed(self.tabbar.currentIndex())
+        else:
+            start = start or s.value("last_location", HOME_LOC) or HOME_LOC
+            if start not in SPECIAL_LOCS and not os.path.isdir(str(start)):
+                start = HOME_LOC
+            self.add_tab(start)
 
     # ---------- actions ----------
 
@@ -3417,8 +3942,11 @@ class MainWindow(QMainWindow):
                                ["Ctrl+Shift+C", "Ctrl+Alt+C"], "copy")
         self.act_open = A("Ouvrir", self.open_selection, ["Ctrl+O", "Ctrl+Down"])
         self.act_open_with = A("Ouvrir avec…", self.open_with, (), "openwith")
-        self.act_blocnotes = A("Ouvrir avec Bloc-notes Pro", self.blocnotes_selection, (), "notepad")
-        self.act_quicklook = A("Aperçu (Quick Look)", self.quick_look, ["Ctrl+Y"])
+        self.act_blocnotes = A("Ouvrir avec Bloc-notes Pro", self.blocnotes_selection)
+        self.act_blocnotes.setIcon(icone_outil("blocnotes"))
+        self.act_quicklook = A("Aperçu (Quick Look)", self.quick_look, ["Ctrl+Alt+Y"])
+        self.act_undo = A("Annuler", self.undo, ["Ctrl+Z"], "undo")
+        self.act_redo = A("Rétablir", self.redo, ["Ctrl+Y", "Ctrl+Shift+Z"], "redo")
         self.act_properties = A("Propriétés", self.properties, ["Alt+Return", "Ctrl+I"], "wrench")
         self.act_compress = A("Compresser en fichier ZIP", self.compress_selection, (), "zip")
         self.act_extract = A("Extraire tout", self.extract_selection, (), "zip")
@@ -3439,10 +3967,14 @@ class MainWindow(QMainWindow):
         self.act_ext.setChecked(not self.hide_ext)
         self.act_navpane = A("Volet de navigation", self.toggle_navpane, (), checkable=True)
         self.act_navpane.setChecked(True)
+        self.act_preview = A("Volet de visualisation", self.toggle_preview, ["Alt+P"], checkable=True)
+        self.act_restore_tabs = A("Rouvrir les onglets au démarrage", self.toggle_restore_tabs, (), checkable=True)
+        self.act_restore_tabs.setChecked(settings().value("restore_tabs", True, type=bool))
         self.act_home_folder = A("Dossier personnel", lambda: self.tab.navigate(HOME), ["Ctrl+Shift+H"], "home")
         self.act_go_home = A("Accueil", lambda: self.tab.navigate(HOME_LOC), (), "home")
         self.act_go_pc = A("Ce PC", lambda: self.tab.navigate(PC_LOC))
         self.act_go_pc.setIcon(Icons.big("pc"))
+        self.act_connect = A("Se connecter à un serveur…", self.connect_server, ["Ctrl+K"], "server")
 
         self.view_group = QActionGroup(self)
         self.view_group.setExclusive(True)
@@ -3575,12 +4107,17 @@ class MainWindow(QMainWindow):
         self.view_menu.addSeparator()
         show = self.view_menu.addMenu("Afficher")
         show.addAction(self.act_navpane)
+        show.addAction(self.act_preview)
+        self.view_menu.addAction(self.act_restore_tabs)
         show.addAction(self.act_ext)
         show.addAction(self.act_hidden)
         style_menu(self.view_menu)
         self.btn_view = self._tool(icon="view", text=" Afficher", menu=self.view_menu, with_text=True)
         h.addWidget(self.btn_view)
         more = make_menu(self)
+        more.addAction(self.act_undo)
+        more.addAction(self.act_redo)
+        more.addSeparator()
         for act in (self.act_select_all, self.act_select_none, self.act_invert):
             more.addAction(act)
         more.addSeparator()
@@ -3591,6 +4128,8 @@ class MainWindow(QMainWindow):
             more.addAction(self.act_terminal)
             more.addAction(self.act_reveal)
             more.addSeparator()
+        more.addAction(self.act_connect)
+        more.addSeparator()
         more.addAction(self.act_properties)
         self.btn_more = self._tool(icon="more", menu=more, tip="Voir plus")
         self.btn_more.setFixedWidth(36)
@@ -3607,10 +4146,14 @@ class MainWindow(QMainWindow):
         self.nav = NavTree(self)
         self.nav.setMinimumWidth(170)
         self.tab_stack = QStackedWidget()
+        self.preview = PreviewPane(self)
+        self.preview.hide()
         self.splitter.addWidget(self.nav)
         self.splitter.addWidget(self.tab_stack)
+        self.splitter.addWidget(self.preview)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([240, 900])
+        self.splitter.setStretchFactor(2, 0)
+        self.splitter.setSizes([240, 900, 0])
         root.addWidget(self.splitter, 1)
         self.setCentralWidget(central)
 
@@ -3655,7 +4198,7 @@ class MainWindow(QMainWindow):
                     self.act_properties):
             m.addAction(act)
         m = bar.addMenu("Édition")
-        for act in (self.act_cut, self.act_copy, self.act_paste, self.act_paste_move, None,
+        for act in (self.act_undo, self.act_redo, None, self.act_cut, self.act_copy, self.act_paste, self.act_paste_move, None,
                     self.act_select_all, self.act_select_none, self.act_invert, None,
                     self.act_copy_path, self.act_rename, self.act_delete, self.act_delete_perm, None,
                     self.act_compress, self.act_extract):
@@ -3664,12 +4207,14 @@ class MainWindow(QMainWindow):
         for act in self.view_actions.values():
             m.addAction(act)
         m.addSeparator()
-        for act in (self.act_navpane, self.act_ext, self.act_hidden, None, self.act_refresh):
+        for act in (self.act_navpane, self.act_preview, self.act_ext, self.act_hidden, None, self.act_restore_tabs,
+                    None, self.act_refresh):
             m.addSeparator() if act is None else m.addAction(act)
         m = bar.addMenu("Aller")
         for act in (self.act_back, self.act_fwd, self.act_up, None, self.act_go_home, self.act_go_pc,
                     self.act_home_folder, None, self.act_address, self.act_search, None,
-                    self.act_next_tab, self.act_prev_tab, None, self.act_terminal, self.act_reveal):
+                    self.act_next_tab, self.act_prev_tab, None, self.act_connect, None,
+                    self.act_terminal, self.act_reveal):
             m.addSeparator() if act is None else m.addAction(act)
         m = bar.addMenu("Aide")
         about = m.addAction(f"À propos de l'{APP_NAME}…", self.show_about)
@@ -3693,16 +4238,27 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(s.value("geometry"))
         else:
             self.resize(1180, 720)
-        if s.value("splitter") is not None:
-            self.splitter.restoreState(s.value("splitter"))
+        if s.value("splitter3") is not None:
+            self.splitter.restoreState(s.value("splitter3"))
+        else:   # réglage des versions ≤ 1.5 (deux volets) : on garde la largeur du volet de navigation
+            nav = splitter_first_size(s.value("splitter"))
+            if nav:
+                self.splitter.setSizes([nav, 900, 0])
+        if s.value("preview_pane", False, type=bool):
+            self.set_preview_visible(True)
 
     def save_state(self):
         s = settings()
         s.setValue("geometry", self.saveGeometry())
-        s.setValue("splitter", self.splitter.saveState())
+        s.setValue("splitter3", self.splitter.saveState())
+        if not self.preview.isHidden() and self.splitter.sizes()[2] > 0:
+            s.setValue("preview_width", self.splitter.sizes()[2])
         if self.tab is not None:
             s.setValue("header", self.tab.details.header().saveState())
             s.setValue("last_location", self.tab.current or HOME_LOC)
+            locs = [self.tabs[self.tabbar.tabData(i)].current or HOME_LOC for i in range(self.tabbar.count())]
+            s.setValue("open_tabs", locs[:MAX_SAVED_TABS])
+            s.setValue("open_tab_index", min(self.tabbar.currentIndex(), MAX_SAVED_TABS - 1))
 
     def closeEvent(self, event):
         if self.jobs:
@@ -3726,14 +4282,14 @@ class MainWindow(QMainWindow):
     def all_tabs(self):
         return list(self.tabs.values())
 
-    def add_tab(self, loc=HOME_LOC, activate=True):
+    def add_tab(self, loc=HOME_LOC, activate=True, at_end=False):
         tab = ExplorerTab(self)
         key = id(tab)
         self.tabs[key] = tab
         tab.location_changed.connect(lambda t=tab: self._tab_location_changed(t))
         tab.status_changed.connect(lambda t=tab: self._tab_status_changed(t))
         self.tab_stack.addWidget(tab)
-        insert_at = self.tabbar.currentIndex() + 1 if self.tabbar.count() else 0
+        insert_at = self.tabbar.count() if at_end else self.tabbar.currentIndex() + 1
         i = self.tabbar.insertTab(insert_at, "")
         self.tabbar.setTabData(i, key)
         close = QToolButton()
@@ -3803,6 +4359,7 @@ class MainWindow(QMainWindow):
         if tab is self.tab:
             self.status_label.setText(tab.status_text())
             self.update_commands()
+            self._update_preview()
 
     def refresh_chrome(self):
         tab = self.tab
@@ -3811,6 +4368,7 @@ class MainWindow(QMainWindow):
         self.tab_stack.setCurrentWidget(tab)
         self.address.set_location(tab.current)
         self.search.setPlaceholderText(f"Rechercher dans {tab.title()}")
+        self._update_preview()
         self.nav.sync(tab.current)
         self.setWindowTitle(tab.title())
         self.act_back.setEnabled(bool(tab.back_stack))
@@ -3831,7 +4389,7 @@ class MainWindow(QMainWindow):
         for act in (self.act_cut, self.act_copy, self.act_rename, self.act_delete, self.act_delete_perm,
                     self.act_open, self.act_open_with, self.act_quicklook, self.act_compress):
             act.setEnabled(bool(sel))
-        clip = bool(local_paths(QGuiApplication.clipboard().mimeData()))
+        clip = bool(clipboard_paths())
         self.act_paste.setEnabled(has_dir and clip)
         self.act_paste_move.setEnabled(has_dir and clip)
         for act in (self.act_new_folder, self.act_new_text, self.act_new_zip, self.act_terminal, self.act_select_all,
@@ -3842,6 +4400,11 @@ class MainWindow(QMainWindow):
         self.act_blocnotes.setEnabled(bool(blocnotes_script()) and any(
             p not in SPECIAL_LOCS and os.path.isfile(p) for p in sel))
         self.act_copy_path.setEnabled(bool(sel) or has_dir)
+        busy = any(win.jobs for win in State.windows)
+        self.act_undo.setEnabled(bool(State.undo) and not busy)
+        self.act_redo.setEnabled(bool(State.redo) and not busy)
+        self.act_undo.setText(f"Annuler {State.undo[-1]['label']}" if State.undo else "Annuler")
+        self.act_redo.setText(f"Rétablir {State.redo[-1]['label']}" if State.redo else "Rétablir")
 
     def focus_content(self):
         if self.tab is not None:
@@ -3898,6 +4461,38 @@ class MainWindow(QMainWindow):
     def toggle_navpane(self):
         self.nav.setVisible(not self.nav.isVisible())
         self.act_navpane.setChecked(self.nav.isVisible())
+
+    def toggle_restore_tabs(self):
+        value = self.act_restore_tabs.isChecked()
+        settings().setValue("restore_tabs", value)
+        for win in State.windows:
+            win.act_restore_tabs.setChecked(value)
+
+    def toggle_preview(self):
+        show = self.preview.isHidden()
+        self.set_preview_visible(show)
+        settings().setValue("preview_pane", show)
+
+    def set_preview_visible(self, show):
+        """Volet de visualisation (Alt+P) : la largeur est reprise d'une fois sur l'autre."""
+        sizes = self.splitter.sizes()
+        if show and self.preview.isHidden():
+            want = settings().value("preview_width", 340, type=int) or 340
+            room = sizes[1] if sizes[1] > 0 else 900
+            width = max(self.preview.minimumWidth(), min(want, room - 300))
+            self.preview.show()
+            self.splitter.setSizes([sizes[0], max(300, room - width), width])
+            self._update_preview()
+        elif not show and not self.preview.isHidden():
+            if sizes[2] > 0:
+                settings().setValue("preview_width", sizes[2])
+            self.preview.hide()
+        self.act_preview.setChecked(show)
+
+    def _update_preview(self):
+        if self.preview.isHidden() or self.tab is None:
+            return
+        self.preview.show_paths(self.tab.selected_paths() if self.tab.dir else [])
 
     # ---------- utilitaires ----------
 
@@ -3998,14 +4593,14 @@ class MainWindow(QMainWindow):
         sub = menu.addMenu(Icons.get("openwith"), "Ouvrir avec")
         if files:
             if blocnotes_script():
-                menu_item(sub, "Bloc-notes Pro", lambda: self.edit_in_blocnotes(files), icon="notepad")
+                menu_item(sub, "Bloc-notes Pro", lambda: self.edit_in_blocnotes(files), icon=icone_ou_rien("blocnotes"))
             else:
                 menu_item(sub, "Bloc-notes Pro (blocnotespro.py absent du dossier de l'explorateur)", lambda: None,
-                          icon="notepad", enabled=False)
+                          icon=icone_ou_rien("blocnotes"), enabled=False)
         if vscode_path():
             menu_item(sub, "Visual Studio Code", lambda: self.open_in_vscode(paths), icon="code")
         if annoter_script() and any(ext_of(p) in ANNOTATE_EXTS for p in files):
-            menu_item(sub, "Annoteur", lambda: self.annotate(files), icon="annotate")
+            menu_item(sub, "Annoteur", lambda: self.annotate(files), icon=icone_ou_rien("annoteur"))
         if IS_MAC and files:
             for name, app, exts in MAC_OPEN_WITH:
                 if os.path.isdir(app) and (exts is None or all(ext_of(p) in exts for p in files)):
@@ -4092,6 +4687,8 @@ class MainWindow(QMainWindow):
         mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
         mime.setText("\n".join(paths))
         QGuiApplication.clipboard().setMimeData(mime)
+        # La liste complète est gardée ici : sur Mac, le presse-papiers peut ne rendre qu'un seul des fichiers.
+        State.clip_paths, State.clip_text = list(paths), "\n".join(paths)
         State.cut_paths = set(paths) if cut else set()
         self.repaint_all_views()
         self.update_commands()
@@ -4106,7 +4703,7 @@ class MainWindow(QMainWindow):
         if line and target is None:
             line.paste()
             return
-        sources = local_paths(QGuiApplication.clipboard().mimeData())
+        sources = clipboard_paths()
         target = target or self.tab.dir
         if not sources or not target:
             return
@@ -4171,7 +4768,8 @@ class MainWindow(QMainWindow):
         kind = "move" if move else "copy"
         n = len(plan)
         title = ("Déplacement" if move else "Copie") + f" de {n} élément{'s' if n > 1 else ''}…"
-        self.run_ops([(kind, s, d, r) for s, d, r in plan], title)
+        self.run_ops([(kind, s, d, r) for s, d, r in plan], title,
+                     ("Déplacer " if move else "Copier ") + undo_what([s for s, _d, _r in plan]))
 
     def ask_conflict(self, names):
         box = QMessageBox(self)
@@ -4199,15 +4797,19 @@ class MainWindow(QMainWindow):
             return "skip"
         return None
 
-    def run_ops(self, ops, title):
+    def run_ops(self, ops, title, undo_label="", undo_kind="do"):
+        """undo_label : nom de l'opération pour Annuler / Rétablir ("" = ne s'annule pas, ex. suppression
+        définitive) ; undo_kind : "do" (opération normale), "undo" ou "redo"."""
         if not ops:
             return
         job = FileJob(self, ops, title)
+        job.undo_label, job.undo_kind = undo_label, undo_kind
         self.jobs.add(job)
         job.start()
 
     def job_finished(self, job, created, errors):
         self.jobs.discard(job)
+        self._record_job(job)
         if errors:
             shown = errors[:12]
             more = len(errors) - len(shown)
@@ -4225,6 +4827,60 @@ class MainWindow(QMainWindow):
         if created and self.tab is not None:
             self.tab.select_paths(created)
 
+    # ---------- annuler / rétablir ----------
+
+    def _record_job(self, job):
+        steps = getattr(job, "undo_steps", [])
+        kind, label = getattr(job, "undo_kind", "do"), getattr(job, "undo_label", "")
+        if kind == "do":
+            if label and steps and not getattr(job, "incomplete", False):
+                self.record_undo(label, steps)
+            elif label:
+                State.redo.clear()
+        elif steps:
+            (State.redo if kind == "undo" else State.undo).append({"label": label, "steps": steps})
+            del (State.redo if kind == "undo" else State.undo)[:-State.UNDO_MAX]
+        self._undo_changed()
+
+    def record_undo(self, label, steps):
+        """Une opération vient d'être faite : steps la défont. Une nouvelle opération efface « Rétablir »."""
+        State.undo.append({"label": label, "steps": list(steps)})
+        del State.undo[:-State.UNDO_MAX]
+        State.redo.clear()
+        self._undo_changed()
+
+    def _undo_changed(self):
+        for win in State.windows:
+            win.update_commands()
+
+    def undo(self):
+        line = self.focused_line_edit()
+        if line:
+            line.undo()
+            return
+        self._replay(State.undo, "undo")
+
+    def redo(self):
+        line = self.focused_line_edit()
+        if line:
+            line.redo()
+            return
+        self._replay(State.redo, "redo")
+
+    def _replay(self, stack, kind):
+        if not stack or any(win.jobs for win in State.windows):
+            return
+        entry = stack.pop()
+        changed = steps_possible(entry["steps"])
+        if changed:
+            self._undo_changed()
+            self.warn(f"Impossible {'d’annuler' if kind == 'undo' else 'de rétablir'} « {entry['label']} » : "
+                      f"« {changed} » a été modifié, déplacé ou supprimé entre-temps.")
+            return
+        word = "Annulation" if kind == "undo" else "Rétablissement"
+        self.run_ops([("step", s) for s in entry["steps"]], f"{word} : {entry['label']}…", entry["label"], kind)
+        self.statusBar().showMessage(f"{'Annulé' if kind == 'undo' else 'Rétabli'} : {entry['label']}", 4000)
+
     def trash_selection(self):
         if self.focused_line_edit():
             return
@@ -4232,7 +4888,8 @@ class MainWindow(QMainWindow):
         if paths:
             n = len(paths)
             self.run_ops([("trash", p, None, False) for p in paths],
-                         f"Mise à la corbeille de {n} élément{'s' if n > 1 else ''}…")
+                         f"Mise à la corbeille de {n} élément{'s' if n > 1 else ''}…",
+                         "Supprimer " + undo_what(paths))
 
     def delete_selection(self):
         if self.focused_line_edit():
@@ -4290,6 +4947,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.warn(f"Impossible de renommer « {old_name} » : {exc.strerror or exc}")
             return
+        self.record_undo(f"Renommer « {old_name} »", [("move", dst, old)])
         for win in State.windows:
             for tab in win.all_tabs():
                 if tab.dir and (tab.dir == old or tab.dir.startswith(old + "/")):
@@ -4307,6 +4965,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.warn(f"Impossible de créer le dossier : {exc.strerror or exc}")
             return
+        self.record_undo("Nouveau dossier", [("trash", path)])
         self.search.clear()
         tab.select_paths([path], edit=True)
 
@@ -4321,6 +4980,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.warn(f"Impossible de créer le fichier : {exc.strerror or exc}")
             return
+        self.record_undo("Nouveau document texte", [("trash", path)])
         self.search.clear()
         tab.select_paths([path], edit=True)
 
@@ -4334,6 +4994,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.warn(f"Impossible de créer l'archive : {exc.strerror or exc}")
             return
+        self.record_undo("Nouveau dossier compressé", [("trash", path)])
         self.search.clear()
         tab.select_paths([path], edit=True)
 
@@ -4346,12 +5007,12 @@ class MainWindow(QMainWindow):
         else:
             name = "Archive"
         dst = unique_path(self.tab.dir, name + ".zip")
-        self.run_ops([("zip", paths, dst, False)], "Compression…")
+        self.run_ops([("zip", paths, dst, False)], "Compression…", "Compresser " + undo_what(paths))
 
     def extract_selection(self):
         zips = [p for p in self.targets() if ext_of(p) == ".zip" and os.path.isfile(p)]
         if zips:
-            self.run_ops([("unzip", p, pdir(p), False) for p in zips], "Extraction…")
+            self.run_ops([("unzip", p, pdir(p), False) for p in zips], "Extraction…", "Extraire " + undo_what(zips))
 
     def properties(self):
         tab = self.tab
@@ -4390,6 +5051,55 @@ class MainWindow(QMainWindow):
         for tab in self.all_tabs():
             if tab.current == PC_LOC:
                 tab.pc.refresh()
+
+    def connect_server(self):
+        dlg = ConnectDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.url:
+            return
+        remember_server(dlg.url)
+        self.mount_server(dlg.url)
+
+    def mount_server(self, url):
+        """Monte le partage (macOS demande lui-même l'identifiant et le mot de passe), puis l'ouvre."""
+        host = QUrl(url).host()
+        if IS_WIN:
+            unc = server_unc(url)
+            if not self.tab.navigate(unc):
+                self.warn(f"Impossible d'ouvrir {unc}.\n\nVérifie l'adresse et le réseau ; si un mot de passe "
+                          "est demandé, connecte-toi d'abord depuis l'Explorateur Windows.")
+            return
+        if not IS_MAC:
+            self.warn("La connexion à un serveur n'est prévue que sur Mac et Windows.")
+            return
+        point = mount_point_for(url)
+        if point and os.path.isdir(point):     # déjà connecté
+            self.tab.navigate(point)
+            return
+        before = {root for _name, root in volumes()}
+        proc = QProcess(self)
+        proc.finished.connect(lambda code, _status, p=proc: self._mounted(p, url, before, code))
+        proc.start(CMD["osascript"], ["-e", f'mount volume "{url}"'])
+        QTimer.singleShot(300000, self, lambda: proc.state() != QProcess.ProcessState.NotRunning and proc.kill())
+        self.statusBar().showMessage(f"Connexion à {host}… (macOS peut demander l'identifiant et le mot de passe)",
+                                     30000)
+
+    def _mounted(self, proc, url, before, code):
+        err = bytes(proc.readAllStandardError()).decode("utf-8", "replace").strip()
+        proc.deleteLater()
+        host = QUrl(url).host()
+        if code != 0:
+            if "-128" in err:            # fenêtre de connexion fermée par l'utilisateur
+                self.statusBar().showMessage("Connexion annulée.", 4000)
+            else:
+                self.warn(f"Impossible de se connecter à {host}.\n\n{err or 'Le serveur ne répond pas.'}")
+            return
+        new = sorted({root for _name, root in volumes()} - before)
+        point = new[0] if len(new) == 1 else mount_point_for(url)
+        for win in State.windows:
+            win.volumes_changed()
+        self.statusBar().showMessage(f"Connecté à {host}.", 4000)
+        if point and os.path.isdir(point):
+            self.tab.navigate(point)
 
     def eject(self, path):
         for win in State.windows:
@@ -4434,7 +5144,7 @@ class MainWindow(QMainWindow):
 
     def _background_menu(self, menu, tab, global_pos):
         """Clic droit dans une zone vide, dans le même ordre que Windows 11."""
-        clip = bool(local_paths(QGuiApplication.clipboard().mimeData()))
+        clip = bool(clipboard_paths())
         view_sub = menu.addMenu(Icons.get("tiles"), "Affichage")
         for act in self.view_actions.values():
             view_sub.addAction(act)
@@ -4485,9 +5195,10 @@ class MainWindow(QMainWindow):
         if vscode_path():
             menu_item(menu, "Ouvrir avec Code", lambda: self.open_in_vscode(paths), icon="code")
         if blocnotes_script() and not folder and any(os.path.isfile(p) for p in paths):
-            menu_item(menu, "Ouvrir avec Bloc-notes Pro", lambda: self.edit_in_blocnotes(paths), icon="notepad")
+            menu_item(menu, "Ouvrir avec Bloc-notes Pro", lambda: self.edit_in_blocnotes(paths),
+                      icon=icone_ou_rien("blocnotes"))
         if annoter_script() and any(ext_of(p) in ANNOTATE_EXTS for p in paths):
-            menu_item(menu, "Annoter", lambda: self.annotate(paths), icon="annotate")
+            menu_item(menu, "Annoter", lambda: self.annotate(paths), icon=icone_ou_rien("annoteur"))
         if folder:
             menu_item(menu, "Épingler dans Accès rapide", lambda: self.pin(folder), icon="pin")
         menu_item(menu, "Compresser en fichier ZIP", self.compress_selection, icon="zip")
@@ -4508,7 +5219,7 @@ class MainWindow(QMainWindow):
         """Le menu « complet » (équivalent du menu classique de Windows)."""
         if self.tab is not tab or not tab.dir:
             return
-        clip = bool(local_paths(QGuiApplication.clipboard().mimeData()))
+        clip = bool(clipboard_paths())
         menu = make_menu(self)
         if not paths:
             menu_item(menu, "Actualiser", tab.refresh, icon="refresh", shortcut="F5")
@@ -4560,10 +5271,7 @@ def verifier_pyside():
 
 def main():
     if "--version" in sys.argv[1:]:
-        etat = {True: "fichier intact", False: "FICHIER MODIFIÉ OU ABÎMÉ : à retélécharger",
-                None: "fichier non vérifié"}[fichier_intact()]
-        ecart = ecart_fichier() if fichier_intact() is False else ""
-        print(f"{APP_NAME} {VERSION} du {VERSION_DATE} — {etat}" + (f" ({ecart})" if ecart else ""))
+        print(f"{APP_NAME} {VERSION} du {VERSION_DATE}")
         return 0
     verifier_pyside()
     args = [a for a in sys.argv[1:] if not a.startswith("-psn")]
@@ -4572,11 +5280,10 @@ def main():
     app.setApplicationVersion(VERSION)
     app.setOrganizationName(ORG_NAME)
     apply_theme(app)
-    app.setWindowIcon(Icons.big("folder"))
+    app.setWindowIcon(icone_outil("explorateur"))
     State.thumbs = ThumbCache()
     window = MainWindow(args[0] if args else None)
     window.show()
-    QTimer.singleShot(500, avertir_si_abime)
     return app.exec()
 
 

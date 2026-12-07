@@ -42,6 +42,12 @@ Lancement (le navigateur s'ouvre tout seul sur l'adresse à clé, affichée auss
   ~/mac/explorer/venv/bin/python ~/mac/explorer/dbaasexplorer.py
   python dbaasexplorer.py --port 8765           port d'écoute (8765 par défaut, 0 = au hasard)
   python dbaasexplorer.py --sans-navigateur     n'ouvre pas le navigateur
+  python dbaasexplorer.py --url-publique https://serveur.intra
+                                                adresse par laquelle on passe (proxy nginx devant l'outil) ;
+                                                répétable, ou variable d'environnement DBAAS_URL_PUBLIQUE
+Derrière nginx (sur la même machine) : proxy_pass http://127.0.0.1:8765; proxy_set_header Host $http_host;
+proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 3600s; client_max_body_size 20m;
+puis ouvrir l'adresse « Par le proxy : …?cle=… » affichée au lancement.
   python dbaasexplorer.py --version             version
 Relancé alors qu'il tourne déjà sur ce port : l'outil rouvre simplement le navigateur sur l'instance en cours.
 Arrêt : bouton « Quitter » (menu ☰) ou Ctrl+C dans le terminal ; les comptes temporaires sont révoqués.
@@ -55,7 +61,7 @@ Python 3.9+, Flask 2.2+, bibliothèque standard et les pilotes ci-dessus.
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.2"           # à augmenter à chaque modification
+VERSION = "2.3"           # à augmenter à chaque modification
 VERSION_DATE = "07/12/2026"
 
 import base64
@@ -126,7 +132,10 @@ def ligne_de_commande_sans_flask():
         return 0
     if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
         print("%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n"
-              "  --sans-navigateur   n'ouvre pas le navigateur\n  --version           version" % (APP_NAME, VERSION))
+              "  --sans-navigateur   n'ouvre pas le navigateur\n"
+              "  --url-publique URL  adresse par laquelle on passe (proxy nginx), ex. https://serveur.intra ;\n"
+              "                      répétable, ou variable d'environnement DBAAS_URL_PUBLIQUE\n"
+              "  --version           version" % (APP_NAME, VERSION))
         return 0
     return None
 
@@ -5237,14 +5246,55 @@ def nom_cookie():
     return "dbaas_cle_%d" % SERVEUR["port"]
 
 
+URLS_PUBLIQUES = []     # adresses déclarées au lancement (--url-publique) : un proxy nginx devant l'outil
+
+
+def analyser_url_publique(texte):
+    """« http://hote.intra:443 », « https://hote.intra/dbaas/ » -> {base, origine, hotes, https}.
+    ValueError si ce n'est pas une adresse http(s) simple (schéma obligatoire, ni compte, ni paramètres)."""
+    t = str(texte or "").strip()
+    u = urllib.parse.urlsplit(t)
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError("Adresse publique invalide (port) : %s" % t)
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment:
+        raise ValueError("Adresse publique attendue : http(s)://serveur[:port][/chemin] (schéma compris) : %s" % t)
+    hote = u.hostname.lower()
+    hote = "[%s]" % hote if ":" in hote else hote
+    defaut = 443 if u.scheme == "https" else 80
+    port = port or defaut
+    origine = "%s://%s%s" % (u.scheme, hote, "" if port == defaut else ":%d" % port)
+    return {"base": origine + (u.path.rstrip("/") + "/"), "origine": origine,
+            "hotes": {hote, "%s:%d" % (hote, port)}, "https": u.scheme == "https"}
+
+
+def hotes_autorises():
+    hotes = {"127.0.0.1:%d" % SERVEUR["port"], "localhost:%d" % SERVEUR["port"]}
+    for u in URLS_PUBLIQUES:
+        hotes |= u["hotes"]
+    return hotes
+
+
 def hote_autorise():
-    """En-tête Host attendu (contre le « DNS rebinding ») : 127.0.0.1 ou localhost, sur notre port."""
-    return (request.host or "").lower() in ("127.0.0.1:%d" % SERVEUR["port"], "localhost:%d" % SERVEUR["port"])
+    """En-tête Host attendu (contre le « DNS rebinding ») : 127.0.0.1 ou localhost sur notre port, ou une adresse
+    déclarée par --url-publique (nginx peut transmettre l'une ou l'autre)."""
+    return (request.host or "").lower() in hotes_autorises()
 
 
 def origine_autorisee():
     o = request.headers.get("Origin")
-    return not o or o.lower() in ("http://127.0.0.1:%d" % SERVEUR["port"], "http://localhost:%d" % SERVEUR["port"])
+    autorisees = {"http://127.0.0.1:%d" % SERVEUR["port"], "http://localhost:%d" % SERVEUR["port"]}
+    autorisees |= {u["origine"] for u in URLS_PUBLIQUES}
+    return not o or o.lower() in autorisees
+
+
+def requete_https():
+    """La page est-elle servie en https par le proxy ? (cookie « Secure »)"""
+    if (request.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+        return True
+    hote = (request.host or "").lower()
+    return any(u["https"] and hote in u["hotes"] for u in URLS_PUBLIQUES)
 
 
 def acces_ok():
@@ -5321,14 +5371,14 @@ def r_page():
     if cle is not None:
         if not _egal(cle, JETON_ACCES):
             return page_refus()
-        rep = redirect("/", 303)                    # la clé disparaît de la barre d'adresse et de l'historique
-        rep.set_cookie(nom_cookie(), JETON_ACCES, httponly=True, samesite="Strict", path="/")
+        rep = redirect("./", 303)                   # la clé disparaît de la barre d'adresse et de l'historique
+        rep.set_cookie(nom_cookie(), JETON_ACCES, httponly=True, samesite="Strict", path="/", secure=requete_https())
         return rep
     if not acces_ok():
         return page_refus()
     page = (PAGE_HTML.replace("@CSRF@", html.escape(JETON_CSRF, quote=True))
             .replace("@VERSION@", html.escape(VERSION, quote=True))
-            .replace("@ICONE@", '<link rel="icon" href="/icone.png">' if fichier_icone("dbaas") else ""))
+            .replace("@ICONE@", '<link rel="icon" href="icone.png">' if fichier_icone("dbaas") else ""))
     return Response(page, mimetype="text/html")
 
 
@@ -5921,8 +5971,8 @@ PAGE_HTML = """<!DOCTYPE html>
 <meta name="csrf" content="@CSRF@">
 <title>DBaaS Explorer</title>
 @ICONE@
-<link rel="stylesheet" href="/dbaasexplorer.css?v=@VERSION@">
-<script src="/app.js?v=@VERSION@" defer></script>
+<link rel="stylesheet" href="dbaasexplorer.css?v=@VERSION@">
+<script src="app.js?v=@VERSION@" defer></script>
 </head>
 <body>
 <div id="app" class="app"><div class="chargement">Chargement…</div></div>
@@ -6006,7 +6056,7 @@ async function api(chemin, corps) {
   }
   let rep;
   try {
-    rep = await fetch(chemin, opts);
+    rep = await fetch(chemin.replace(/^\//, ""), opts);      // relatif : marche aussi derrière un proxy
   } catch (e) {
     throw new Error("Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil.");
   }
@@ -8162,7 +8212,7 @@ function formulaireVault(o) {
   ligneForm(form, "Namespace", ns);
   ligneForm(form, "Jeton", el("div", {class: "rangee pleine"}, jeton, voir));
   const haut = el("div", {class: "rangee haut-connexion"},
-                  et.icone ? el("img", {class: "logo grand", src: "/icone.png", alt: ""}) : null,
+                  et.icone ? el("img", {class: "logo grand", src: "icone.png", alt: ""}) : null,
                   el("div", {}, el("div", {class: "titre", text: "DBaaS Explorer"}),
                      el("div", {class: "sous-titre", text: "Bases de données rangées dans HashiCorp Vault - version " + et.app.version})));
   const formEl = el("form", {class: "form-connexion", novalidate: true}, liste, haut,
@@ -8258,7 +8308,7 @@ function afficherPrincipal() {
   const btnMenu = bouton("", {classe: "btn-icone", icone: ["menu", "c-texte2"], infobulle: "Menu"});
   btnMenu.addEventListener("click", () => menuPrincipal(btnMenu));
   const entete = el("header", {class: "entete"},
-    et.icone ? el("img", {class: "logo", src: "/icone.png", alt: ""}) : null,
+    et.icone ? el("img", {class: "logo", src: "icone.png", alt: ""}) : null,
     el("div", {class: "titres"}, el("div", {class: "section", text: "DBaaS Explorer"}), E.lblVault),
     el("span", {class: "espaceur"}),
     bouton("Connexion manuelle…", {infobulle: "Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré",
@@ -8419,12 +8469,23 @@ def ouvrir_navigateur(url):
 
 
 def lire_arguments(args):
+    """(port, navigateur, adresses publiques). Adresses publiques : --url-publique (répétable, ou séparées par des
+    virgules), et la variable d'environnement DBAAS_URL_PUBLIQUE."""
     port, navigateur = PORT_DEFAUT, True
+    publiques = [x for x in (os.environ.get("DBAAS_URL_PUBLIQUE") or "").split(",") if x.strip()]
     i = 0
     while i < len(args):
         a = args[i]
         if a in ("--sans-navigateur", "--no-browser"):
             navigateur = False
+            i += 1
+            continue
+        if a == "--url-publique" and i + 1 < len(args):
+            publiques += [x for x in args[i + 1].split(",") if x.strip()]
+            i += 2
+            continue
+        if a.startswith("--url-publique="):
+            publiques += [x for x in a.split("=", 1)[1].split(",") if x.strip()]
             i += 1
             continue
         if a == "--port" and i + 1 < len(args):
@@ -8438,13 +8499,13 @@ def lire_arguments(args):
         if not valeur.isdigit() or int(valeur) > 65535:
             raise ValueError("Port invalide : %s" % valeur)
         port = int(valeur)
-    return port, navigateur
+    return port, navigateur, [analyser_url_publique(x) for x in publiques]
 
 
 def main():
     global ETAT
     try:
-        port, navigateur = lire_arguments(sys.argv[1:])
+        port, navigateur, URLS_PUBLIQUES[:] = lire_arguments(sys.argv[1:])
     except ValueError as e:
         sys.stderr.write("%s\n" % e)
         return 2
@@ -8479,7 +8540,10 @@ def main():
     ecrire_session(url)
     if not fichier_ordinaire(chemin_css()):
         sys.stderr.write("Attention : %s introuvable à côté du script, la page sera sans mise en forme.\n" % FICHIER_CSS)
-    print("%s %s : %s\n(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)" % (APP_NAME, VERSION, url))
+    print("%s %s : %s" % (APP_NAME, VERSION, url))
+    for u in URLS_PUBLIQUES:
+        print("Par le proxy : %s?cle=%s" % (u["base"], JETON_ACCES))
+    print("(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)")
     sys.stdout.flush()
     if navigateur:
         ouvrir_navigateur(url)

@@ -13,14 +13,17 @@ Ce que fait l'outil :
      passe des secrets KV ne sont pas gardés pendant l'analyse : ils sont relus dans Vault à l'usage.
   4. Connexion aux bases PostgreSQL, MongoDB, Elasticsearch, Oracle et SQL Server avec les comptes
      lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Certificat d'autorité commun à
-     toutes les bases : fichier dbaasexplorer.pem posé à côté du script.
+     toutes les bases : Paramètres › « Certificat des bases » (à défaut, dbaasexplorer.pem à côté du script) ;
+     un certificat propre à une base se choisit dans sa fiche.
   5. Explorateur d'objets (bases, schémas, tables, vues, colonnes, collections, index) et éditeur
      de requêtes (SQL, commandes façon mongosh, requêtes façon Kibana Dev Tools).
      Lecture seule par défaut ; « Autoriser l'écriture » se coche onglet par onglet, avec confirmation.
+     En écriture (SQL), chaque exécution est « tout ou rien » : en cas d'erreur, retour au point d'avant
+     l'exécution, la transaction continue ; COMMIT par « Valider (COMMIT) » ou en tapant COMMIT seul.
   6. Journal d'audit dbaasexplorer.log (à côté du script, une ligne JSON par événement), avec l'identité
-     Vault, le namespace et le compte de la base : connexions, type de chaque requête (lecture comprise) et
-     son issue, refus de la lecture seule, déverrouillage de l'écriture, COMMIT, ROLLBACK. Journal impossible
-     à écrire : ni connexion, ni requête, ni déverrouillage.
+     Vault, le namespace et le compte de la base : connexions, type et tables de chaque requête (lecture
+     comprise) et son issue, refus de la lecture seule, déverrouillage de l'écriture, COMMIT, ROLLBACK.
+     Journal impossible à écrire : ni connexion, ni requête, ni déverrouillage.
 
 Pilotes (dans le venv, sans droits administrateur) :
   ~/mac/explorer/venv/bin/pip install "psycopg[binary]" pymongo oracledb pymssql
@@ -38,7 +41,7 @@ Python 3.9+, PySide6-Essentials (QtCore, QtGui, QtWidgets), bibliothèque standa
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.4"           # à augmenter à chaque modification
+VERSION = "1.5"           # à augmenter à chaque modification
 VERSION_DATE = "07/12/2026"
 
 import base64
@@ -265,7 +268,7 @@ def message_pilote_absent(moteur):
 # ======================================================================
 
 _CERTS = {"pem": [], "fichiers": {}, "dossier": ""}
-_PROXY_AUTO = {"url": "", "exclusions": [], "pac": ""}
+_PROXY_AUTO = {"url": "", "exclusions": []}
 
 
 def exporter_certificats_mac():
@@ -330,42 +333,8 @@ def detecter_proxy():
             exclusions += list(reglages.get("exceptions", []) or [])
         except Exception:
             pass
-        # Fichier de configuration automatique (PAC) : son adresse seulement (lu plus tard, à la demande)
-        try:
-            r = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, timeout=10)
-            texte = r.stdout.decode("utf-8", "replace")
-            actif = re.search(r"ProxyAutoConfigEnable\s*:\s*1", texte)
-            m = re.search(r"ProxyAutoConfigURLString\s*:\s*(\S+)", texte)
-            if actif and m:
-                _PROXY_AUTO["pac"] = m.group(1)
-        except Exception:
-            pass
     _PROXY_AUTO["url"] = url
     _PROXY_AUTO["exclusions"] = exclusions
-
-
-def proxies_du_pac(net):
-    """Proxys cités dans le fichier PAC du Mac (« PROXY hote:port »), dans l'ordre. Le PAC est un
-    programme JavaScript que l'outil n'exécute pas : il en tire seulement les adresses proposées."""
-    pac = _PROXY_AUTO.get("pac") or ""
-    if not pac:
-        return []
-    if pac.startswith("file://"):
-        chemin = urllib.parse.unquote(urllib.parse.urlsplit(pac).path)
-        if not fichier_ordinaire(chemin):
-            raise HttpError(0, "Fichier PAC introuvable ou pas un fichier ordinaire : %s" % chemin)
-        with open(chemin, "r", encoding="utf-8", errors="replace") as f:
-            texte = f.read(500000)
-    else:
-        status, _h, brut = net.requete("GET", pac, delai=10, sans_proxy=True)
-        if status != 200:
-            raise HttpError(status, "Fichier PAC illisible (%d) : %s" % (status, pac))
-        texte = brut.decode("utf-8", "replace")
-    vus = []
-    for p in re.findall(r"PROXY\s+([\w.\-]+:\d+)", texte):
-        if p not in vus:
-            vus.append(p)
-    return vus
 
 
 # ======================================================================
@@ -399,55 +368,6 @@ def dossier_config():
 
 MAX_ADRESSES = 20
 
-_CLES_PAAS = {"proxyMode": "proxyMode", "proxy": "proxy", "proxyUrl": "proxy", "httpsProxy": "proxy",
-              "iamUrl": "iam", "iam_url": "iam", "iamURL": "iam", "caFile": "caFile"}
-
-
-_PROXY_MODES = ("auto", "none", "aucun", "manuel", "manual", "system", "systeme")
-
-
-def reglages_paas():
-    """Réglages réseau de PaaS Explorer sur ce Mac (proxy, adresses IAM, certificat d'entreprise), pour
-    joindre IBM Cloud de la même façon. Lecture seule ; PaaS Explorer n'enregistre aucun secret."""
-    res = {"proxyMode": "", "proxy": "", "iam": [], "caFile": "", "fichier": ""}
-    racine = os.path.dirname(dossier_config())
-    for nom in ("PaaS Explorer", "PaaSExplorer"):
-        chemin = os.path.join(racine, nom, "config.json")
-        if not fichier_ordinaire(chemin):
-            continue
-        try:
-            with open(chemin, "r", encoding="utf-8") as f:
-                donnees = json.load(f)
-        except Exception:
-            continue
-        trouve = {"iam": []}
-
-        def parcourir(d, prof=0):
-            if prof > 6:
-                return
-            if isinstance(d, dict):
-                for k, v in d.items():
-                    cle = _CLES_PAAS.get(k)
-                    if cle == "proxy" and isinstance(v, str) and v.strip().lower() in _PROXY_MODES:
-                        continue                # « auto », « none » : un mode de PaaS Explorer, pas une adresse
-                    if cle and isinstance(v, str) and v.strip():
-                        if cle == "iam":
-                            if v.strip() not in trouve["iam"]:
-                                trouve["iam"].append(v.strip())
-                        elif cle not in trouve:
-                            trouve[cle] = v.strip()
-                    else:
-                        parcourir(v, prof + 1)
-            elif isinstance(d, list):
-                for v in d[:200]:
-                    parcourir(v, prof + 1)
-        parcourir(donnees)
-        res.update(trouve)
-        res["fichier"] = chemin
-        break
-    return res
-
-
 class Config:
     """Réglages enregistrés. Jamais de jeton ni de mot de passe ici : ils restent en mémoire.
 
@@ -458,7 +378,7 @@ class Config:
               "limiteLignes": 1000, "lireKv": True, "maxSecretsKv": 300, "filtreKv": "",
               "verifierTlsBases": True, "revoquerBaux": True, "masquerIndexSysteme": True,
               "retourLigne": False, "separateur": "", "certificatsBases": {},
-              "nomsTlsBases": {}, "ibmCompte": "", "proxyIbm": "", "ibmPrive": False}
+              "nomsTlsBases": {}, "certificatBases": ""}
 
     def __init__(self):
         self.dossier = dossier_config()
@@ -558,7 +478,7 @@ class HttpError(Exception):
         return self.message
 
 
-DEBIT_PAR_SECONDE = 10     # requêtes HTTP par seconde en moyenne (Vault, IBM Cloud, Elasticsearch)
+DEBIT_PAR_SECONDE = 10     # requêtes HTTP par seconde en moyenne (Vault, Elasticsearch)
 DEBIT_POINTE = 20          # pointe permise
 
 
@@ -653,7 +573,7 @@ class Network:
 
     def requete(self, methode, url, entetes=None, corps=None, delai=30, sans_proxy=False, contexte=None,
                 proxy_force=""):
-        """proxy_force : « hote:port » imposé pour cette requête (proxy d'IBM Cloud, par exemple)."""
+        """proxy_force : « hote:port » imposé pour cette requête."""
         u = urllib.parse.urlsplit(url)
         if u.scheme not in ("https", "http") or not u.hostname:
             raise HttpError(0, "Adresse invalide : %s" % url)
@@ -854,6 +774,8 @@ def duree_lisible(secondes):
 # ======================================================================
 
 LIBELLES_ORIGINE = {
+    "saisi": "Compte saisi à la main",
+    "manuelle": "Connexion manuelle",
     "statique": "Rôle statique",
     "dynamique": "Rôle dynamique (compte temporaire)",
     "kv": "Secret KV",
@@ -886,7 +808,7 @@ class Compte:
         return self.origine == "statique" or (self.origine in ("kv", "chaine") and self.lisible and bool(self.cle_mdp))
 
     def connectable(self):
-        return self.origine in ("statique", "dynamique") or self.a_mdp()
+        return self.origine in ("statique", "dynamique", "saisi", "manuelle") or self.a_mdp()
 
     def copie(self):
         c = Compte(self.nom, self.utilisateur, self.origine, self.ns, self.chemin, self.details, self.cle_mdp,
@@ -1542,15 +1464,30 @@ def chemin_certificat_commun():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), FICHIER_CERTIFICAT_COMMUN)
 
 
-def certificat_commun():
-    """Certificat(s) d'autorité commun(s) à toutes les bases (le même partout chez IBM Cloud Databases) :
-    fichier dbaasexplorer.pem posé à côté du script. "" s'il n'y est pas ; ErreurOutil s'il est illisible."""
+def certificat_bases_utilise(reglages=None):
+    """(chemin, origine) du certificat d'autorité commun à toutes les bases : celui choisi dans les
+    Paramètres (« parametres »), sinon dbaasexplorer.pem à côté du script (« script »), sinon ("", "")."""
+    choisi = str((reglages or {}).get("certificatBases") or "").strip()
+    if choisi:
+        return os.path.expanduser(choisi), "parametres"
     chemin = chemin_certificat_commun()
-    if not os.path.lexists(chemin):
+    if os.path.lexists(chemin):
+        return chemin, "script"
+    return "", ""
+
+
+def certificat_commun(reglages=None):
+    """Certificat(s) d'autorité commun(s) à toutes les bases (le même partout chez IBM Cloud Databases).
+    "" s'il n'y en a pas ; ErreurOutil s'il est introuvable ou illisible."""
+    chemin, origine = certificat_bases_utilise(reglages)
+    if not chemin:
         return ""
     try:
         return lire_certificats_fichier(chemin)
     except ValueError as e:
+        if origine == "parametres":
+            raise ErreurOutil("%s\nParamètres › « Certificat des bases » : choisissez le certificat d'autorité des "
+                              "bases (PEM), ou videz le champ." % e)
         raise ErreurOutil("%s\nRemplacez %s (à côté du script) par le certificat d'autorité des bases au format "
                           "PEM." % (e, FICHIER_CERTIFICAT_COMMUN))
 
@@ -1687,6 +1624,233 @@ def type_instruction_sql(instruction, dialecte):
     if v == "execute":
         return "EXEC"
     return v.upper()
+
+
+def _jetons_sql(texte, dialecte):
+    """Jetons d'une instruction : (« mot », texte), (« nom », identifiant entre guillemets ou crochets),
+    (« chaine », ""), (« sym », caractère). Commentaires et chaînes sautés."""
+    jetons, i, n = [], 0, len(texte)
+    while i < n:
+        c = texte[i]
+        if c.isspace():
+            i += 1
+        elif texte.startswith("--", i):
+            fin = texte.find("\n", i)
+            i = n if fin < 0 else fin
+        elif texte.startswith("/*", i):
+            fin = texte.find("*/", i + 2)
+            i = n if fin < 0 else fin + 2
+        elif c == "'" or (c in "NnEe" and texte.startswith("'", i + 1) and (i == 0 or not texte[i - 1].isalnum())):
+            k = texte.index("'", i) + 1
+            while k < n:
+                if texte[k] == "'":
+                    if k + 1 < n and texte[k + 1] == "'":
+                        k += 2
+                        continue
+                    break
+                k += 1
+            jetons.append(("chaine", ""))
+            i = k + 1
+        elif c == '"' or (c == "[" and dialecte == "mssql") or (c == "`"):
+            ferme = "]" if c == "[" else c
+            k, morceaux = i + 1, []
+            while k < n:
+                if texte[k] == ferme:
+                    if k + 1 < n and texte[k + 1] == ferme:
+                        morceaux.append(ferme)
+                        k += 2
+                        continue
+                    break
+                morceaux.append(texte[k])
+                k += 1
+            jetons.append(("nom", "".join(morceaux)))
+            i = k + 1
+        elif c == "$" and dialecte == "postgres" and re.match(r"\$([A-Za-z_]\w*)?\$", texte[i:]):
+            balise = re.match(r"\$([A-Za-z_]\w*)?\$", texte[i:]).group(0)
+            fin = texte.find(balise, i + len(balise))
+            jetons.append(("chaine", ""))
+            i = n if fin < 0 else fin + len(balise)
+        elif c.isalpha() or c in "_@#":
+            m = re.match(r"[\w@#$]+", texte[i:])
+            jetons.append(("mot", m.group(0)))
+            i += len(m.group(0))
+        elif c.isdigit():
+            m = re.match(r"[\d.]+", texte[i:])
+            jetons.append(("nombre", m.group(0)))
+            i += len(m.group(0))
+        else:
+            jetons.append(("sym", c))
+            i += 1
+    return jetons
+
+
+_MOTS_SQL = {"select", "from", "where", "group", "order", "by", "having", "limit", "offset", "fetch", "union",
+             "intersect", "except", "minus", "join", "inner", "left", "right", "full", "outer", "cross", "natural",
+             "on", "using", "set", "values", "into", "as", "with", "returning", "for", "update", "delete", "insert",
+             "merge", "when", "then", "matched", "not", "and", "or", "lateral", "only", "table", "window", "connect",
+             "start", "pivot", "unpivot", "partition", "sample", "tablesample", "default", "output", "option",
+             "top", "nolock", "apply", "if", "exists", "cascade", "restrict", "purge", "go", "is", "null", "in",
+             "outer", "all", "distinct", "case", "end", "else", "between", "like", "row", "rows", "first", "next",
+             "only", "share", "nowait", "skip", "locked", "of", "do", "nothing", "conflict", "primary", "key",
+             "references", "constraint", "check", "unique", "index", "view", "add", "column", "rename", "to",
+             "modify", "drop", "alter", "create", "truncate", "materialized", "temporary", "temp", "global",
+             "local", "unlogged", "replace", "or", "concurrently", "e", "n"}
+_OBJETS_TABLE = {"table": "table", "view": "vue", "index": "index"}
+
+
+def tables_sql(instruction, dialecte):
+    """Tables (et vues) nommées dans une instruction SQL, dans l'ordre : FROM, JOIN, UPDATE, INSERT INTO,
+    DELETE FROM, MERGE INTO / USING, TRUNCATE, CREATE / ALTER / DROP TABLE ou VIEW, CREATE INDEX … ON.
+    Les noms de CTE (WITH x AS), les sous-requêtes, les fonctions et DUAL ne sont pas des tables."""
+    j = _jetons_sql(instruction, dialecte)
+    n = len(j)
+    tables, cte = [], set()
+
+    def est_nom(k):
+        return k < n and (j[k][0] == "nom" or (j[k][0] == "mot" and j[k][1].lower() not in _MOTS_SQL
+                                               and not j[k][1].startswith("@")))
+
+    def lire_nom(k, fonction_possible=False):
+        """(nom qualifié, position suivante) ou (None, k). Après FROM / JOIN, « nom( » est une fonction."""
+        if not est_nom(k):
+            return None, k
+        morceaux = [j[k][1]]
+        k += 1
+        while k + 1 < n and j[k] == ("sym", ".") and (j[k + 1][0] in ("nom", "mot")):
+            morceaux.append(j[k + 1][1])
+            k += 2
+        if fonction_possible and k < n and j[k] == ("sym", "("):   # generate_series(…), TABLE(…)
+            return None, k
+        return ".".join(morceaux), k
+
+    def ajouter(nom):
+        if nom and nom.lower() not in ("dual",) and nom not in tables:
+            tables.append(nom)
+
+    def sauter_alias(k):
+        if k < n and j[k][0] == "mot" and j[k][1].lower() == "as":
+            k += 1
+            return k + 1 if k < n and j[k][0] in ("mot", "nom") else k
+        if est_nom(k):
+            return k + 1
+        return k
+
+    # noms des CTE
+    for k in range(n - 2):
+        if j[k][0] in ("mot", "nom") and j[k + 1][0] == "mot" and j[k + 1][1].lower() == "as" \
+                and j[k + 2] == ("sym", "(") and k > 0 and (j[k - 1] == ("sym", ",")
+                                                            or (j[k - 1][0] == "mot"
+                                                                and j[k - 1][1].lower() in ("with", "recursive"))):
+            cte.add(j[k][1].lower())
+    premier = j[0][1].lower() if n and j[0][0] == "mot" else ""
+    k = 0
+    while k < n:
+        t, v = j[k]
+        m = v.lower() if t == "mot" else ""
+        precedent = j[k - 1][1].lower() if k > 0 and j[k - 1][0] == "mot" else ""
+        if m in ("from", "join", "using") or (m == "into" and precedent in ("insert", "merge", "replace")) \
+                or (m == "into" and premier == "select" and dialecte in ("mssql", "postgres")):
+            k += 1
+            while k < n and j[k][0] == "mot" and j[k][1].lower() in ("only", "lateral"):
+                k += 1
+            while True:
+                nom, k2 = lire_nom(k, fonction_possible=m != "into")
+                if not nom:
+                    break
+                ajouter(nom)
+                k = sauter_alias(k2) if m != "into" else k2
+                if m == "from" and k < n and j[k] == ("sym", ","):
+                    k += 1
+                    continue
+                break
+            continue
+        if m == "update" and precedent not in ("for", "do", "key", "on", "of"):
+            k += 1
+            if k < n and j[k][0] == "mot" and j[k][1].lower() == "only":
+                k += 1
+            if k < n and j[k][0] == "mot" and j[k][1].lower() == "top":   # UPDATE TOP (10) t
+                k += 1
+                if k < n and j[k] == ("sym", "("):
+                    while k < n and j[k] != ("sym", ")"):
+                        k += 1
+                    k += 1
+            nom, k = lire_nom(k)
+            ajouter(nom)
+            continue
+        if m == "delete":
+            k += 1
+            if k < n and j[k][0] == "mot" and j[k][1].lower() == "from":
+                continue                                    # traité par « from »
+            nom, k = lire_nom(k)                            # Oracle : DELETE t WHERE …
+            ajouter(nom)
+            continue
+        if m in ("truncate", "lock") or (m in ("create", "alter", "drop", "comment") and k == 0):
+            k += 1
+            while k < n and j[k][0] == "mot" and j[k][1].lower() in _MOTS_SQL - {"table", "view", "index", "on"}:
+                if j[k][1].lower() in ("table", "view", "index"):
+                    break
+                k += 1
+            objet = j[k][1].lower() if k < n and j[k][0] == "mot" else ""
+            if m in ("truncate", "lock") or objet in ("table", "view"):
+                if objet in ("table", "view"):
+                    k += 1
+                while True:
+                    while k < n and j[k][0] == "mot" and j[k][1].lower() in ("if", "not", "exists", "only"):
+                        k += 1
+                    nom, k = lire_nom(k)
+                    ajouter(nom)
+                    if nom and m in ("truncate", "drop", "lock") and k < n and j[k] == ("sym", ","):
+                        k += 1
+                        continue
+                    break
+                continue
+            if objet == "index":                            # CREATE INDEX i ON t
+                while k < n and not (j[k][0] == "mot" and j[k][1].lower() == "on"):
+                    k += 1
+                nom, k = lire_nom(k + 1)
+                ajouter(nom)
+                continue
+            if m == "comment" and objet == "on":
+                k += 1
+                if k < n and j[k][0] == "mot" and j[k][1].lower() in ("table", "column"):
+                    genre = j[k][1].lower()
+                    nom, k = lire_nom(k + 1)
+                    if genre == "column" and nom and "." in nom:
+                        nom = nom.rsplit(".", 1)[0]
+                    ajouter(nom)
+                continue
+            continue
+        k += 1
+    return [x for x in tables if x.lower() not in cte][:30]
+
+
+def tables_requete(instructions, dialecte):
+    tables = []
+    for s in instructions:
+        for t in tables_sql(s, dialecte):
+            if t not in tables:
+                tables.append(t)
+    return tables[:30]
+
+
+def tables_mongo(cmd):
+    if cmd.genre == "collection":
+        return [cmd.collection]
+    if cmd.genre == "db" and cmd.args and isinstance(cmd.args[0], dict) and cmd.args[0]:
+        valeur = list(cmd.args[0].values())[0]
+        if isinstance(valeur, str) and valeur and cmd.nom in ("runCommand", "adminCommand"):
+            return [valeur]
+    if cmd.genre == "db" and cmd.nom in ("createCollection", "createView") and cmd.args \
+            and isinstance(cmd.args[0], str):
+        return [cmd.args[0]]
+    return []
+
+
+def tables_es(chemin):
+    premier = [m for m in chemin.split("?")[0].split("/") if m][:1]
+    if not premier or premier[0].startswith("_"):
+        return []
+    return [urllib.parse.unquote(x) for x in premier[0].split(",") if x][:30]
 
 
 def type_commande_mongo(cmd):
@@ -2130,7 +2294,7 @@ def obtenir_identifiants(vault, compte):
 
 
 # ======================================================================
-# IBM Cloud Databases : certificat d'autorité récupéré avec un code à usage unique
+# Adresses
 # ======================================================================
 
 def est_adresse_ip(hote):
@@ -2139,285 +2303,6 @@ def est_adresse_ip(hote):
         return True
     except (OSError, ValueError):
         return False
-
-
-SERVICES_IBM = {"postgres": ("postgresql",), "mongo": ("mongodb",), "elastic": ("elasticsearch", "opensearch")}
-
-
-class IbmCloud:
-    """Session IBM Cloud ouverte par code à usage unique (comme « ibmcloud login --sso »).
-    Lecture seule : jetons en mémoire, seuls des GET partent vers les API (plus l'échange du code).
-    Sert uniquement à lire le certificat d'autorité (public) d'une base IBM Cloud Databases."""
-    IAM = "https://iam.cloud.ibm.com"
-    COMPTES = "https://accounts.cloud.ibm.com"
-    RESSOURCES = "https://resource-controller.cloud.ibm.com"
-    DATABASES = "https://api.%s.databases.cloud.ibm.com"
-    PAGE_CODE = "https://iam.cloud.ibm.com/identity/passcode"
-    DOMAINE = ".cloud.ibm.com"
-    # Réseau privé IBM Cloud (accès par le réseau de l'entreprise, sans Internet)
-    IAM_PRIVE = "https://private.iam.cloud.ibm.com"
-    RESSOURCES_PRIVE = "https://private.resource-controller.cloud.ibm.com"
-    DATABASES_PRIVE = "https://api.%s.private.databases.cloud.ibm.com"
-
-    def __init__(self, net):
-        self.net = net
-        self._acces = ""
-        self._rafraichir = ""
-        self.expire = 0.0
-        self.compte = ""
-        self.liste_comptes = []
-        self.proxy = ""                 # « hote:port » : proxy de l'entreprise vers IBM Cloud (facultatif)
-        self.prive = False              # points d'accès privés d'IBM Cloud
-        self.iam_perso = ""             # adresse IAM reprise de PaaS Explorer
-        self.ca = ""                    # certificat d'entreprise (PaaS Explorer) pour IBM Cloud
-        self._ctx = None
-        self._ctx_cle = None
-
-    def _iam(self):
-        return (self.iam_perso or (self.IAM_PRIVE if self.prive else self.IAM)).rstrip("/")
-
-    def _ressources(self):
-        return self.RESSOURCES_PRIVE if self.prive else self.RESSOURCES
-
-    def _databases(self):
-        return self.DATABASES_PRIVE if self.prive else self.DATABASES
-
-    def _contexte(self):
-        if not self.ca:
-            return None
-        if self._ctx is None or self._ctx_cle != self.ca:
-            ctx = ssl.create_default_context()
-            ca = fichier_autorites(self.ca)
-            if ca:
-                ctx.load_verify_locations(cafile=ca)
-            self._ctx, self._ctx_cle = ctx, self.ca
-        return self._ctx
-
-    def _choisir_reseau(self):
-        """Sans proxy, si l'adresse publique d'IAM est introuvable mais que l'adresse privée répond
-        (réseau d'entreprise relié à IBM Cloud), on passe aux points d'accès privés."""
-        if self.proxy or self.iam_perso or self.prive:
-            return
-        hote = urllib.parse.urlsplit(self.IAM).hostname or ""
-        if self.net._proxy_pour(hote):
-            return
-        try:
-            resoudre_autorise(hote, 443)
-            return
-        except socket.gaierror:
-            pass
-        u = urllib.parse.urlsplit(self.IAM_PRIVE)
-        try:
-            resoudre_autorise(u.hostname or "", u.port or 443)
-            # le nom privé existe aussi dans le DNS public : on vérifie qu'il est vraiment joignable
-            socket.create_connection((u.hostname, u.port or 443), timeout=4).close()
-        except OSError:
-            return
-        self.prive = True
-
-    def ouverte(self):
-        return bool(self._acces) and time.time() < self.expire - 60
-
-    def _appel(self, methode, url, corps=None, form=None, bearer=True):
-        u = urllib.parse.urlsplit(url)
-        if u.scheme != "https" or not (u.hostname or "").endswith(self.DOMAINE):
-            raise ErreurOutil("Adresse IBM Cloud inattendue, refusée : %s" % url)
-        entetes = {"Accept": "application/json", "User-Agent": "%s/%s" % (APP_NAME.replace(" ", "-"), VERSION)}
-        donnees = None
-        if form is not None:
-            donnees = urllib.parse.urlencode(form).encode("utf-8")
-            entetes["Content-Type"] = "application/x-www-form-urlencoded"
-            entetes["Authorization"] = "Basic " + base64.b64encode(b"bx:bx").decode("ascii")
-        elif bearer:
-            entetes["Authorization"] = "Bearer " + self._acces
-        status, _h, brut = self.net.requete(methode, url, entetes, donnees, proxy_force=self.proxy,
-                                            contexte=self._contexte())
-        try:
-            rep = json.loads(brut.decode("utf-8")) if brut else {}
-        except Exception:
-            rep = {}
-        if status == 200:
-            return rep
-        detail = ""
-        if isinstance(rep, dict):
-            detail = rep.get("errorMessage") or rep.get("message") or ""
-            if not detail and isinstance(rep.get("errors"), list) and rep["errors"]:
-                e0 = rep["errors"][0]
-                detail = e0.get("message", "") if isinstance(e0, dict) else str(e0)
-        raise HttpError(status, "IBM Cloud a répondu %d%s" % (status, (" : " + str(detail)) if detail else ""),
-                        str(detail))
-
-    def _jetons(self, rep):
-        self._acces = rep.get("access_token") or ""
-        self._rafraichir = rep.get("refresh_token") or self._rafraichir
-        self.expire = time.time() + int(rep.get("expires_in") or 3600)
-        if not self._acces:
-            raise ErreurOutil("IBM Cloud n'a pas renvoyé de jeton.")
-
-    def connecter(self, code):
-        """Échange le code à usage unique contre un jeton (le code ne sert qu'une fois)."""
-        code = (code or "").strip()
-        if not code:
-            raise ErreurOutil("Indiquez un code à usage unique.")
-        self._choisir_reseau()
-        try:
-            rep = self._appel("POST", self._iam() + "/identity/token",
-                              form={"grant_type": "urn:ibm:params:oauth:grant-type:passcode",
-                                    "passcode": code, "response_type": "cloud_iam"})
-        except HttpError as e:
-            if e.status in (400, 401):
-                raise ErreurOutil("Code refusé par IBM Cloud (déjà utilisé ou expiré) : prenez-en un nouveau.")
-            raise
-        self.compte = ""
-        self._jetons(rep)
-
-    def comptes(self):
-        """[(guid, nom)] des comptes IBM Cloud accessibles (à défaut : le compte inscrit dans le jeton)."""
-        try:
-            return self._comptes()
-        except HttpError as e:
-            guid = compte_du_jeton(self._acces)
-            if guid and e.status in (0, 403, 404):
-                return [(guid, "compte %s (du jeton)" % guid[:8])]
-            raise
-
-    def _comptes(self):
-        res, url = [], self.COMPTES + "/coe/v2/accounts"
-        for _page in range(10):
-            rep = self._appel("GET", url)
-            for r in rep.get("resources") or []:
-                guid = (r.get("metadata") or {}).get("guid") or ""
-                nom = (r.get("entity") or {}).get("name") or guid
-                if guid:
-                    res.append((guid, nom))
-            suivant = rep.get("next_url") or ""
-            if not suivant:
-                break
-            url = suivant if suivant.startswith("https://") else self.COMPTES + suivant
-        return res
-
-    def choisir_compte(self, guid):
-        if guid == self.compte:
-            return
-        rep = self._appel("POST", self._iam() + "/identity/token",
-                          form={"grant_type": "refresh_token", "refresh_token": self._rafraichir,
-                                "bss_account": guid})
-        self._jetons(rep)
-        self.compte = guid
-
-    def deploiements(self, moteur):
-        """Instances IBM Cloud Databases du moteur : [{nom, crn, guid, region}]."""
-        mots = SERVICES_IBM.get(moteur, ())
-        res, url = [], self._ressources() + "/v2/resource_instances?type=service_instance&limit=100"
-        for _page in range(30):
-            rep = self._appel("GET", url)
-            for r in rep.get("resources") or []:
-                crn = r.get("crn") or ""
-                morceaux = crn.split(":")
-                service = morceaux[4] if len(morceaux) > 5 else ""
-                if service.startswith("databases-for-") and any(m in service for m in mots):
-                    res.append({"nom": r.get("name") or "?", "crn": crn, "guid": (r.get("guid") or "").lower(),
-                                "region": r.get("region_id") or morceaux[5], "service": service})
-            suivant = rep.get("next_url") or ""
-            if not suivant:
-                break
-            url = suivant if suivant.startswith("https://") else self._ressources() + suivant
-        return res
-
-    def connexion(self, dep):
-        """Informations de connexion publiques et privées d'un déploiement : (hôtes, [pem])."""
-        hotes, pems, erreurs = [], [], []
-        racine = (self._databases() % dep["region"]) + "/v5/ibm/deployments/" + urllib.parse.quote(dep["crn"], safe="")
-        for type_point in ("public", "private"):
-            try:
-                rep = self._appel("GET", racine + "/users/database/admin/connections/" + type_point)
-            except HttpError as e:
-                erreurs.append(e)
-                continue
-            hotes.extend(_hotes_ibm(rep.get("connection") or rep))
-            for _c, p in certificats_du_secret(rep):
-                if p not in pems:
-                    pems.append(p)
-        if not pems and erreurs:
-            raise erreurs[0]
-        return hotes, pems
-
-    def trouver(self, base, deps, avancement=None):
-        """Déploiement qui sert la base : par le guid dans le nom d'hôte, sinon par l'hôte (ou le port quand
-        Vault ne donne qu'une adresse IP) lu dans ses informations de connexion. -> (dep, hôtes, pems) ou None."""
-        hote, port = (base.hotes[0] if base.hotes else ("", 0))
-        if not hote and base.url_es:
-            u = urllib.parse.urlsplit(base.url_es)
-            hote, port = u.hostname or "", u.port or 0
-        hote = (hote or "").lower()
-        premier = hote.split(".")[0]
-        for dep in deps:
-            if dep["guid"] and (premier == dep["guid"] or hote.startswith(dep["guid"])):
-                hotes, pems = self.connexion(dep)
-                return dep, hotes, pems
-        ip = est_adresse_ip(hote)
-        trouves = []
-        for k, dep in enumerate(deps[:60]):
-            if avancement:
-                avancement("Recherche de la base : %d/%d (%s)" % (k + 1, min(len(deps), 60), dep["nom"]))
-            try:
-                hotes, pems = self.connexion(dep)
-            except Exception:
-                continue
-            for h, p in hotes:
-                if (not ip and h.lower() == hote) or (ip and port and int(p) == int(port)):
-                    trouves.append((dep, hotes, pems))
-                    break
-        return trouves[0] if len(trouves) == 1 else None
-
-
-def compte_du_jeton(jeton):
-    """Compte IBM Cloud (bss) inscrit dans un jeton IAM, sans vérifier la signature (simple lecture)."""
-    try:
-        charge = jeton.split(".")[1]
-        donnees = json.loads(base64.urlsafe_b64decode(charge + "=" * (-len(charge) % 4)).decode("utf-8"))
-        return str((donnees.get("account") or {}).get("bss") or "")
-    except Exception:
-        return ""
-
-
-def _hotes_ibm(donnees, profondeur=0):
-    """(hôte, port) trouvés dans une réponse « connections » d'IBM Cloud Databases."""
-    res = []
-    if profondeur > 6:
-        return res
-    if isinstance(donnees, dict):
-        if donnees.get("hostname") and donnees.get("port"):
-            try:
-                res.append((str(donnees["hostname"]), int(donnees["port"])))
-            except (TypeError, ValueError):
-                pass
-        for v in donnees.values():
-            res.extend(_hotes_ibm(v, profondeur + 1))
-    elif isinstance(donnees, list):
-        for v in donnees[:50]:
-            res.extend(_hotes_ibm(v, profondeur + 1))
-    return res
-
-
-def enregistrer_certificat_base(config, base, pems, nom_hote=""):
-    """Range le certificat public dans le dossier des réglages et l'associe à la base (hôte:port).
-    Si Vault ne donne qu'une IP, retient le vrai nom du serveur pour vérifier le certificat."""
-    dossier = os.path.join(config.dossier, "certificats")
-    os.makedirs(dossier, mode=0o700, exist_ok=True)
-    cle = base.cle_certificat()
-    chemin = os.path.join(dossier, re.sub(r"[^\w.\-]+", "_", cle) + ".pem")
-    with open(chemin, "w", encoding="ascii") as f:
-        f.write("\n".join(pems) + "\n")
-    certs = dict(config.get("certificatsBases") or {})
-    certs[cle] = chemin
-    config.set("certificatsBases", certs)
-    if nom_hote:
-        noms = dict(config.get("nomsTlsBases") or {})
-        noms[cle] = nom_hote
-        config.set("nomsTlsBases", noms)
-    config.enregistrer()
-    return chemin
 
 
 # ======================================================================
@@ -3211,6 +3096,7 @@ class Connecteur:
         self.version = ""
         self.base_courante = base.base or ""
         self.audit = {}                 # namespace, Vault, compte Vault : posé à l'ouverture de l'onglet
+        self.info_journal = {}          # issue de la dernière exécution (transaction annulée, COMMIT implicite…)
         self.identite_audit = None      # identité Vault de qui a déverrouillé l'écriture
         self.session_audit = base64.b32encode(os.urandom(5)).decode("ascii").lower()
 
@@ -3255,32 +3141,35 @@ class Connecteur:
             else:
                 self.journal("ecriture_retiree", sans_echec=True)
 
-    def controler_lecture(self, types, verification):
+    def controler_lecture(self, types, verification, tables=None):
         """Lecture seule : refuse ce qui n'est pas une lecture ; le refus est inscrit au journal."""
         if self.ecriture:
             return
         try:
             verification()
         except RefusLectureSeule as e:
-            self.journal("requete_refusee", sans_echec=True, types_requete=types, mode="lecture",
-                         raison=str(e).split("\n")[0][:200])
+            self.journal("requete_refusee", sans_echec=True, types_requete=types, tables=tables or [],
+                         mode="lecture", raison=str(e).split("\n")[0][:200])
             raise
 
-    def executer_journalise(self, types, fonction):
+    def executer_journalise(self, types, fonction, tables=None):
         """Toute requête, lecture comprise : son type est inscrit avant (sinon elle n'est pas lancée), puis
         son issue (lignes lues ou concernées, jamais leur contenu)."""
         if not self.identite_audit:
             raise ErreurOutil("Identité Vault inconnue : la requête n'est pas lancée (le journal d'audit doit dire "
                               "qui la fait). Reconnectez-vous à Vault.")
         mode = "ecriture" if self.ecriture else "lecture"
-        self.journal("requete", types_requete=types, mode=mode, instructions=len(types))
+        tables = list(tables or [])
+        self.journal("requete", types_requete=types, tables=tables, mode=mode, instructions=len(types))
+        self.info_journal = {}
         try:
             resultats = fonction()
         except Exception as e:
-            self.journal("resultat", sans_echec=True, types_requete=types, mode=mode, statut="erreur",
-                         erreur=message_erreur(e).split("\n")[0][:200])
+            self.journal("resultat", sans_echec=True, types_requete=types, tables=tables, mode=mode,
+                         statut="erreur", erreur=message_erreur(e).split("\n")[0][:200], **self.info_journal)
             raise
-        champs = {"types_requete": types, "mode": mode, "statut": "ok"}
+        champs = {"types_requete": types, "tables": tables, "mode": mode, "statut": "ok"}
+        champs.update(self.info_journal)
         lues = [len(r.lignes) for r in resultats if r.colonnes]
         if lues:
             champs["lignes_lues"] = sum(lues)
@@ -3289,6 +3178,10 @@ class Connecteur:
             champs["lignes_concernees"] = sum(comptes)
         self.journal("resultat", sans_echec=True, **champs)
         return resultats
+
+    def avertissement(self, texte):
+        """Question à poser avant d'exécuter (texte), "" s'il n'y en a pas."""
+        return ""
 
     # à fournir
     def ouvrir(self):
@@ -3327,7 +3220,7 @@ class Connecteur:
     def certificats_base(self):
         """Certificats des bases : dbaasexplorer.pem à côté du script (commun à toutes), ceux trouvés dans
         Vault, plus le fichier choisi dans la fiche."""
-        morceaux = [p for p in (certificat_commun(), self.base.ca_pem) if p]
+        morceaux = [p for p in (certificat_commun(self.reglages), self.base.ca_pem) if p]
         manuel = (self.reglages.get("certificatsBases") or {}).get(self.base.cle_certificat()) or ""
         if manuel:
             try:
@@ -3380,9 +3273,12 @@ def aide_tls(base, texte, reglages):
     else:
         lignes.append("le certificat de %s est signé par une autorité que l'outil ne connaît pas (autorité propre "
                       "au service DBaaS, autorité interne, ou certificat autosigné)." % hote)
-    commun = os.path.isfile(chemin_certificat_commun())
+    chemin_commun, origine = certificat_bases_utilise(reglages)
+    commun = bool(chemin_commun) and fichier_ordinaire(chemin_commun)
     if commun:
-        lignes.append("%s (à côté du script), utilisé mais insuffisant." % FICHIER_CERTIFICAT_COMMUN)
+        lignes.append("Certificat des bases (%s), utilisé mais insuffisant." % (
+            "Paramètres : " + chemin_court(chemin_commun) if origine == "parametres"
+            else FICHIER_CERTIFICAT_COMMUN + " à côté du script"))
     if base.ca_pem:
         lignes.append("Autorité trouvée dans Vault (%s), utilisée mais insuffisante." % base.ca_source)
     if (reglages.get("certificatsBases") or {}).get(base.cle_certificat()):
@@ -3391,13 +3287,13 @@ def aide_tls(base, texte, reglages):
     lignes.append("")
     lignes.append("Que faire :")
     if not commun:
-        lignes.append("  • posez le certificat d'autorité des bases (PEM) dans « %s », à côté du script : il sert "
-                      "pour toutes les bases ;" % FICHIER_CERTIFICAT_COMMUN)
-    if base.moteur in SERVICES_IBM:
-        lignes.append("  • base IBM Cloud Databases : « Récupérer chez IBM Cloud… » lit le certificat avec un code à "
-                      "usage unique IBM (et le vrai nom du serveur si Vault ne donne qu'une adresse IP) ;")
-    lignes.append("  • fiche de la base › « Certificat de la base… » : choisir le certificat d'autorité fourni par le "
-                  "service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ;")
+        lignes.append("  • Paramètres › « Certificat des bases » : choisissez le certificat d'autorité commun à "
+                      "toutes les bases (PEM, celui d'IBM Cloud Databases) ;")
+    if base.source == "manuel":
+        lignes.append("  • fenêtre « Connexion manuelle » › Certificat : choisir l'autorité de cette base (.pem, .crt) ;")
+    else:
+        lignes.append("  • fiche de la base › « Certificat de la base… » : choisir le certificat d'autorité fourni par "
+                      "le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ;")
     lignes.append("  • ou, pour une autorité d'entreprise : fenêtre de connexion à Vault › Avancé › certificat ;")
     if base.moteur == "postgres":
         demande = sslmode_demande(base.options)
@@ -3451,6 +3347,38 @@ def _ouvrir_avec_verrou(fonction):
         raise
 
 
+POINT_EXECUTION = "dbaas_explorer_exec"
+_DDL_ORACLE = {"CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "RENAME", "COMMENT", "AUDIT", "NOAUDIT",
+               "PURGE", "FLASHBACK", "ANALYZE"}
+
+
+def est_ddl_oracle(instruction):
+    return type_instruction_sql(instruction, "oracle").split(" ")[0] in _DDL_ORACLE
+
+
+def controle_transaction(instruction, dialecte):
+    """« commit » / « rollback » pour un COMMIT / ROLLBACK tapé, « autre » pour BEGIN, SAVEPOINT, SET
+    TRANSACTION…, None pour une instruction ordinaire (bloc PL/SQL ou T-SQL BEGIN…END compris)."""
+    mots = re.findall(r"[a-z_][a-z0-9_$#]*", code_sql(instruction, dialecte).lower())
+    if not mots:
+        return None
+    v, suite = mots[0], mots[1:]
+    w = suite[0] if suite else ""
+    if v == "commit" or (dialecte == "postgres" and v == "end"):
+        return "commit" if all(m in ("work", "tran", "transaction") for m in suite) else "autre"
+    if v in ("rollback", "abort"):
+        return "rollback" if all(m in ("work", "tran", "transaction") for m in suite) else "autre"
+    if v in ("savepoint", "release") or (v == "start" and w == "transaction") or (v == "set" and w == "transaction"):
+        return "autre"
+    if v == "save" and w in ("tran", "transaction"):
+        return "autre"
+    if v == "begin" and (dialecte == "postgres" or w in ("tran", "transaction", "distributed")):
+        return "autre"
+    if v == "prepare" and w == "transaction":
+        return "autre"
+    return None
+
+
 class ConnecteurSql(Connecteur):
     langage = "sql"
     cnx = None
@@ -3486,24 +3414,127 @@ class ConnecteurSql(Connecteur):
         if not instructions:
             raise ErreurOutil("Rien à exécuter.")
         types = [type_instruction_sql(s, self.dialecte) for s in instructions]
-        self.controler_lecture(types, lambda: verifier_lecture_seule(instructions, self.dialecte))
-        return self.executer_journalise(types, lambda: self._executer_sql(instructions, limite))
+        tables = tables_requete(instructions, self.dialecte)
+        self.controler_lecture(types, lambda: verifier_lecture_seule(instructions, self.dialecte), tables)
+        if self.ecriture:
+            ctl = [controle_transaction(s, self.dialecte) for s in instructions]
+            if any(ctl):
+                return self._transaction_tapee(instructions, ctl, types, tables)
+        return self.executer_journalise(types, lambda: self._executer_sql(instructions, limite), tables)
+
+    def _transaction_tapee(self, instructions, ctl, types, tables):
+        """COMMIT ou ROLLBACK tapé seul : fait comme les boutons (et inscrit au journal). BEGIN, SAVEPOINT,
+        SET TRANSACTION… ou COMMIT au milieu d'autres instructions : refusé, l'outil gère la transaction."""
+        if len(instructions) == 1 and ctl[0] in ("commit", "rollback"):
+            if not self.identite_audit:
+                raise ErreurOutil("Identité Vault inconnue : rien n'est lancé. Reconnectez-vous à Vault.")
+            if ctl[0] == "commit":
+                self.valider()
+                return [Resultat(message="COMMIT effectué : les modifications sont enregistrées.")]
+            self.annuler_transaction()
+            return [Resultat(message="ROLLBACK effectué : les modifications non validées sont annulées.")]
+        self.journal("requete_refusee", sans_echec=True, types_requete=types, tables=tables, mode="ecriture",
+                     raison="instruction de transaction")
+        raise ErreurOutil("« %s » refusé : l'outil gère lui-même la transaction (retour au point d'avant "
+                          "l'exécution en cas d'erreur, inscription au journal).\nUtilisez « Valider (COMMIT) » ou "
+                          "« Annuler (ROLLBACK) », ou tapez COMMIT ou ROLLBACK seul."
+                          % next(t for t, c in zip(types, ctl) if c))
+
+    # --- transaction en écriture : chaque exécution est « tout ou rien » ---
+    # Avant chaque exécution (un clic sur « Exécuter »), un point de sauvegarde. Si une instruction échoue,
+    # retour à ce point : rien de cette exécution n'est appliqué, les exécutions précédentes restent en
+    # attente de COMMIT et la transaction continue (plus besoin de décocher puis recocher l'écriture).
+    # Si le serveur a abandonné toute la transaction, ROLLBACK complet et nouvelle transaction, avec un
+    # message clair. Oracle : statement par statement déjà atomique, mais le DDL valide tout seul.
+    _SQL_POINT = {"postgres": ("SAVEPOINT %s", "ROLLBACK TO SAVEPOINT %s", "RELEASE SAVEPOINT %s"),
+                  "oracle": ("SAVEPOINT %s", "ROLLBACK TO SAVEPOINT %s", ""),
+                  "mssql": ("SAVE TRANSACTION %s", "ROLLBACK TRANSACTION %s", "")}
+
+    def _point(self, cur, etape):
+        sql = self._SQL_POINT.get(self.dialecte, ("", "", ""))[etape]
+        if sql:
+            cur.execute(sql % POINT_EXECUTION)
+        return bool(sql)
+
+    def _transaction_ouverte(self, cur):
+        """Le serveur a-t-il des modifications non validées ? True / False, None si on ne sait pas."""
+        try:
+            if self.dialecte == "postgres":
+                version = getattr(getattr(self.cnx, "info", None), "server_version", None) or \
+                    getattr(self.cnx, "server_version", 0)
+                if int(version or 0) < 100000:
+                    return None                         # une requête qui échoue ferait échouer la transaction
+                cur.execute("SELECT txid_current_if_assigned() IS NOT NULL")
+                return bool(cur.fetchone()[0])
+            if self.dialecte == "oracle":
+                cur.execute("SELECT DBMS_TRANSACTION.LOCAL_TRANSACTION_ID FROM dual")
+                return cur.fetchone()[0] is not None
+        except Exception:
+            return None
+        return None
+
+    def _apres_erreur(self, cur, point_pose, etat_avant):
+        """Remet la transaction en état après une erreur. Renvoie (issue, explication)."""
+        if point_pose:
+            try:
+                self._point(cur, 1)
+                try:
+                    self._point(cur, 2)
+                except Exception:
+                    pass
+                self.en_transaction = etat_avant
+                return "execution_annulee", (
+                    "Rien de cette exécution n'est appliqué (retour au point d'avant l'exécution). "
+                    + ("Les modifications précédentes restent en attente de « Valider (COMMIT) »."
+                       if etat_avant else "Aucune modification en attente.")
+                    + " L'écriture reste autorisée : corrigez et relancez.")
+            except Exception:
+                pass
+        try:
+            self.cnx.rollback()
+        except Exception as e:
+            self.en_transaction = False
+            return "connexion_perdue", ("La connexion à la base semble perdue (%s) : les modifications non validées "
+                                        "sont perdues. Fermez l'onglet et reconnectez-vous."
+                                        % message_erreur(e).split("\n")[0][:120])
+        self.en_transaction = False
+        return "transaction_annulee", (
+            "Le serveur a abandonné toute la transaction : ROLLBACK complet, les modifications non validées sont "
+            "perdues%s. Une nouvelle transaction démarre ; l'écriture reste autorisée."
+            % (" (sauf ce qu'une instruction DDL d'Oracle avait déjà validé)" if self.dialecte == "oracle" else ""))
 
     def _executer_sql(self, instructions, limite):
         resultats = []
+        ecriture = self.ecriture
+        self.info_journal = {}
         with self.verrou:
             cur = self.cnx.cursor()
+            etat_avant = self.en_transaction
+            point_pose = False
             try:
-                if not self.ecriture:
+                if not ecriture:
                     self._avant_lecture(cur)
+                else:
+                    try:
+                        point_pose = self._point(cur, 0)
+                    except Exception:
+                        point_pose = False
+                modifie = False
                 for k, s in enumerate(instructions):
                     t0 = time.time()
                     try:
                         cur.execute(self._adapter(s))
                     except Exception as e:
+                        texte = message_erreur(e)
                         if len(instructions) > 1:
-                            raise ErreurOutil("Instruction %d/%d : %s" % (k + 1, len(instructions), message_erreur(e)))
-                        raise
+                            texte = "Instruction %d/%d : %s" % (k + 1, len(instructions), texte)
+                        if not ecriture:
+                            if len(instructions) > 1:
+                                raise ErreurOutil(texte)
+                            raise
+                        issue, explication = self._apres_erreur(cur, point_pose, etat_avant)
+                        self.info_journal = {"transaction": issue}
+                        raise ErreurOutil("%s\n\n%s" % (texte, explication))
                     if cur.description:
                         colonnes = [str(d[0]) for d in cur.description]
                         lignes = cur.fetchmany(limite + 1)
@@ -3515,18 +3546,37 @@ class ConnecteurSql(Connecteur):
                     else:
                         rc = getattr(cur, "rowcount", -1)
                         msg = ("%d ligne(s) concernée(s)" % rc) if rc is not None and rc >= 0 else "Instruction exécutée"
+                        if ecriture and self.dialecte == "oracle" and est_ddl_oracle(s):
+                            msg += " · Oracle a validé la transaction tout seul (COMMIT implicite du DDL)"
+                            self.info_journal["commit_implicite"] = True
+                            modifie = False
+                        elif ecriture:
+                            modifie = True
                         r = Resultat(message=msg, duree=time.time() - t0)
                         if isinstance(rc, int) and rc >= 0:
                             r.lignes_concernees = rc
                         resultats.append(r)
-                        if self.ecriture:
-                            self.en_transaction = True
+                if ecriture:
+                    if point_pose:
+                        try:
+                            self._point(cur, 2)
+                        except Exception:
+                            pass
+                    etat = self._transaction_ouverte(cur)
+                    if etat is None:
+                        etat = (etat_avant and not self.info_journal.get("commit_implicite")) or modifie
+                    self.en_transaction = etat
+                    if not etat and self.dialecte == "postgres":
+                        try:
+                            self.cnx.rollback()         # rien à valider : pas de session « idle in transaction »
+                        except Exception:
+                            pass
             finally:
                 try:
                     cur.close()
                 except Exception:
                     pass
-                if not self.ecriture:
+                if not ecriture:
                     try:
                         self.cnx.rollback()
                     except Exception:
@@ -3765,6 +3815,23 @@ class ConnecteurOracle(ConnecteurSql):
     def _avant_lecture(self, cur):
         cur.execute("SET TRANSACTION READ ONLY")
 
+    def avertissement(self, texte):
+        """Oracle valide tout seul la transaction avant et après une instruction DDL : on prévient avant."""
+        if not self.ecriture:
+            return ""
+        types = [type_instruction_sql(s, "oracle") for s in decouper_sql(texte, "oracle")]
+        ddl = []
+        for t in types:
+            if (t.split(" ")[0] in _DDL_ORACLE or (t.startswith("PL/SQL") and re.search(r"COMMIT|ROLLBACK", t))) \
+                    and t not in ddl:
+                ddl.append(t)
+        if not ddl:
+            return ""
+        return ("Sur Oracle, %s valide la transaction tout seul (COMMIT implicite) : impossible à annuler ensuite "
+                "avec « Annuler (ROLLBACK) ».%s\n\nExécuter quand même ?"
+                % (", ".join(ddl), "\nLes modifications en attente seront validées en même temps."
+                   if self.en_transaction else ""))
+
     def _adapter(self, sql):
         s = sql.strip()
         if re.match(r"^\s*(begin|declare)\b", s, re.I) or re.search(r"\bend\s*;\s*$", s, re.I):
@@ -3774,12 +3841,33 @@ class ConnecteurOracle(ConnecteurSql):
     def interrompre(self):
         self.cnx.cancel()
 
-    def racines(self):
+    # Arbre des objets. Un compte applicatif a souvent un schéma vide : ses tables appartiennent à un autre
+    # schéma (droits accordés), souvent atteintes par des synonymes. On liste donc les schémas qui ont des
+    # tables ou des vues VISIBLES pour ce compte (pas tous les comptes de la base), le schéma courant en tête ;
+    # sous un schéma, ses tables, ses vues et ses synonymes (vers la vraie table).
+    _SCHEMAS_ORACLE = ("SYS", "SYSTEM", "XDB", "MDSYS", "CTXSYS", "ORDSYS", "ORDDATA", "ORDPLUGINS", "OUTLN",
+                       "DBSNMP", "APPQOSSYS", "WMSYS", "EXFSYS", "OLAPSYS", "LBACSYS", "DVSYS", "DVF", "AUDSYS",
+                       "GSMADMIN_INTERNAL", "OJVMSYS", "SI_INFORMTN_SCHEMA", "MDDATA", "SPATIAL_CSW_ADMIN_USR",
+                       "SPATIAL_WFS_ADMIN_USR", "FLOWS_FILES", "ANONYMOUS", "XS$NULL", "DBSFWUSER", "REMOTE_SCHEDULER_AGENT",
+                       "GGSYS", "SYSBACKUP", "SYSDG", "SYSKM", "SYSRAC", "SYS$UMF", "DIP", "ORACLE_OCM", "TSMSYS")
+
+    def _systeme(self):
+        """Condition SQL « owner n'est pas un schéma d'Oracle » (12c+ : colonne oracle_maintained)."""
+        if self.version_majeure() >= 12:
+            return "NOT IN (SELECT username FROM all_users WHERE oracle_maintained = 'Y')"
+        return "NOT IN (%s)" % ", ".join("'%s'" % n for n in self._SCHEMAS_ORACLE)
+
+    def version_majeure(self):
         try:
-            lignes = self._meta("SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY 1")
-        except Exception:
-            lignes = self._meta("SELECT username FROM all_users ORDER BY 1")
-        noms = [n for (n,) in lignes]
+            return int(str(getattr(self.cnx, "version", "") or "0").split(".")[0])
+        except ValueError:
+            return 0
+
+    def racines(self):
+        systeme = self._systeme()
+        lignes = self._meta("SELECT owner FROM all_tables WHERE owner %s UNION SELECT owner FROM all_views "
+                            "WHERE owner %s ORDER BY 1" % (systeme, systeme))
+        noms = [n for (n,) in lignes if n]
         if self.schema in noms:
             noms.remove(self.schema)
         noms.insert(0, self.schema)
@@ -3787,11 +3875,20 @@ class ConnecteurOracle(ConnecteurSql):
 
     def enfants(self, noeud):
         if noeud.genre == "schema":
-            lignes = self._meta("SELECT table_name, 'T' FROM all_tables WHERE owner = :o "
-                                "UNION ALL SELECT view_name, 'V' FROM all_views WHERE owner = :o ORDER BY 1",
-                                {"o": noeud.chemin[0]})
-            return [Noeud(n, "vue" if k == "V" else "table", noeud.chemin + (n,), "vue" if k == "V" else "")
-                    for n, k in lignes]
+            lignes = self._meta(
+                "SELECT table_name, 'T', NULL, NULL FROM all_tables WHERE owner = :o AND NVL(dropped, 'NO') = 'NO' "
+                "UNION ALL SELECT view_name, 'V', NULL, NULL FROM all_views WHERE owner = :o "
+                "UNION ALL SELECT synonym_name, 'S', table_owner, table_name FROM all_synonyms "
+                "WHERE owner = :o AND db_link IS NULL AND table_owner %s ORDER BY 1" % self._systeme(),
+                {"o": noeud.chemin[0]})
+            noeuds = []
+            for n, k, proprio, cible in lignes:
+                if k == "S":
+                    noeuds.append(Noeud(n, "table", (proprio, cible), "synonyme → %s.%s" % (proprio, cible)))
+                else:
+                    noeuds.append(Noeud(n, "vue" if k == "V" else "table", noeud.chemin + (n,),
+                                        "vue" if k == "V" else ""))
+            return noeuds
         if noeud.genre in ("table", "vue"):
             lignes = self._meta("SELECT column_name, data_type || CASE WHEN data_type IN ('VARCHAR2','CHAR',"
                                 "'NVARCHAR2','NCHAR') THEN '(' || char_length || ')' END, nullable "
@@ -3805,6 +3902,8 @@ class ConnecteurOracle(ConnecteurSql):
         nom = "%s.%s" % (self.guillemets(noeud.chemin[0]), self.guillemets(noeud.chemin[1]))
         if genre == "count":
             return "SELECT COUNT(*) FROM %s" % nom
+        if 0 < self.version_majeure() < 12:
+            return "SELECT * FROM %s WHERE ROWNUM <= 100" % nom      # FETCH FIRST : Oracle 12c et plus
         return "SELECT * FROM %s FETCH FIRST 100 ROWS ONLY" % nom
 
     def exemple(self):
@@ -3912,9 +4011,9 @@ class ConnecteurMongoBase(Connecteur):
 
     def executer(self, texte, limite):
         cmd = analyser_commande_mongo(texte, self.fabrique())
-        types = [type_commande_mongo(cmd)]
-        self.controler_lecture(types, lambda: verifier_mongo_lecture(cmd))
-        return self.executer_journalise(types, lambda: self._executer_mongo(cmd, limite))
+        types, tables = [type_commande_mongo(cmd)], tables_mongo(cmd)
+        self.controler_lecture(types, lambda: verifier_mongo_lecture(cmd), tables)
+        return self.executer_journalise(types, lambda: self._executer_mongo(cmd, limite), tables)
 
     def _executer_mongo(self, cmd, limite):
         t0 = time.time()
@@ -4187,13 +4286,13 @@ class ConnecteurEsBase(Connecteur):
 
     def executer(self, texte, limite):
         methode, chemin, corps, ndjson = analyser_requete_es(texte)
-        types = [type_requete_es(methode, chemin)]
+        types, tables = [type_requete_es(methode, chemin)], tables_es(chemin)
 
         def verifier():
             if not es_est_lecture(methode, chemin):
                 raise RefusLectureSeule("Lecture seule : %s %s refusé.\nCochez « Autoriser l'écriture » pour cet "
                                         "onglet si vous devez vraiment modifier le cluster." % (methode, chemin))
-        self.controler_lecture(types, verifier)
+        self.controler_lecture(types, verifier, tables)
         if re.match(r"^_cat(/|$)", chemin) and "format=" not in chemin:
             chemin += ("&" if "?" in chemin else "?") + "format=json"
             chemin = re.sub(r"([?&])v(&|$)", r"\1", chemin).replace("?&", "?").rstrip("&")
@@ -4203,7 +4302,7 @@ class ConnecteurEsBase(Connecteur):
             with self.verrou:
                 rep = self.http(methode, chemin, corps, ndjson)
             return [resultats_es(rep, chemin, time.time() - t0)]
-        return self.executer_journalise(types, faire)
+        return self.executer_journalise(types, faire, tables)
 
 
 class ConnecteurElastic(ConnecteurEsBase):
@@ -4269,8 +4368,8 @@ if __name__ == "__main__":
         sys.exit(1)
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF, QRectF, QRunnable, Qt,
-                            QThreadPool, QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon,
+                            QThreadPool, QTimer, Signal, Slot)
+from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon,
                            QImageReader, QKeySequence,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
                            QSyntaxHighlighter, QTextCharFormat, QTextCursor)
@@ -5293,8 +5392,9 @@ class OngletConnexion(QWidget):
             texte = ("Écriture autorisée sur %s avec le compte %s : les requêtes modifient réellement la base "
                      "(journal d'audit : %s)." % (self.base.nom, self.conn.utilisateur, FICHIER_JOURNAL))
             if transac:
-                texte += (" Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s."
-                          % (" — une transaction est en cours" if self.conn.en_transaction else ""))
+                texte += (" Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s. Une exécution "
+                          "en erreur est annulée en entier, la transaction continue."
+                          % (" — modifications en attente" if self.conn.en_transaction else ""))
             self.bandeau.setText(texte)
         self.bandeau.setVisible(e)
         restant = ""
@@ -5457,6 +5557,11 @@ class OngletConnexion(QWidget):
             return
         if self.conn.langage != "sql" and tout and texte.count("\n\n") > 0:
             texte = bloc_es_sous_curseur(texte, 0) if self.conn.langage == "es" else bloc_sous_curseur(texte, 0)
+        question = self.conn.avertissement(texte)
+        if question and boite_question(self, APP_NAME, question,
+                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                       QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
         self.occupe = True
         self._maj_etat()
         self.resultats.occupe("Exécution…")
@@ -5511,7 +5616,8 @@ class OngletConnexion(QWidget):
                 "(%s, à côté du script) avec votre identité Vault, le namespace et le compte de la base, "
                 "comme le type de chaque requête."
                 % (self.base.nom, self.base.libelle_moteur, self.conn.utilisateur,
-                   "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) »."
+                   "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution "
+                   "en erreur est annulée en entier et la transaction continue : pas besoin de décocher."
                    if self.conn.langage == "sql" else
                    "\nMongoDB et Elasticsearch n'ont pas de transaction : chaque modification est immédiate.",
                    FICHIER_JOURNAL),
@@ -5589,6 +5695,7 @@ class OngletConnexion(QWidget):
         def travail():
             ecriture, en_cours = conn.ecriture, conn.en_transaction
             conn.fermer()
+            conn._mdp = ""                              # mot de passe oublié dès la fermeture
             if ecriture and en_cours:
                 conn.journal("fermeture", sans_echec=True, transaction_annulee=True)
             else:
@@ -5618,6 +5725,7 @@ ROLE_VAULT = Qt.ItemDataRole.UserRole + 4
 class PanneauInventaire(QWidget):
     selection = Signal(object)
     connexionDemandee = Signal(object, object)
+    autreCompteDemande = Signal(object)
     retraitVault = Signal(str)
 
     def __init__(self, config):
@@ -5828,6 +5936,9 @@ class PanneauInventaire(QWidget):
             if not obj.comptes:
                 a = sous.addAction("(aucun compte visible)")
                 a.setEnabled(False)
+            a = m.addAction("Se connecter avec un autre compte…")
+            a.setEnabled(obj.moteur != "inconnu")
+            a.triggered.connect(lambda: self.autreCompteDemande.emit(obj))
             a = m.addAction("Copier la chaîne de connexion (sans mot de passe)")
             a.triggered.connect(lambda: copier_texte(chaine_connexion(obj, mdp="")))
             a = m.addAction("Copier le chemin Vault")
@@ -5856,6 +5967,7 @@ class PanneauInventaire(QWidget):
 class FicheBase(QScrollArea):
     """Panneau de droite (premier onglet) : vue d'ensemble, ou fiche de la base sélectionnée."""
     connexionDemandee = Signal(object, object)
+    autreCompteDemande = Signal(object)
 
     def __init__(self, fen):
         QScrollArea.__init__(self)
@@ -5954,8 +6066,12 @@ class FicheBase(QScrollArea):
                              else "chiffrement par défaut de pymssql")
                             + " · pymssql ne vérifie pas le certificat du serveur")
         sources = ["trousseau du Mac"]
-        if os.path.isfile(chemin_certificat_commun()):
-            sources.append("%s (à côté du script)" % FICHIER_CERTIFICAT_COMMUN)
+        chemin_commun, origine = certificat_bases_utilise(config.data)
+        if chemin_commun and fichier_ordinaire(chemin_commun):
+            sources.append("certificat des bases (Paramètres)" if origine == "parametres"
+                           else "%s (à côté du script)" % FICHIER_CERTIFICAT_COMMUN)
+        elif chemin_commun:
+            sources.append("certificat des bases INTROUVABLE (%s)" % chemin_court(chemin_commun))
         if config.get("caFile"):
             sources.append("certificat d'entreprise")
         if base.ca_pem:
@@ -5979,12 +6095,6 @@ class FicheBase(QScrollArea):
         b.clicked.connect(lambda: self._choisir_certificat(base))
         b.setEnabled(bool(cle))
         h.addWidget(b)
-        if base.moteur in SERVICES_IBM and not getattr(base.vault or self.fen.vault, "demo", False):
-            bi = bouton("Depuis IBM Cloud…", plat=True,
-                        infobulle="Base IBM Cloud Databases : lire son certificat d'autorité avec un code à usage unique")
-            bi.clicked.connect(lambda: self.fen.certificat_ibm(base))
-            bi.setEnabled(bool(cle))
-            h.addWidget(bi)
         if manuel:
             r = bouton("Retirer", plat=True, infobulle="Ne plus utiliser %s pour cette base" % chemin_court(manuel))
             r.clicked.connect(lambda: self._retirer_certificat(base))
@@ -6119,6 +6229,11 @@ class FicheBase(QScrollArea):
         self.btn_cnx = bouton("Se connecter", accent=True)
         self.btn_cnx.clicked.connect(self._connecter)
         boutons.addWidget(self.btn_cnx)
+        self.btn_autre = bouton("Autre compte…", infobulle="Se connecter avec un utilisateur et un mot de passe tapés "
+                                                         "à la main (rien n'est enregistré)")
+        self.btn_autre.clicked.connect(lambda: self.autreCompteDemande.emit(self.base))
+        self.btn_autre.setEnabled(base.moteur != "inconnu")
+        boutons.addWidget(self.btn_autre)
         self.btn_voir = bouton("Afficher le mot de passe")
         self.btn_voir.setIcon(icone("oeil", C["texte2"], 16))
         self.btn_voir.clicked.connect(self._voir_mdp)
@@ -6579,318 +6694,272 @@ class DialogueNamespace(QDialog):
         lancer(vault.jeton, ok, ko)
 
 
-class DialogueIbm(QDialog):
-    """Lit le certificat d'autorité (public) d'une base IBM Cloud Databases avec un code à usage unique.
-    Le code et la session IBM restent en mémoire ; seul le certificat est enregistré."""
+_RE_HOTE_SAISI = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)$")
+_RE_NOM_SAISI = re.compile(r"^[A-Za-z0-9_.$#\-]+$")
+
+
+def champ_mot_de_passe():
+    c = QLineEdit()
+    c.setEchoMode(QLineEdit.EchoMode.Password)
+    c.setPlaceholderText("tapé ici, gardé en mémoire le temps de la connexion seulement")
+    return c
+
+
+class DialogueIdentifiants(QDialog):
+    """Utilisateur et mot de passe tapés à la main pour une base de l'inventaire. Rien n'est enregistré."""
 
     def __init__(self, fen, base):
         QDialog.__init__(self, fen)
-        self.fen = fen
         self.base = base
-        self.ibm = fen.ibm
-        self.chemin = ""
-        self._occupe = False
-        self._etape = "code"
-        self.setWindowTitle("%s - certificat IBM Cloud" % APP_NAME)
-        self.setMinimumWidth(660)
+        self.setWindowTitle("%s - autre compte" % APP_NAME)
+        self.setMinimumWidth(480)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 16)
-        lay.setSpacing(10)
-        lay.addWidget(etiquette("Certificat de %s" % base.nom, "section"))
-        t = etiquette("Le certificat d'autorité de cette base (%s) est publié par IBM Cloud Databases. L'outil peut "
-                      "le lire pour vous avec un code à usage unique IBM Cloud, comme « ibmcloud login --sso ». "
-                      "Le code et la session restent en mémoire ; seul le certificat, public, est enregistré. "
-                      "Rien n'est modifié chez IBM." % (base.cle_certificat() or base.nom), "discret")
+        lay.setContentsMargins(20, 18, 20, 14)
+        t = etiquette("Se connecter à %s (%s, %s) avec un compte qui n'est pas dans Vault. Rien n'est enregistré : "
+                      "le mot de passe reste en mémoire le temps de la connexion, puis il est oublié."
+                      % (base.nom, base.libelle_moteur, base.hote_principal() or base.url_es or "?"), "discret")
         t.setWordWrap(True)
         lay.addWidget(t)
-        self.bloc_code = QWidget()
-        lc = QHBoxLayout(self.bloc_code)
-        lc.setContentsMargins(0, 0, 0, 0)
-        lc.addWidget(etiquette("Code à usage unique"))
-        self.code = QLineEdit()
-        self.code.setEchoMode(QLineEdit.EchoMode.Password)
-        self.code.setPlaceholderText("collez le code obtenu sur la page IBM Cloud")
-        lc.addWidget(self.code, 1)
-        b = bouton("Obtenir un code…", infobulle=IbmCloud.PAGE_CODE)
-        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(IbmCloud.PAGE_CODE)))
-        lc.addWidget(b)
-        lay.addWidget(self.bloc_code)
-        self.bloc_compte = QWidget()
-        lk = QHBoxLayout(self.bloc_compte)
-        lk.setContentsMargins(0, 0, 0, 0)
-        lk.addWidget(etiquette("Compte IBM Cloud"))
-        self.compte = QComboBox()
-        lk.addWidget(self.compte, 1)
-        lay.addWidget(self.bloc_compte)
-        self.bloc_compte.hide()
-        self.bloc_proxy = QWidget()
-        lp = QVBoxLayout(self.bloc_proxy)
-        lp.setContentsMargins(0, 0, 0, 0)
-        lp.setSpacing(4)
-        lp1 = QHBoxLayout()
-        lp1.addWidget(etiquette("Proxy vers IBM Cloud"))
-        self.proxy = QComboBox()
-        self.proxy.setEditable(True)
-        self.proxy.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.proxy.lineEdit().setPlaceholderText("proxy.entreprise.fr:8080 (vide = sans proxy)")
-        lp1.addWidget(self.proxy, 1)
-        lp.addLayout(lp1)
-        self.chk_prive = QCheckBox("Réseau privé IBM Cloud (private.iam.cloud.ibm.com…), sans passer par Internet")
-        lp.addWidget(self.chk_prive)
-        self.lbl_pac = etiquette("", "discret")
-        self.lbl_pac.setWordWrap(True)
-        self.lbl_pac.setTextFormat(Qt.TextFormat.PlainText)
-        lp.addWidget(self.lbl_pac)
-        lay.addWidget(self.bloc_proxy)
-        self.bloc_proxy.hide()
-        self.liste = QTreeWidget()
-        self.liste.setRootIsDecorated(False)
-        self.liste.setHeaderLabels(["Base IBM Cloud Databases", "Région", "Service"])
-        self.liste.setColumnWidth(0, 300)
-        self.liste.setMinimumHeight(180)
-        self.liste.itemDoubleClicked.connect(lambda _it, _c: self._suivant())
-        lay.addWidget(self.liste)
-        self.liste.hide()
-        self.etat = etiquette("", "discret")
-        self.etat.setWordWrap(True)
-        self.etat.setTextFormat(Qt.TextFormat.PlainText)
-        lay.addWidget(self.etat)
+        f = QFormLayout()
+        self.util = QLineEdit()
+        self.util.setPlaceholderText("utilisateur de la base")
+        f.addRow("Utilisateur", self.util)
+        self.mdp = champ_mot_de_passe()
+        f.addRow("Mot de passe", self.mdp)
+        lay.addLayout(f)
+        self.erreur = etiquette("", "erreur")
+        self.erreur.setWordWrap(True)
+        lay.addWidget(self.erreur)
         bas = QHBoxLayout()
         bas.addStretch(1)
-        annuler = bouton("Annuler")
-        annuler.clicked.connect(self.reject)
-        bas.addWidget(annuler)
-        self.btn_ok = bouton("Récupérer le certificat", accent=True)
-        self.btn_ok.setDefault(True)
-        self.btn_ok.clicked.connect(self._suivant)
-        bas.addWidget(self.btn_ok)
+        b = bouton("Annuler")
+        b.clicked.connect(self.reject)
+        bas.addWidget(b)
+        b = bouton("Se connecter", accent=True)
+        b.clicked.connect(self._valider)
+        bas.addWidget(b)
         lay.addLayout(bas)
-        self.paas = reglages_paas()
-        config = fen.config
-        if self.paas["caFile"] and not config.get("caFile") and not self.ibm.ca:
-            self.ibm.ca = os.path.expanduser(self.paas["caFile"])
-        if not self.ibm.iam_perso:
-            iam = [u for u in self.paas["iam"] if urllib.parse.urlsplit(u).hostname
-                   and (urllib.parse.urlsplit(u).hostname or "").endswith(IbmCloud.DOMAINE)
-                   and urllib.parse.urlsplit(u).hostname != urllib.parse.urlsplit(IbmCloud.IAM).hostname]
-            if iam:
-                self.ibm.iam_perso = iam[0]
-        prive = config.get("ibmPrive") or any("private." in u for u in self.paas["iam"])
-        self.chk_prive.setChecked(bool(prive or self.ibm.prive))
-        if config.get("proxyIbm") or self.paas["proxy"] or prive:
-            self._montrer_proxy()
-        if self.ibm.ouverte():
-            self.bloc_code.hide()
-            self.etat.setText("Session IBM Cloud déjà ouverte : pas besoin de nouveau code.")
-            QTimer.singleShot(0, self._suivant)
-        else:
-            self.code.setFocus()
+        self.util.setFocus()
 
-    def _montrer_proxy(self):
-        """Champ du proxy vers IBM Cloud, avec les proxys connus : réglage retenu, système, fichier PAC."""
-        if not self.bloc_proxy.isHidden():
+    def _valider(self):
+        if not self.util.text().strip():
+            self.erreur.setText("Indiquez l'utilisateur.")
             return
-        self.bloc_proxy.show()
-        QTimer.singleShot(0, self.adjustSize)
-        config = self.fen.config
-
-        def ajouter(liste):
-            for p in liste:
-                p = re.sub(r"^\w+://", "", (p or "").strip()).rstrip("/")
-                if p and self.proxy.findText(p) < 0:
-                    self.proxy.addItem(p)
-            if not self.proxy.currentText() and self.proxy.count():
-                self.proxy.setCurrentIndex(0)
-        ajouter([config.get("proxyIbm"), self.paas["proxy"], _PROXY_AUTO["url"], config.get("proxy")])
-        if self.paas["proxy"] and not config.get("proxyIbm"):
-            self.proxy.setCurrentIndex(max(0, self.proxy.findText(re.sub(r"^\w+://", "", self.paas["proxy"]).rstrip("/"))))
-        origine = ""
-        if self.paas["fichier"]:
-            details = []
-            if self.paas["proxy"]:
-                details.append("proxy %s" % self.paas["proxy"])
-            if self.paas["iam"]:
-                details.append("IAM %s" % ", ".join(self.paas["iam"][:2]))
-            origine = "Réglages de PaaS Explorer repris%s. " % ((" : " + " ; ".join(details)) if details else "")
-        pac = _PROXY_AUTO.get("pac") or ""
-        if not pac:
-            self.lbl_pac.setText(origine + "Aucun fichier de configuration automatique (PAC) sur ce Mac : saisissez "
-                                 "le proxy de l'entreprise (celui de PaaS Explorer, Réglages Système › Réseau › Détails "
-                                 "› Proxys, ou votre équipe réseau).")
-            return
-        self.lbl_pac.setText(origine + "Lecture du fichier PAC %s…" % pac)
-
-        def ok(liste):
-            ajouter(liste)
-            self.lbl_pac.setText(origine + ("%d proxy(s) trouvé(s) dans le fichier PAC du Mac (%s). Choisissez-en un, "
-                                            "puis recommencez." % (len(liste), pac) if liste else
-                                            "Aucun proxy lisible dans le fichier PAC %s : saisissez-le." % pac))
-
-        def ko(e):
-            self.lbl_pac.setText(origine + "Fichier PAC illisible (%s) : saisissez le proxy."
-                                 % message_erreur(e).splitlines()[0])
-        lancer(lambda: proxies_du_pac(self.fen.net), ok, ko)
-
-    def _travail(self, texte, fonction, ok):
-        if not self.bloc_proxy.isHidden():
-            self.ibm.proxy = re.sub(r"^\w+://", "", self.proxy.currentText().strip()).rstrip("/")
-            self.ibm.prive = self.chk_prive.isChecked()
-        else:
-            self.ibm.proxy = self.fen.config.get("proxyIbm") or ""
-        self._occupe = True
-        self.btn_ok.setEnabled(False)
-        self.etat.setStyleSheet("")
-        self.etat.setText(texte)
-        QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-
-        def fini(r):
-            QApplication.restoreOverrideCursor()
-            self._occupe = False
-            self.btn_ok.setEnabled(True)
-            ok(r)
-
-        def ko(e):
-            QApplication.restoreOverrideCursor()
-            self._occupe = False
-            self.btn_ok.setEnabled(True)
-            self._erreur(e)
-        lancer(fonction, fini, ko)
-
-    def _erreur(self, e):
-        msg = message_erreur(e)
-        if isinstance(e, HttpError) and e.status == 401:
-            self.ibm._acces = ""
-            self._etape = "code"
-            self.bloc_code.show()
-            self.code.clear()
-            self.code.setFocus()
-            msg = "Session IBM Cloud expirée : prenez un nouveau code."
-        elif isinstance(e, HttpError) and e.status == 403:
-            msg = ("IBM Cloud refuse (403) : votre compte n'a pas le droit de lire les informations de connexion de "
-                   "cette base. Demandez son certificat d'autorité (public) à l'équipe qui la gère, puis choisissez-le "
-                   "avec « Certificat de la base… ».\n" + (e.detail or ""))
-        elif isinstance(e, HttpError) and e.status == 0:
-            # réseau : le code n'a pas été envoyé (ou pas reçu) et reste donc valable
-            self._montrer_proxy()
-            if "introuvable" in msg:
-                msg += ("\nCe Mac n'accède pas directement à Internet : IBM Cloud doit passer par le proxy de "
-                        "l'entreprise. Choisissez-le ci-dessous, puis recommencez (le code reste valable).")
-            elif not self.ibm.proxy:
-                msg += "\nIndiquez le proxy de l'entreprise ci-dessous, puis recommencez."
-        elif self._etape == "code":
-            self.code.clear()
-        self.etat.setStyleSheet("color:%s" % C["err"])
-        self.etat.setText(msg.strip())
-
-    def _suivant(self):
-        if self._occupe:
-            return
-        if self._etape == "code" and not self.ibm.ouverte():
-            code = self.code.text().strip()
-            if not code:
-                self.etat.setText("Collez le code à usage unique (bouton « Obtenir un code… »).")
-                return
-            ibm = self.ibm
-
-            def connexion():
-                ibm.connecter(code)
-                ibm.liste_comptes = ibm.comptes()
-                return ibm.liste_comptes
-            self._travail("Ouverture de la session IBM Cloud…", connexion, self._comptes)
-        elif self._etape in ("code", "compte"):
-            if self._etape == "code":
-                self._comptes(getattr(self.ibm, "liste_comptes", None) or [])
-                return
-            guid = self.compte.currentData()
-            if guid:
-                self._chercher(guid)
-        elif self._etape == "liste":
-            it = self.liste.currentItem()
-            if it is None:
-                self.etat.setText("Choisissez la base dans la liste.")
-                return
-            dep = it.data(0, ROLE_OBJET)
-            ibm = self.ibm
-            self._travail("Lecture du certificat de %s…" % dep["nom"], lambda: (dep,) + ibm.connexion(dep), self._finir)
-
-    def _comptes(self, comptes):
-        self.code.clear()
-        self.chk_prive.setChecked(self.ibm.prive)
-        if (self.fen.config.get("proxyIbm"), self.fen.config.get("ibmPrive")) != (self.ibm.proxy, self.ibm.prive):
-            self.fen.config.set("proxyIbm", self.ibm.proxy)
-            self.fen.config.set("ibmPrive", self.ibm.prive)
-            self.fen.config.enregistrer()
-        self.bloc_code.hide()
-        if not comptes:
-            self.etat.setText("Aucun compte IBM Cloud accessible avec cette session.")
-            return
-        self.compte.clear()
-        for guid, nom in comptes:
-            self.compte.addItem(nom, guid)
-        i = self.compte.findData(self.fen.config.get("ibmCompte") or "")
-        self.compte.setCurrentIndex(max(0, i))
-        self._etape = "compte"
-        if len(comptes) == 1:
-            self._chercher(comptes[0][0])
-            return
-        self.bloc_compte.show()
-        self.etat.setStyleSheet("")
-        self.etat.setText("Choisissez le compte IBM Cloud où se trouve la base, puis « Récupérer le certificat ».")
-
-    def _chercher(self, guid):
-        ibm, base = self.ibm, self.base
-
-        def travail():
-            ibm.choisir_compte(guid)
-            deps = ibm.deploiements(base.moteur)
-            return deps, (ibm.trouver(base, deps) if deps else None)
-
-        def ok(r):
-            self.fen.config.set("ibmCompte", guid)
-            self.fen.config.enregistrer()
-            deps, trouve = r
-            if trouve:
-                self._finir(trouve)
-                return
-            if not deps:
-                self.etat.setStyleSheet("color:%s" % C["err"])
-                self.etat.setText("Aucune base %s IBM Cloud Databases visible dans ce compte. Choisissez un autre "
-                                  "compte si vous en avez plusieurs." % base.libelle_moteur)
-                self.bloc_compte.setVisible(self.compte.count() > 1)
-                return
-            self.liste.clear()
-            for d in sorted(deps, key=lambda x: x["nom"].lower()):
-                it = QTreeWidgetItem([d["nom"], d["region"], d["service"]])
-                it.setData(0, ROLE_OBJET, d)
-                self.liste.addTopLevelItem(it)
-            self.liste.setCurrentItem(self.liste.topLevelItem(0))
-            self.liste.show()
-            self.bloc_compte.hide()
-            self._etape = "liste"
-            self.etat.setStyleSheet("")
-            self.etat.setText("La base n'a pas été reconnue automatiquement (%s). Choisissez-la dans la liste."
-                              % (base.hotes_texte() or base.url_es))
-        self._travail("Recherche de la base dans le compte IBM Cloud (peut prendre une minute)…", travail, ok)
-
-    def _finir(self, r):
-        dep, hotes, pems = r
-        if not pems:
-            self.etat.setStyleSheet("color:%s" % C["err"])
-            self.etat.setText("IBM Cloud n'a pas renvoyé de certificat pour %s." % dep["nom"])
-            return
-        nom_hote = ""
-        h0, p0 = self.base.hotes[0] if self.base.hotes else ("", 0)
-        if est_adresse_ip(h0):
-            choix = [h for h, p in hotes if p0 and int(p) == int(p0)] or [h for h, _p in hotes]
-            nom_hote = choix[0] if choix else ""
-        try:
-            self.chemin = enregistrer_certificat_base(self.fen.config, self.base, pems, nom_hote)
-        except OSError as e:
-            self.etat.setStyleSheet("color:%s" % C["err"])
-            self.etat.setText("Impossible d'enregistrer le certificat : %s" % e)
-            return
-        self.nom_base_ibm = dep["nom"]
         self.accept()
+
+    def identifiants(self):
+        u, m = self.util.text().strip(), self.mdp.text()
+        self.mdp.clear()
+        return u, m
+
+
+class DialogueConnexionManuelle(QDialog):
+    """Connexion à une base qui n'est pas dans l'inventaire. Champs selon le moteur ; rien n'est enregistré
+    (ni réglage, ni historique, ni inventaire) : la connexion dure le temps de l'onglet."""
+
+    def __init__(self, fen):
+        QDialog.__init__(self, fen)
+        self.base = None
+        self.setWindowTitle("%s - connexion manuelle" % APP_NAME)
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 14)
+        t = etiquette("Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré "
+                      "(ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et "
+                      "les requêtes, comme pour les autres bases.", "discret")
+        t.setWordWrap(True)
+        lay.addWidget(t)
+        f = self.form = QFormLayout()
+        self.moteur = QComboBox()
+        for m in MOTEURS:
+            self.moteur.addItem(icone_moteur(m, 16), NOMS_MOTEURS[m], m)
+        self.moteur.currentIndexChanged.connect(self._moteur_change)
+        f.addRow("Moteur", self.moteur)
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("https://hote:9200")
+        f.addRow("Adresse", self.url)
+        self.hote = QLineEdit()
+        self.hote.setPlaceholderText("nom du serveur ou adresse IP")
+        f.addRow("Hôte", self.hote)
+        self.hotes = QLineEdit()
+        self.hotes.setPlaceholderText("hote1:27017,hote2:27017")
+        f.addRow("Hôtes", self.hotes)
+        self.port = QLineEdit()
+        f.addRow("Port", self.port)
+        self.instance = QLineEdit()
+        self.instance.setPlaceholderText("facultatif : instance nommée (sans port, trouvée par SQL Browser)")
+        f.addRow("Instance", self.instance)
+        ligne_svc = QHBoxLayout()
+        self.genre_svc = QComboBox()
+        self.genre_svc.addItem("Service", "service")
+        self.genre_svc.addItem("SID", "sid")
+        ligne_svc.addWidget(self.genre_svc)
+        self.service = QLineEdit()
+        self.service.setPlaceholderText("nom du service Oracle (ou SID)")
+        ligne_svc.addWidget(self.service, 1)
+        self.w_service = QWidget()
+        self.w_service.setLayout(ligne_svc)
+        ligne_svc.setContentsMargins(0, 0, 0, 0)
+        f.addRow("Service / SID", self.w_service)
+        self.protocole = QComboBox()
+        self.protocole.addItem("TCPS (TLS)", "tcps")
+        self.protocole.addItem("TCP (sans TLS)", "tcp")
+        f.addRow("Protocole", self.protocole)
+        self.nom_base = QLineEdit()
+        f.addRow("Base", self.nom_base)
+        self.source_auth = QLineEdit()
+        self.source_auth.setPlaceholderText("admin")
+        f.addRow("Base d'authentification", self.source_auth)
+        self.replica = QLineEdit()
+        self.replica.setPlaceholderText("facultatif : nom du replica set")
+        f.addRow("Replica set", self.replica)
+        self.sslmode = QComboBox()
+        for v in ("verify-full", "require", "prefer", "disable"):
+            self.sslmode.addItem(v, v)
+        self.sslmode.setCurrentIndex(1)
+        f.addRow("sslmode", self.sslmode)
+        self.tls = QCheckBox("Exiger TLS / le chiffrement")
+        self.tls.setChecked(True)
+        f.addRow("", self.tls)
+        self.util = QLineEdit()
+        f.addRow("Utilisateur", self.util)
+        self.mdp = champ_mot_de_passe()
+        f.addRow("Mot de passe", self.mdp)
+        ligne_ca = QHBoxLayout()
+        ligne_ca.setContentsMargins(0, 0, 0, 0)
+        self.ca = QLineEdit()
+        self.ca.setPlaceholderText("facultatif : autorité de cette base (en plus du certificat des bases)")
+        ligne_ca.addWidget(self.ca, 1)
+        b = bouton("Parcourir…")
+        b.clicked.connect(self._choisir_ca)
+        ligne_ca.addWidget(b)
+        self.w_ca = QWidget()
+        self.w_ca.setLayout(ligne_ca)
+        f.addRow("Certificat", self.w_ca)
+        lay.addLayout(f)
+        self.erreur = etiquette("", "erreur")
+        self.erreur.setWordWrap(True)
+        lay.addWidget(self.erreur)
+        bas = QHBoxLayout()
+        bas.addStretch(1)
+        b = bouton("Annuler")
+        b.clicked.connect(self.reject)
+        bas.addWidget(b)
+        b = bouton("Se connecter", accent=True)
+        b.clicked.connect(self._valider)
+        bas.addWidget(b)
+        lay.addLayout(bas)
+        self._moteur_change()
+
+    def _moteur_change(self):
+        m = self.moteur.currentData()
+        visibles = {
+            "postgres": (self.hote, self.port, self.nom_base, self.sslmode, self.w_ca),
+            "oracle": (self.hote, self.port, self.w_service, self.protocole, self.w_ca),
+            "mssql": (self.hote, self.port, self.instance, self.nom_base, self.tls),
+            "mongo": (self.hotes, self.source_auth, self.replica, self.tls, self.w_ca),
+            "elastic": (self.url, self.w_ca),
+        }[m]
+        for w in (self.url, self.hote, self.hotes, self.port, self.instance, self.w_service, self.protocole,
+                  self.nom_base, self.source_auth, self.replica, self.sslmode, self.tls, self.w_ca):
+            self.form.setRowVisible(w, w in visibles)
+        self.port.setPlaceholderText(str(PORTS_DEFAUT.get(m, "")) if m != "oracle" else "1521 (TCP) ou 2484 (TCPS)")
+        self.nom_base.setPlaceholderText("facultatif" if m == "mssql" else "postgres")
+        self.tls.setText("Exiger le chiffrement (pymssql ne vérifie pas le certificat)" if m == "mssql" else "TLS")
+        self.erreur.setText("")
+        self.adjustSize()
+
+    def _choisir_ca(self):
+        chemin, _f = QFileDialog.getOpenFileName(self, "Certificat d'autorité de la base", os.path.expanduser("~"),
+                                                 "Certificats (*.pem *.crt *.cer *.der *.txt *.b64);;Tous (*)")
+        if chemin:
+            self.ca.setText(chemin_court(chemin))
+
+    def _port(self, defaut):
+        t = self.port.text().strip()
+        if not t:
+            return defaut
+        if not t.isdigit() or not 0 < int(t) < 65536:
+            raise ValueError("Port invalide : %s" % t)
+        return int(t)
+
+    def _valider(self):
+        try:
+            self.base = self._construire()
+        except ValueError as e:
+            self.erreur.setText(str(e))
+            return
+        if not self.util.text().strip():
+            self.erreur.setText("Indiquez l'utilisateur.")
+            return
+        self.accept()
+
+    def _construire(self):
+        m = self.moteur.currentData()
+        b = Base("", "manuel", "", "", "", m)
+        if m == "elastic":
+            u = urllib.parse.urlsplit(self.url.text().strip())
+            if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password \
+                    or not _RE_HOTE_SAISI.match(u.hostname):
+                raise ValueError("Adresse attendue : https://hote:9200 (sans compte dans l'adresse).")
+            b.url_es = "%s://%s%s" % (u.scheme, u.netloc, u.path.rstrip("/"))
+            b.hotes = [(u.hostname, u.port or 9200)]
+        elif m == "mongo":
+            morceaux = [x.strip() for x in self.hotes.text().split(",") if x.strip()]
+            if not morceaux or not all(re.match(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)(:\d{1,5})?$", x)
+                                       for x in morceaux):
+                raise ValueError("Hôtes attendus : hote1:27017,hote2:27017 (rien d'autre).")
+            b.hotes = _hotes(",".join(morceaux), 27017)
+            b.base = self.source_auth.text().strip() or "admin"
+            b.options["authsource"] = b.base
+            if self.replica.text().strip():
+                if not _RE_NOM_SAISI.match(self.replica.text().strip()):
+                    raise ValueError("Nom de replica set invalide.")
+                b.options["replicaset"] = self.replica.text().strip()
+            if self.tls.isChecked():
+                b.options["tls"] = "true"
+        else:
+            h = self.hote.text().strip()
+            if not h or not _RE_HOTE_SAISI.match(h):
+                raise ValueError("Hôte invalide : un nom de serveur ou une adresse IP, sans espace ni port.")
+            if m == "postgres":
+                b.hotes = [(h, self._port(5432))]
+                b.base = self.nom_base.text().strip() or "postgres"
+                b.options["sslmode"] = self.sslmode.currentData()
+            elif m == "oracle":
+                tcps = self.protocole.currentData() == "tcps"
+                b.hotes = [(h, self._port(2484 if tcps else 1521))]
+                valeur = self.service.text().strip()
+                if not valeur or not _RE_VALEUR_TNS.match(valeur):
+                    raise ValueError("Indiquez le nom de service ou le SID Oracle (lettres, chiffres, . _ $ # -).")
+                if self.genre_svc.currentData() == "sid":
+                    b.sid = valeur
+                else:
+                    b.base = valeur
+                if tcps:
+                    b.options["protocol"] = "tcps"
+            elif m == "mssql":
+                inst = self.instance.text().strip()
+                if inst and not _RE_NOM_SAISI.match(inst):
+                    raise ValueError("Nom d'instance invalide.")
+                b.hotes = [(h, self._port(0 if inst else 1433))]
+                if inst:
+                    b.options["instance"] = inst
+                b.base = self.nom_base.text().strip()
+                if self.tls.isChecked():
+                    b.options["encrypt"] = "true"
+        ca = self.ca.text().strip()
+        if ca and m != "mssql":
+            b.ca_pem = lire_certificats_fichier(ca)             # ValueError : message dans la fenêtre
+            b.ca_source = "fichier choisi pour cette connexion"
+        b.nom = "%s (manuelle)" % (b.hote_principal() or b.url_es)
+        b.vault = None
+        return b
+
+    def identifiants(self):
+        u, m = self.util.text().strip(), self.mdp.text()
+        self.mdp.clear()
+        return u, m
 
 
 class DialogueParametres(QDialog):
@@ -6922,6 +6991,22 @@ class DialogueParametres(QDialog):
         self.limite.setValue(int(config.get("limiteLignes") or 1000))
         self.limite.setSuffix(" lignes / documents")
         f2.addRow("Résultats affichés", self.limite)
+        ligne_ca = QHBoxLayout()
+        self.ca_bases = QLineEdit(chemin_court(config.get("certificatBases") or ""))
+        self.ca_bases.setPlaceholderText("certificat d'autorité commun à toutes les bases (PEM, IBM Cloud Databases)")
+        self.ca_bases.setClearButtonEnabled(True)
+        ligne_ca.addWidget(self.ca_bases, 1)
+        b_ca = bouton("Parcourir…")
+        b_ca.clicked.connect(self._choisir_ca_bases)
+        ligne_ca.addWidget(b_ca)
+        f2.addRow("Certificat des bases", ligne_ca)
+        defaut = chemin_certificat_commun()
+        self.ca_info = etiquette("Sert à vérifier le certificat de toutes les bases, en plus du trousseau du Mac. "
+                                 "Un certificat propre à une base se choisit toujours dans sa fiche."
+                                 + (" Champ vide : %s, à côté du script, est utilisé." % FICHIER_CERTIFICAT_COMMUN
+                                    if os.path.lexists(defaut) else ""), "discret")
+        self.ca_info.setWordWrap(True)
+        f2.addRow("", self.ca_info)
         self.tls = QCheckBox("Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)")
         self.tls.setChecked(bool(config.get("verifierTlsBases")))
         f2.addRow("", self.tls)
@@ -6980,7 +7065,25 @@ class DialogueParametres(QDialog):
         lay.addSpacing(8)
         lay.addLayout(bas)
 
+    def _choisir_ca_bases(self):
+        depart = os.path.dirname(os.path.expanduser(self.ca_bases.text().strip())) or os.path.expanduser("~")
+        chemin, _f = QFileDialog.getOpenFileName(self, "Certificat d'autorité des bases", depart,
+                                                 "Certificats (*.pem *.crt *.cer *.der *.txt *.b64);;Tous (*)")
+        if chemin:
+            self.ca_bases.setText(chemin_court(chemin))
+
     def _enregistrer(self):
+        ca = os.path.expanduser(self.ca_bases.text().strip())
+        if ca:
+            try:
+                n = lire_certificats_fichier(ca).count("BEGIN CERTIFICATE")
+            except ValueError as e:
+                boite_avertir(self, APP_NAME, "Certificat des bases : %s" % e)
+                return
+            if not n:
+                boite_avertir(self, APP_NAME, "Certificat des bases : aucun certificat dans %s." % chemin_court(ca))
+                return
+        self.config.set("certificatBases", ca)
         filtre = self.filtre_kv.text().strip()
         if filtre:
             try:
@@ -7015,7 +7118,6 @@ class FenetrePrincipale(QMainWindow):
         self.vault = vault
         self.autres_vaults = {}         # adresse -> VaultApi (jeton en mémoire) des namespaces d'autres Vault
         self.ns_ajoutes = []            # namespaces ajoutés à la main, pour cette session seulement
-        self.ibm = IbmCloud(net)
         self.deconnexion_demandee = False
         self._generation = 0
         self._file = []
@@ -7050,6 +7152,10 @@ class FenetrePrincipale(QMainWindow):
         tl.addWidget(self.lbl_vault)
         el.addLayout(tl)
         el.addStretch(1)
+        b = bouton("Connexion manuelle…", infobulle="Base qui n'est pas dans l'inventaire : adresse et compte tapés "
+                                                   "à la main, rien n'est enregistré (Ctrl+Maj+N)")
+        b.clicked.connect(self.connexion_manuelle)
+        el.addWidget(b)
         b = bouton("Analyser", infobulle="Relire Vault (F5)")
         b.setIcon(icone("actualiser", C["texte2"], 16))
         b.clicked.connect(self.analyser)
@@ -7071,6 +7177,7 @@ class FenetrePrincipale(QMainWindow):
         self.inventaire = PanneauInventaire(config)
         self.inventaire.selection.connect(self._selection)
         self.inventaire.connexionDemandee.connect(self.connecter)
+        self.inventaire.autreCompteDemande.connect(self.connecter_autre_compte)
         self.inventaire.retraitVault.connect(self.retirer_vault)
         gl.addWidget(self.inventaire, 1)
         bas_g = QHBoxLayout()
@@ -7090,6 +7197,7 @@ class FenetrePrincipale(QMainWindow):
         self.onglets.tabCloseRequested.connect(self.fermer_onglet)
         self.fiche = FicheBase(self)
         self.fiche.connexionDemandee.connect(self.connecter)
+        self.fiche.autreCompteDemande.connect(self.connecter_autre_compte)
         self.onglets.addTab(self.fiche, icone("info", C["texte2"], 14), "Fiche")
         self.onglets.tabBar().setTabButton(0, self.onglets.tabBar().ButtonPosition.RightSide, None)
         self.onglets.tabBar().setTabButton(0, self.onglets.tabBar().ButtonPosition.LeftSide, None)
@@ -7117,6 +7225,7 @@ class FenetrePrincipale(QMainWindow):
     def _menus(self):
         mb = self.menuBar()
         m = mb.addMenu("Fichier")
+        self._action(m, "Connexion manuelle à une base…", "Ctrl+Shift+N", self.connexion_manuelle)
         self._action(m, "Changer de jeton…", "", self.changer_jeton)
         self._action(m, "Paramètres…", "Ctrl+,", self.parametres)
         self._action(m, "Déconnexion", "", self.deconnecter)
@@ -7302,7 +7411,9 @@ class FenetrePrincipale(QMainWindow):
     def fabrique(self, base=None):
         return connecteur_pour
 
-    def connecter(self, base, compte, base_courante=None, origine=None):
+    def connecter(self, base, compte, base_courante=None, origine=None, identifiants=None):
+        """identifiants : (utilisateur, mot de passe) tapés à la main (compte saisi, connexion manuelle) ;
+        gardés en mémoire le temps de la connexion seulement, jamais enregistrés."""
         if base.moteur == "inconnu":
             boite_info(self, APP_NAME, "%s : moteur non pris en charge par l'outil." % base.libelle_moteur)
             return
@@ -7322,10 +7433,9 @@ class FenetrePrincipale(QMainWindow):
             if rep != QMessageBox.StandardButton.Yes:
                 return
             reglages["_http_ok"] = True
-        identifiants = None
-        if origine is not None:
+        if identifiants is None and origine is not None:
             identifiants = (origine.conn.utilisateur, origine.conn._mdp)
-        elif compte.origine == "dynamique":
+        elif identifiants is None and compte.origine == "dynamique":
             rep = boite_question(
                 self, APP_NAME, "Vault va créer un compte temporaire sur %s (rôle %s%s).\n%s\n\nContinuer ?"
                 % (base.nom, compte.nom, ", " + compte.details if compte.details else "",
@@ -7347,7 +7457,8 @@ class FenetrePrincipale(QMainWindow):
                 util, mdp, bail, duree = obtenir_identifiants(vault, compte)
             c = fabrique(base, util, mdp, reglages, self.net)
             c.audit = {"namespace": compte.ns or base.ns, "vault": getattr(vault, "hote", ""),
-                       "compte": compte.nom, "origine": compte.origine}
+                       "compte": "" if compte.origine in ("saisi", "manuelle") else compte.nom,
+                       "origine": compte.origine}
             c.identite_audit = identite
             if base_courante:
                 c.base_courante = base_courante
@@ -7400,29 +7511,28 @@ class FenetrePrincipale(QMainWindow):
             aide = aide_tls(base, texte, self.config.data)
             message = "Connexion impossible à %s avec %s :\n\n%s%s%s" % (
                 base.nom, compte.libelle() or compte.nom, texte, aide, aide_connexion(base, texte))
-            if not (aide and base.moteur in SERVICES_IBM and not getattr(vault, "demo", False)
-                    and base.cle_certificat()):
-                boite_avertir(self, APP_NAME, message)
-                return
-            boite = QMessageBox(QMessageBox.Icon.Warning, APP_NAME, message, parent=self)
-            boite.setTextFormat(Qt.TextFormat.PlainText)
-            b_ibm = boite.addButton("Récupérer chez IBM Cloud…", QMessageBox.ButtonRole.AcceptRole)
-            boite.addButton("Fermer", QMessageBox.ButtonRole.RejectRole)
-            boite.exec()
-            if boite.clickedButton() is b_ibm:
-                self.certificat_ibm(base, lambda: self.connecter(base, compte, base_courante, origine))
+            boite_avertir(self, APP_NAME, message)
         lancer(travail, ok, ko)
 
-    def certificat_ibm(self, base, ensuite=None):
-        """Certificat d'autorité lu chez IBM Cloud (code à usage unique), puis nouvelle tentative."""
-        d = DialogueIbm(self, base)
+    def connecter_autre_compte(self, base):
+        """Base de l'inventaire, compte tapé à la main (mémoire seulement)."""
+        if base is None:
+            return
+        d = DialogueIdentifiants(self, base)
         if d.exec() != QDialog.DialogCode.Accepted:
             return
-        self.statusBar().showMessage("Certificat de %s (IBM Cloud : %s) enregistré." % (base.nom, d.nom_base_ibm), 8000)
-        if self.fiche.base is base:
-            self.fiche.afficher(base, self.fiche.compte)
-        if ensuite is not None:
-            ensuite()
+        util, mdp = d.identifiants()
+        compte = Compte(util, util, "saisi", base.ns, details="saisi à la main")
+        self.connecter(base, compte, identifiants=(util, mdp))
+
+    def connexion_manuelle(self):
+        """Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main. Rien n'est enregistré ;
+        la base n'est pas ajoutée à l'inventaire. Le journal d'audit inscrit la connexion comme les autres."""
+        d = DialogueConnexionManuelle(self)
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return
+        base, util, mdp = d.base, *d.identifiants()
+        self.connecter(base, Compte(util, util, "manuelle", "", details="connexion manuelle"), identifiants=(util, mdp))
 
     def ouvrir_autre_base(self, onglet, nom_base):
         self.connecter(onglet.base, onglet.compte, base_courante=nom_base, origine=onglet)

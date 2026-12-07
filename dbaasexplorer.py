@@ -41,7 +41,7 @@ Python 3.9+, PySide6-Essentials (QtCore, QtGui, QtWidgets), bibliothèque standa
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.5"           # à augmenter à chaque modification
+VERSION = "1.6"           # à augmenter à chaque modification
 VERSION_DATE = "07/12/2026"
 
 import base64
@@ -751,6 +751,71 @@ class VaultApi(VaultBase):
                                     "actif ou du répartiteur." % status)
         erreurs = "; ".join(str(e) for e in (rep.get("errors") or []) if e) if isinstance(rep, dict) else ""
         raise HttpError(status, message_vault(status, chemin, erreurs), erreurs)
+
+
+def version_vault(vault):
+    """(majeure, mineure) de Vault, lue une fois sur sys/seal-status (sans authentification) ; None si inconnue."""
+    if hasattr(vault, "_version_ui"):
+        return vault._version_ui
+    version = None
+    try:
+        brut = str((vault.appel("GET", "sys/seal-status") or {}).get("version") or "")
+        m = re.match(r"^v?(\d+)\.(\d+)", brut)
+        if m:
+            version = (int(m.group(1)), int(m.group(2)))
+    except Exception:
+        version = None
+    try:
+        vault._version_ui = version
+    except Exception:
+        pass
+    return version
+
+
+def url_vault_ui(racine, base, compte=None, version=None):
+    """Page de l'interface web de Vault pour une base (ou un de ses comptes), "" si aucune ne convient.
+    Vault 2.0 et plus : /ui/vault/secrets-engines/… ; avant : /ui/vault/secrets/…. KV v2 depuis 1.15 :
+    …/kv/<chemin encodé>/details ; KV v1 (et KV v2 avant 1.15) : …/show/<chemin>. Moteur database :
+    rôle statique → page des identifiants (lecture du mot de passe, rien n'est créé) ; rôle dynamique → page
+    du rôle (Vault ne crée un compte temporaire que si on le demande) ; sinon → la connexion.
+    Namespace en paramètre ?namespace=. Jamais de jeton dans l'adresse."""
+    racine = str(racine or "").rstrip("/")
+    if not re.match(r"^https?://[^/?#@\s]+(/[^?#@\s]*)?$", racine) or base is None \
+            or base.source not in ("database", "kv"):
+        return ""
+
+    def glob(chemin):
+        return "/".join(urllib.parse.quote(x, safe="") for x in str(chemin).strip("/").split("/")
+                        if x and x not in (".", ".."))
+
+    montage = base.montage.strip("/")
+    if not montage:
+        return ""
+    params = []
+    ns = norm_ns((compte.ns if compte is not None and compte.ns else "") or base.ns)
+    if ns:
+        params.append(("namespace", ns))
+    if base.source == "database":
+        if compte is not None and compte.origine == "statique":
+            chemin = "credentials/" + glob(compte.nom)
+            params.append(("roleType", "static"))
+        elif compte is not None and compte.origine == "dynamique":
+            chemin = "show/role/" + glob(compte.nom)
+            params.append(("type", "dynamic"))
+        else:
+            chemin = "show/" + glob(base.chemin)
+    else:
+        secret = compte.chemin if (compte is not None and compte.origine in ("kv", "chaine") and compte.chemin) \
+            else base.chemin
+        if base.kv_v2 and (version is None or version >= (1, 15)):
+            chemin = "kv/%s/details" % urllib.parse.quote(secret.strip("/"), safe="")
+        else:
+            chemin = "show/" + glob(secret)
+    prefixe = "secrets-engines" if (version is not None and version >= (2, 0)) else "secrets"
+    url = "%s/ui/vault/%s/%s/%s" % (racine, prefixe, urllib.parse.quote(montage, safe=""), chemin)
+    if params:
+        url += "?" + "&".join("%s=%s" % (k, urllib.parse.quote(v, safe="/")) for k, v in params)
+    return url
 
 
 def duree_lisible(secondes):
@@ -2275,6 +2340,8 @@ def relire_mdp_kv(vault, compte):
 def obtenir_identifiants(vault, compte):
     """(utilisateur, mot de passe, bail, durée) ; lit Vault si besoin. Le bail sert à révoquer
     un compte temporaire (rôle dynamique) à la fermeture de l'onglet."""
+    if compte.origine in ("saisi", "manuelle"):
+        raise ErreurOutil("Le mot de passe tapé à la main n'est plus en mémoire : relancez la connexion.")
     if compte.origine == "admin":
         raise ErreurOutil("Le mot de passe du compte racine est géré par Vault et n'est pas lisible.\n"
                           "Utilisez un rôle statique ou dynamique de cette base.")
@@ -3098,6 +3165,7 @@ class Connecteur:
         self.audit = {}                 # namespace, Vault, compte Vault : posé à l'ouverture de l'onglet
         self.info_journal = {}          # issue de la dernière exécution (transaction annulée, COMMIT implicite…)
         self.identite_audit = None      # identité Vault de qui a déverrouillé l'écriture
+        self.schema_demande = ""        # Oracle : schéma courant choisi à la connexion (compte saisi à la main)
         self.session_audit = base64.b32encode(os.urandom(5)).decode("ascii").lower()
 
     # --- journal d'audit de l'écriture ---
@@ -3748,6 +3816,18 @@ def oracle_tcps(base):
     return (base.options.get("protocol") or "").lower() == "tcps"
 
 
+def nom_schema_oracle(texte):
+    """Nom de schéma Oracle sûr pour ALTER SESSION : SCHEMA_X (mis en majuscules) ou "Nom Exact" entre
+    guillemets. ErreurOutil sinon (rien d'autre ne peut entrer dans l'instruction)."""
+    t = str(texte or "").strip()
+    if re.match(r"^[A-Za-z][A-Za-z0-9_$#]{0,127}$", t):
+        return t.upper()
+    if re.match(r'^"[^"\x00-\x1f]{1,128}"$', t):
+        return t
+    raise ErreurOutil("Nom de schéma Oracle invalide : %s\nLettres, chiffres, _ $ # (ou un nom exact entre "
+                      "guillemets)." % t[:60])
+
+
 def descripteur_oracle(hotes, service="", sid="", tcps=False, delai=10):
     """Descripteur Oracle Net construit à la main : garde TCPS avec un SID (makedsn ne sait faire que TCP)
     et tous les hôtes (repli de l'un à l'autre). Les valeurs ne peuvent rien ajouter au descripteur."""
@@ -3806,6 +3886,16 @@ class ConnecteurOracle(ConnecteurSql):
                     raise
                 kw.pop(m.group(1))
         self.cnx.autocommit = False
+        if self.schema_demande:
+            nom = nom_schema_oracle(self.schema_demande)
+            try:
+                cur = self.cnx.cursor()
+                try:
+                    cur.execute("ALTER SESSION SET CURRENT_SCHEMA = %s" % nom)
+                finally:
+                    cur.close()
+            except Exception as e:
+                raise ErreurOutil("Schéma « %s » refusé par Oracle : %s" % (nom, message_erreur(e)))
         self.version = "Oracle %s" % getattr(self.cnx, "version", "?")
         try:
             self.schema = self._meta("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual")[0][0]
@@ -4368,8 +4458,8 @@ if __name__ == "__main__":
         sys.exit(1)
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF, QRectF, QRunnable, Qt,
-                            QThreadPool, QTimer, Signal, Slot)
-from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIcon,
+                            QThreadPool, QTimer, QUrl, Signal, Slot)
+from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon,
                            QImageReader, QKeySequence,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
                            QSyntaxHighlighter, QTextCharFormat, QTextCursor)
@@ -5402,6 +5492,8 @@ class OngletConnexion(QWidget):
             reste = self.duree - (time.time() - self.ouvert_le)
             restant = " · compte temporaire, %s" % ("expiré" if reste <= 0 else "encore " + duree_lisible(reste))
         courant = (" · base : %s" % self.conn.base_courante) if self.conn.base_courante else ""
+        if self.conn.dialecte == "oracle" and getattr(self.conn, "schema", ""):
+            courant += " · schéma : %s" % self.conn.schema
         self.info.setText("%s%s%s" % (self.conn.version, courant, restant))
         self.btn_exec.setEnabled(not self.occupe)
         self.btn_tout.setEnabled(not self.occupe)
@@ -5726,6 +5818,7 @@ class PanneauInventaire(QWidget):
     selection = Signal(object)
     connexionDemandee = Signal(object, object)
     autreCompteDemande = Signal(object)
+    ouvertureVaultDemandee = Signal(object, object)
     retraitVault = Signal(str)
 
     def __init__(self, config):
@@ -5943,6 +6036,9 @@ class PanneauInventaire(QWidget):
             a.triggered.connect(lambda: copier_texte(chaine_connexion(obj, mdp="")))
             a = m.addAction("Copier le chemin Vault")
             a.triggered.connect(lambda: copier_texte(obj.chemin_vault()))
+            a = m.addAction("Ouvrir dans Vault")
+            a.setEnabled(obj.source in ("database", "kv"))
+            a.triggered.connect(lambda: self.ouvertureVaultDemandee.emit(obj, None))
         elif genre == "compte":
             a = m.addAction("Se connecter")
             a.setEnabled(obj.connectable())
@@ -5953,6 +6049,9 @@ class PanneauInventaire(QWidget):
             if obj.chemin:
                 a = m.addAction("Copier le chemin Vault")
                 a.triggered.connect(lambda: copier_texte(obj.chemin))
+            if obj.base is not None and obj.base.source in ("database", "kv"):
+                a = m.addAction("Ouvrir dans Vault")
+                a.triggered.connect(lambda: self.ouvertureVaultDemandee.emit(obj.base, obj))
         elif genre == "ns":
             a = m.addAction("Copier le nom du namespace")
             a.triggered.connect(lambda: copier_texte(obj or ""))
@@ -5975,7 +6074,6 @@ class FicheBase(QScrollArea):
         self.setWidgetResizable(True)
         self.base = None
         self.compte = None
-        self._mdps_vus = {}
         self.vue_ensemble()
 
     def _nouveau_contenu(self):
@@ -6234,18 +6332,10 @@ class FicheBase(QScrollArea):
         self.btn_autre.clicked.connect(lambda: self.autreCompteDemande.emit(self.base))
         self.btn_autre.setEnabled(base.moteur != "inconnu")
         boutons.addWidget(self.btn_autre)
-        self.btn_voir = bouton("Afficher le mot de passe")
-        self.btn_voir.setIcon(icone("oeil", C["texte2"], 16))
-        self.btn_voir.clicked.connect(self._voir_mdp)
-        boutons.addWidget(self.btn_voir)
-        self.btn_copier = bouton("Copier le mot de passe", infobulle="Effacé du presse-papiers au bout de 30 s")
-        self.btn_copier.clicked.connect(lambda: self._avec_mdp(lambda u, m: copier_texte(m, True)))
-        boutons.addWidget(self.btn_copier)
-        self.btn_chaine = bouton("Copier la chaîne complète", infobulle="Avec le mot de passe ; effacée du "
-                                                                       "presse-papiers au bout de 30 s")
-        self.btn_chaine.clicked.connect(lambda: self._avec_mdp(
-            lambda u, m: copier_texte(chaine_connexion(base, u, m), True)))
-        boutons.addWidget(self.btn_chaine)
+        self.btn_vault = bouton("Ouvrir dans Vault")
+        self.btn_vault.setIcon(icone("cle", C["texte2"], 16))
+        self.btn_vault.clicked.connect(lambda: self.fen.ouvrir_dans_vault(self.base, self.compte))
+        boutons.addWidget(self.btn_vault)
         boutons.addStretch(1)
         lay.addLayout(boutons)
         self.erreur = etiquette("", "erreur")
@@ -6264,8 +6354,6 @@ class FicheBase(QScrollArea):
             return "non lisible"
         if c.origine == "dynamique":
             return "généré à la connexion"
-        if id(c) in self._mdps_vus:
-            return self._mdps_vus[id(c)]
         if c.a_mdp():
             return MASQUE
         return "absent"
@@ -6280,11 +6368,12 @@ class FicheBase(QScrollArea):
         c = self.compte
         ok = bool(c and c.connectable() and self.base.moteur != "inconnu")
         self.btn_cnx.setEnabled(ok)
-        lisible = bool(c and c.a_mdp())
-        self.btn_voir.setEnabled(lisible)
-        self.btn_copier.setEnabled(lisible)
-        self.btn_chaine.setEnabled(lisible and self.base.moteur != "inconnu")
-        self.btn_voir.setText("Masquer le mot de passe" if (c and id(c) in self._mdps_vus) else "Afficher le mot de passe")
+        self.btn_vault.setEnabled(self.base.source in ("database", "kv"))
+        cible = {"statique": "identifiants du rôle statique (mot de passe lisible dans Vault)",
+                 "dynamique": "page du rôle dynamique (« Generate credentials » crée un compte temporaire)"}
+        self.btn_vault.setToolTip("Ouvre dans le navigateur la page de Vault : %s." % (
+            cible.get(c.origine, "") if c is not None and self.base.source == "database" and c.origine in cible
+            else ("configuration de la connexion" if self.base.source == "database" else "secret KV")))
 
     def selectionner_compte(self, compte):
         for k in range(self.table.topLevelItemCount()):
@@ -6296,48 +6385,6 @@ class FicheBase(QScrollArea):
         if self.base is not None and self.compte is not None and self.compte.connectable():
             self.connexionDemandee.emit(self.base, self.compte)
 
-    def _avec_mdp(self, fonction):
-        c = self.compte
-        if c is None:
-            return
-        self.erreur.setText("")
-        vault = c.base.vault if (c.base is not None and c.base.vault is not None) else self.fen.vault
-
-        def ok(r):
-            fonction(r[0], r[1])
-
-        def ko(e):
-            self.erreur.setText(message_erreur(e))
-        lancer(lambda: obtenir_identifiants(vault, c), ok, ko)
-
-    def _voir_mdp(self):
-        c = self.compte
-        if c is None:
-            return
-        it = self.table.currentItem()
-        if id(c) in self._mdps_vus:
-            del self._mdps_vus[id(c)]
-            if it:
-                it.setText(4, self._texte_mdp(c))
-            self._maj_boutons()
-            return
-
-        def montrer(_u, m):
-            self._mdps_vus[id(c)] = m
-            if it:
-                it.setText(4, m)
-            self._maj_boutons()
-            QTimer.singleShot(30000, lambda: self._masquer(c, it))
-        self._avec_mdp(montrer)
-
-    def _masquer(self, c, it):
-        if id(c) in self._mdps_vus:
-            del self._mdps_vus[id(c)]
-            try:
-                it.setText(4, self._texte_mdp(c))
-                self._maj_boutons()
-            except RuntimeError:
-                pass
 
 
 # ======================================================================
@@ -6726,6 +6773,10 @@ class DialogueIdentifiants(QDialog):
         f.addRow("Utilisateur", self.util)
         self.mdp = champ_mot_de_passe()
         f.addRow("Mot de passe", self.mdp)
+        self.schema = QLineEdit()
+        self.schema.setPlaceholderText("facultatif : schéma courant après la connexion (sinon celui du compte)")
+        if base.moteur == "oracle":
+            f.addRow("Schéma", self.schema)
         lay.addLayout(f)
         self.erreur = etiquette("", "erreur")
         self.erreur.setWordWrap(True)
@@ -6745,7 +6796,16 @@ class DialogueIdentifiants(QDialog):
         if not self.util.text().strip():
             self.erreur.setText("Indiquez l'utilisateur.")
             return
+        if self.schema_choisi():
+            try:
+                nom_schema_oracle(self.schema_choisi())
+            except ErreurOutil as e:
+                self.erreur.setText(str(e))
+                return
         self.accept()
+
+    def schema_choisi(self):
+        return self.schema.text().strip() if self.base.moteur == "oracle" else ""
 
     def identifiants(self):
         u, m = self.util.text().strip(), self.mdp.text()
@@ -6755,9 +6815,10 @@ class DialogueIdentifiants(QDialog):
 
 class DialogueConnexionManuelle(QDialog):
     """Connexion à une base qui n'est pas dans l'inventaire. Champs selon le moteur ; rien n'est enregistré
-    (ni réglage, ni historique, ni inventaire) : la connexion dure le temps de l'onglet."""
+    (ni réglage, ni historique, ni inventaire) : la connexion dure le temps de l'onglet. precedent : champs
+    d'une tentative ratée (en mémoire) pour corriger une valeur sans tout retaper."""
 
-    def __init__(self, fen):
+    def __init__(self, fen, precedent=None):
         QDialog.__init__(self, fen)
         self.base = None
         self.setWindowTitle("%s - connexion manuelle" % APP_NAME)
@@ -6801,6 +6862,9 @@ class DialogueConnexionManuelle(QDialog):
         self.w_service.setLayout(ligne_svc)
         ligne_svc.setContentsMargins(0, 0, 0, 0)
         f.addRow("Service / SID", self.w_service)
+        self.schema = QLineEdit()
+        self.schema.setPlaceholderText("facultatif : schéma courant après la connexion (sinon celui du compte)")
+        f.addRow("Schéma", self.schema)
         self.protocole = QComboBox()
         self.protocole.addItem("TCPS (TLS)", "tcps")
         self.protocole.addItem("TCP (sans TLS)", "tcp")
@@ -6850,17 +6914,40 @@ class DialogueConnexionManuelle(QDialog):
         bas.addWidget(b)
         lay.addLayout(bas)
         self._moteur_change()
+        if precedent:
+            self.remplir(precedent)
+            self.erreur.setText("La connexion précédente n'a pas abouti : corrigez puis relancez.")
+
+    _TEXTES = ("url", "hote", "hotes", "port", "instance", "service", "schema", "nom_base", "source_auth", "replica",
+               "util", "mdp", "ca")
+    _LISTES = ("moteur", "genre_svc", "protocole", "sslmode")
+
+    def valeurs(self):
+        v = {k: getattr(self, k).text() for k in self._TEXTES}
+        v.update({k: getattr(self, k).currentData() for k in self._LISTES})
+        v["tls"] = self.tls.isChecked()
+        return v
+
+    def remplir(self, v):
+        for k in self._LISTES:
+            w = getattr(self, k)
+            if v.get(k) is not None and w.findData(v[k]) >= 0:
+                w.setCurrentIndex(w.findData(v[k]))
+        for k in self._TEXTES:
+            getattr(self, k).setText(str(v.get(k) or ""))
+        self.tls.setChecked(bool(v.get("tls", True)))
+        self._moteur_change()
 
     def _moteur_change(self):
         m = self.moteur.currentData()
         visibles = {
             "postgres": (self.hote, self.port, self.nom_base, self.sslmode, self.w_ca),
-            "oracle": (self.hote, self.port, self.w_service, self.protocole, self.w_ca),
+            "oracle": (self.hote, self.port, self.w_service, self.schema, self.protocole, self.w_ca),
             "mssql": (self.hote, self.port, self.instance, self.nom_base, self.tls),
             "mongo": (self.hotes, self.source_auth, self.replica, self.tls, self.w_ca),
             "elastic": (self.url, self.w_ca),
         }[m]
-        for w in (self.url, self.hote, self.hotes, self.port, self.instance, self.w_service, self.protocole,
+        for w in (self.url, self.hote, self.hotes, self.port, self.instance, self.w_service, self.schema, self.protocole,
                   self.nom_base, self.source_auth, self.replica, self.sslmode, self.tls, self.w_ca):
             self.form.setRowVisible(w, w in visibles)
         self.port.setPlaceholderText(str(PORTS_DEFAUT.get(m, "")) if m != "oracle" else "1521 (TCP) ou 2484 (TCPS)")
@@ -6936,6 +7023,11 @@ class DialogueConnexionManuelle(QDialog):
                     b.sid = valeur
                 else:
                     b.base = valeur
+                if self.schema.text().strip():
+                    try:
+                        nom_schema_oracle(self.schema.text())
+                    except ErreurOutil as e:
+                        raise ValueError(str(e))
                 if tcps:
                     b.options["protocol"] = "tcps"
             elif m == "mssql":
@@ -6960,6 +7052,9 @@ class DialogueConnexionManuelle(QDialog):
         u, m = self.util.text().strip(), self.mdp.text()
         self.mdp.clear()
         return u, m
+
+    def schema_choisi(self):
+        return self.schema.text().strip() if self.moteur.currentData() == "oracle" else ""
 
 
 class DialogueParametres(QDialog):
@@ -7118,6 +7213,7 @@ class FenetrePrincipale(QMainWindow):
         self.vault = vault
         self.autres_vaults = {}         # adresse -> VaultApi (jeton en mémoire) des namespaces d'autres Vault
         self.ns_ajoutes = []            # namespaces ajoutés à la main, pour cette session seulement
+        self.manuelle_ratee = None      # champs de la dernière connexion manuelle ratée (mémoire seulement)
         self.deconnexion_demandee = False
         self._generation = 0
         self._file = []
@@ -7178,6 +7274,7 @@ class FenetrePrincipale(QMainWindow):
         self.inventaire.selection.connect(self._selection)
         self.inventaire.connexionDemandee.connect(self.connecter)
         self.inventaire.autreCompteDemande.connect(self.connecter_autre_compte)
+        self.inventaire.ouvertureVaultDemandee.connect(self.ouvrir_dans_vault)
         self.inventaire.retraitVault.connect(self.retirer_vault)
         gl.addWidget(self.inventaire, 1)
         bas_g = QHBoxLayout()
@@ -7411,7 +7508,8 @@ class FenetrePrincipale(QMainWindow):
     def fabrique(self, base=None):
         return connecteur_pour
 
-    def connecter(self, base, compte, base_courante=None, origine=None, identifiants=None):
+    def connecter(self, base, compte, base_courante=None, origine=None, identifiants=None, schema="", si_echec=None,
+                  si_succes=None):
         """identifiants : (utilisateur, mot de passe) tapés à la main (compte saisi, connexion manuelle) ;
         gardés en mémoire le temps de la connexion seulement, jamais enregistrés."""
         if base.moteur == "inconnu":
@@ -7431,6 +7529,8 @@ class FenetrePrincipale(QMainWindow):
                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                        QMessageBox.StandardButton.No)
             if rep != QMessageBox.StandardButton.Yes:
+                if si_echec:
+                    si_echec()
                 return
             reglages["_http_ok"] = True
         if identifiants is None and origine is not None:
@@ -7460,11 +7560,16 @@ class FenetrePrincipale(QMainWindow):
                        "compte": "" if compte.origine in ("saisi", "manuelle") else compte.nom,
                        "origine": compte.origine}
             c.identite_audit = identite
+            if schema:
+                c.schema_demande = schema
+            elif origine is not None:
+                c.schema_demande = origine.conn.schema_demande
             if base_courante:
                 c.base_courante = base_courante
             try:
                 c.ouvrir()
-                c.journal("connexion", version=c.version)    # journal impossible à écrire : pas d'onglet
+                c.journal("connexion", version=c.version,    # journal impossible à écrire : pas d'onglet
+                          **({"schema": c.schema} if getattr(c, "schema", "") else {}))
             except Exception:
                 try:
                     c.fermer()
@@ -7487,32 +7592,62 @@ class FenetrePrincipale(QMainWindow):
             self.onglets.setTabToolTip(k, "%s\n%s" % (chaine_connexion(base, c.utilisateur), c.version))
             self.onglets.setCurrentIndex(k)
             self.statusBar().showMessage("Connecté à %s (%s)" % (base.nom, c.version), 6000)
+            if si_succes:
+                si_succes()
 
         def ko(e):
             QApplication.restoreOverrideCursor()
             self.statusBar().clearMessage()
             if isinstance(e, RefusReseau):
                 rep = boite_question(
-                    self, APP_NAME, "Le serveur annonce d'autres hôtes que ceux de l'inventaire :\n%s\n\n"
-                    "Les autoriser pour cette session ?" % "\n".join("  %s:%s" % r for r in e.refus),
+                    self, APP_NAME, "Le serveur renvoie vers d'autres hôtes que %s (cluster, Oracle RAC…) :\n%s\n\n"
+                    "Les autoriser pour cette session ?" % (
+                        "celui saisi" if base.source == "manuel" else "ceux de l'inventaire",
+                        "\n".join("  %s:%s" % r for r in e.refus)),
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
                 if rep == QMessageBox.StandardButton.Yes:
                     def autoriser():
                         for h, p in e.refus:
                             resoudre_autorise(h, p)
-                    lancer(autoriser, lambda _r: self.connecter(base, compte, base_courante, origine),
-                           lambda e2: boite_avertir(self, APP_NAME, message_erreur(e2)))
+                    lancer(autoriser, lambda _r: self.connecter(base, compte, base_courante, origine, identifiants,
+                                                                schema, si_echec, si_succes),
+                           lambda e2: (boite_avertir(self, APP_NAME, message_erreur(e2)), si_echec and si_echec()))
+                elif si_echec:
+                    si_echec()
                 return
             if isinstance(e, HttpError) and e.status == 403:
                 boite_avertir(self, APP_NAME, "Vault refuse de donner les identifiants de %s :\n%s"
                                     % (compte.libelle() or compte.nom, message_erreur(e)))
+                if si_echec:
+                    si_echec()
                 return
             texte = message_erreur(e)
             aide = aide_tls(base, texte, self.config.data)
             message = "Connexion impossible à %s avec %s :\n\n%s%s%s" % (
                 base.nom, compte.libelle() or compte.nom, texte, aide, aide_connexion(base, texte))
             boite_avertir(self, APP_NAME, message)
+            if si_echec:
+                si_echec()
         lancer(travail, ok, ko)
+
+    def ouvrir_dans_vault(self, base, compte=None):
+        """Ouvre dans le navigateur la page de Vault de la base (ou du compte choisi). La version de Vault,
+        lue une fois, choisit le format de l'adresse ; le navigateur demande sa propre connexion à Vault."""
+        if base is None:
+            return
+        vault = self.vault_de(base)
+        racine = getattr(vault, "base", "")
+
+        def ouvrir(version):
+            url = url_vault_ui(racine, base, compte, version)
+            if not url:
+                boite_info(self, APP_NAME, "Pas de page Vault pour %s." % base.nom)
+                return
+            if not QDesktopServices.openUrl(QUrl.fromEncoded(url.encode("ascii"))):
+                boite_avertir(self, APP_NAME, "Le navigateur ne s'est pas ouvert. Adresse :\n%s" % url)
+                return
+            self.statusBar().showMessage("Ouvert dans le navigateur : %s" % url, 8000)
+        lancer(lambda: version_vault(vault), ouvrir, lambda _e: ouvrir(None))
 
     def connecter_autre_compte(self, base):
         """Base de l'inventaire, compte tapé à la main (mémoire seulement)."""
@@ -7523,16 +7658,29 @@ class FenetrePrincipale(QMainWindow):
             return
         util, mdp = d.identifiants()
         compte = Compte(util, util, "saisi", base.ns, details="saisi à la main")
-        self.connecter(base, compte, identifiants=(util, mdp))
+        self.connecter(base, compte, identifiants=(util, mdp), schema=d.schema_choisi())
 
-    def connexion_manuelle(self):
-        """Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main. Rien n'est enregistré ;
-        la base n'est pas ajoutée à l'inventaire. Le journal d'audit inscrit la connexion comme les autres."""
-        d = DialogueConnexionManuelle(self)
+    def connexion_manuelle(self, precedent=None):
+        """Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main. Rien n'est enregistré sur le
+        disque ; la base n'est pas ajoutée à l'inventaire. Le journal d'audit inscrit la connexion.
+        Échec : la fenêtre se rouvre avec les mêmes champs (mot de passe compris) pour corriger une valeur ;
+        fermée sans réessayer, elle garde les champs pour la session, sans le mot de passe."""
+        d = DialogueConnexionManuelle(self, precedent if precedent is not None else self.manuelle_ratee)
         if d.exec() != QDialog.DialogCode.Accepted:
+            if self.manuelle_ratee:
+                self.manuelle_ratee = dict(d.valeurs(), mdp="")
             return
+        valeurs = d.valeurs()
         base, util, mdp = d.base, *d.identifiants()
-        self.connecter(base, Compte(util, util, "manuelle", "", details="connexion manuelle"), identifiants=(util, mdp))
+
+        def echec():
+            self.manuelle_ratee = dict(valeurs, mdp="")
+            QTimer.singleShot(0, lambda: self.connexion_manuelle(valeurs))
+
+        def succes():
+            self.manuelle_ratee = None
+        self.connecter(base, Compte(util, util, "manuelle", "", details="connexion manuelle"), identifiants=(util, mdp),
+                       schema=d.schema_choisi(), si_echec=echec, si_succes=succes)
 
     def ouvrir_autre_base(self, onglet, nom_base):
         self.connecter(onglet.base, onglet.compte, base_courante=nom_base, origine=onglet)

@@ -2,6 +2,18 @@
 # -*- coding: utf-8 -*-
 """DBaaS Explorer - inventaire des bases de données rangées dans HashiCorp Vault, connexion et requêtes.
 
+Version Flask : l'outil est un serveur web qui écoute sur 127.0.0.1 ; l'interface s'ouvre dans le navigateur.
+Tout le code Python est dans ce fichier ; la feuille de style est dbaasexplorer.css, à côté.
+
+Deux modes, sessions indépendantes dans les deux (une par navigateur : son jeton Vault, son inventaire, ses onglets) :
+  - local (non prod, par défaut) : http://127.0.0.1:8765/, navigateur ouvert au lancement, « Quitter » arrête l'outil,
+    réglages enregistrés dans config.json, session fermée après 8 h sans nouvelles du navigateur ;
+  - serveur partagé (prod), dès qu'une --url-publique est donnée : derrière nginx, multi-utilisateur, « Quitter »
+    absent (« Déconnexion » ne ferme que sa session), réglages valables pour la session seulement (valeurs par
+    défaut, certificat d'entreprise et proxy dans config.json du serveur), session fermée après 30 min sans
+    nouvelles du navigateur (la page envoie un signe de vie par minute) : connexions fermées, transactions
+    annulées, comptes temporaires révoqués. Le journal d'audit inscrit l'adresse IP du poste (X-Real-IP).
+
 Ce que fait l'outil :
   1. Connexion à Vault : adresse + namespace (obligatoire) + jeton (jeton en mémoire uniquement). Les
      adresses qui ont fonctionné au moins une fois sont retenues (liste déroulante) ; les namespaces
@@ -12,9 +24,11 @@ Ce que fait l'outil :
   3. Fiche de chaque base : chaîne de connexion (mot de passe masqué), hôtes, comptes visibles. Les mots de
      passe des secrets KV ne sont pas gardés pendant l'analyse : ils sont relus dans Vault à l'usage.
   4. Connexion aux bases PostgreSQL, MongoDB, Elasticsearch, Oracle et SQL Server avec les comptes
-     lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Certificat d'autorité commun à
-     toutes les bases : Paramètres › « Certificat des bases » (à défaut, dbaasexplorer.pem à côté du script) ;
-     un certificat propre à une base se choisit dans sa fiche.
+     lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Certificats d'autorité, à côté du script,
+     jamais servis par le site :
+       cert/global.pem                  commun à toutes les bases, déposé à la main (pas modifiable dans la page) ;
+       cert/<namespace>/<base>.pem      propre à une base, déposé depuis sa fiche (« Certificat de la base… »),
+                                        rechargé automatiquement à chaque connexion ; l'ancien est gardé en .bak.
   5. Explorateur d'objets (bases, schémas, tables, vues, colonnes, collections, index) et éditeur
      de requêtes (SQL, commandes façon mongosh, requêtes façon Kibana Dev Tools).
      Lecture seule par défaut ; « Autoriser l'écriture » se coche onglet par onglet, avec confirmation.
@@ -25,36 +39,56 @@ Ce que fait l'outil :
      comprise) et son issue, refus de la lecture seule, déverrouillage de l'écriture, COMMIT, ROLLBACK.
      Journal impossible à écrire : ni connexion, ni requête, ni déverrouillage.
 
-Pilotes (dans le venv, sans droits administrateur) :
-  ~/mac/explorer/venv/bin/pip install "psycopg[binary]" pymongo oracledb pymssql
+Sécurité du serveur web : écoute sur 127.0.0.1 seulement ; cookie de session aléatoire HttpOnly SameSite=Strict ;
+jeton anti-CSRF propre à chaque session sur chaque appel ; contrôle de l'en-tête Host (contre le « DNS rebinding »)
+et de l'origine ; politique CSP stricte (aucun script en ligne). Pas de clé d'accès : une session ne permet rien
+sans jeton Vault valide, et ne voit jamais celle d'un autre.
+
+Pilotes et Flask (dans le venv, sans droits administrateur) :
+  ~/mac/explorer/venv/bin/pip install flask "psycopg[binary]" pymongo oracledb pymssql
 Elasticsearch passe par http.client (bibliothèque standard), sans pilote.
 
-Lancement :
+Lancement local (le navigateur s'ouvre tout seul sur http://127.0.0.1:8765/) :
   ~/mac/explorer/venv/bin/python ~/mac/explorer/dbaasexplorer.py
-  python dbaasexplorer.py --version       version
+  python dbaasexplorer.py --port 8765           port d'écoute (8765 par défaut, 0 = au hasard)
+  python dbaasexplorer.py --sans-navigateur     n'ouvre pas le navigateur
+  python dbaasexplorer.py --url-publique https://serveur.intra
+                                                serveur partagé derrière nginx (adresse par laquelle on passe) ;
+                                                répétable, ou variable d'environnement DBAAS_URL_PUBLIQUE
+  python dbaasexplorer.py --expiration 60       minutes sans nouvelles du navigateur avant de fermer sa session
+Derrière nginx (sur la même machine) : proxy_pass http://127.0.0.1:8765; proxy_set_header Host $http_host;
+proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 3600s;
+client_max_body_size 20m. Arrêt du service (SIGTERM) : toutes les sessions sont fermées proprement.
+  python dbaasexplorer.py --version             version
+Relancé en local alors qu'il tourne déjà sur ce port : l'outil rouvre simplement le navigateur sur l'instance en cours.
+Arrêt : bouton « Quitter » (menu ☰, local seulement), Ctrl+C ou SIGTERM ; les comptes temporaires sont révoqués.
 
-Raccourcis : F5 relance l'analyse de Vault, Ctrl+F cherche dans l'inventaire, Ctrl+Entrée exécute
-la sélection (ou le bloc sous le curseur), Ctrl+Maj+Entrée exécute tout, Ctrl+W ferme l'onglet.
+Raccourcis (dans la page) : F5 relance l'analyse de Vault, ⌘F / Ctrl+F cherche dans l'inventaire,
+⌘Entrée / Ctrl+Entrée exécute la sélection (ou le bloc sous le curseur), avec Maj : exécute tout,
+Alt+W ferme l'onglet de connexion.
 
-Python 3.9+, PySide6-Essentials (QtCore, QtGui, QtWidgets), bibliothèque standard et les pilotes ci-dessus.
+Python 3.9+, Flask 2.2+, bibliothèque standard et les pilotes ci-dessus.
 """
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.6"           # à augmenter à chaque modification
+VERSION = "3.0"           # à augmenter à chaque modification
 VERSION_DATE = "07/12/2026"
 
 import base64
-import csv
 import datetime
 import decimal
 import hashlib
+import hmac
+import html
 import http.client
 import importlib
 import json
-import math
+import logging
 import os
 import re
+import secrets
+import signal
 import shutil
 import socket
 import ssl
@@ -69,44 +103,56 @@ import urllib.parse
 
 
 # ======================================================================
-# Version, PySide6
+# Version, Flask
 # ======================================================================
 
+_VERSIONS = {}
+
+
+def version_paquet(nom):
+    """Version d'un paquet installé, lue une fois (avant le verrou) puis gardée."""
+    if nom not in _VERSIONS:
+        try:
+            import importlib.metadata
+            _VERSIONS[nom] = importlib.metadata.version(nom)
+        except Exception:
+            _VERSIONS[nom] = "absent"
+    return _VERSIONS[nom]
+
+
 def version_details():
-    try:
-        import PySide6
-        pyside = PySide6.__version__
-    except Exception:
-        pyside = "absent"
-    return "%s %s du %s\nPython %s\nPySide6 %s" % (
-        APP_NAME, VERSION, VERSION_DATE, sys.version.split()[0], pyside)
+    return "%s %s du %s\nPython %s\nFlask %s · Werkzeug %s" % (
+        APP_NAME, VERSION, VERSION_DATE, sys.version.split()[0], version_paquet("flask"), version_paquet("werkzeug"))
 
 
-def verifier_pyside():
-    """Vérifie que PySide6 est présent et compatible avec ce Python."""
+def verifier_flask():
+    """Vérifie que Flask (et Werkzeug) sont présents."""
     try:
-        import PySide6
+        import flask        # noqa: F401
+        import werkzeug     # noqa: F401
     except ImportError:
         sys.stderr.write(
-            "PySide6 est absent. Installez-le dans le venv :\n"
-            "  ~/mac/explorer/venv/bin/pip install \"PySide6-Essentials<6.12\"\n")
-        return False
-    info = tuple(getattr(PySide6, "__version_info__", (0, 0))[:2])
-    if sys.version_info < (3, 12) and info >= (6, 12):
-        sys.stderr.write(
-            "PySide6 %s plante avec Python %d.%d (« deallocating None »).\n"
-            "Installez une version antérieure :\n"
-            "  ~/mac/explorer/venv/bin/pip install \"PySide6-Essentials<6.12\"\n"
-            % (PySide6.__version__, sys.version_info[0], sys.version_info[1]))
+            "Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n"
+            "  ~/mac/explorer/venv/bin/pip install flask\n")
         return False
     return True
 
 
-def ligne_de_commande_sans_qt():
+def ligne_de_commande_sans_flask():
     if "--version" in sys.argv[1:]:
         print("%s %s du %s" % (APP_NAME, VERSION, VERSION_DATE))
         return 0
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        print("%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n"
+              "  --sans-navigateur   n'ouvre pas le navigateur\n"
+              "  --url-publique URL  serveur partagé derrière nginx : adresse par laquelle on passe,\n"
+              "                      ex. https://serveur.intra ; répétable, ou variable DBAAS_URL_PUBLIQUE\n"
+              "  --expiration MIN    minutes sans nouvelles du navigateur avant de fermer sa session\n"
+              "                      (30 en serveur partagé, 480 en local)\n"
+              "  --version           version" % (APP_NAME, VERSION))
+        return 0
     return None
+
 
 
 # ======================================================================
@@ -118,6 +164,9 @@ def ligne_de_commande_sans_qt():
 # ne vont que vers des hôtes autorisés à l'avance ; libpq (PostgreSQL) et FreeTDS (SQL Server)
 # sont du code C que le verrou ne voit pas : ils ne reçoivent que l'hôte choisi dans l'inventaire (FreeTDS
 # interroge aussi SQL Browser, UDP 1434, de ce même hôte pour une instance nommée donnée sans port).
+# Flask et Werkzeug (qui importent socketserver et http.server) sont importés, et le port d'écoute est ouvert
+# (socket.bind, sur 127.0.0.1), AVANT la pose du verrou : ensuite le serveur ne fait qu'accepter les connexions
+# du navigateur ; aucun autre port ne peut plus être ouvert.
 
 _RESEAU = {"hotes": set(), "ips": set(), "refus": []}
 _VERROU = {"pose": False}
@@ -125,9 +174,7 @@ _VERROU = {"pose": False}
 _MODULES_INTERDITS = (
     "urllib.request", "requests", "httpx", "urllib3", "ftplib", "smtplib", "poplib", "imaplib",
     "telnetlib", "nntplib", "webbrowser", "multiprocessing", "xmlrpc",
-    "socketserver", "http.server", "http.cookiejar", "PySide6.QtNetwork", "PySide6.QtWebEngineCore",
-    "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick", "PySide6.QtWebSockets",
-    "PySide6.QtWebChannel", "PySide6.QtRemoteObjects", "PySide6.QtHttpServer", "ctypes",
+    "socketserver", "http.server", "http.cookiejar", "ctypes",
 )
 
 _EVENEMENTS_INTERDITS = (
@@ -1497,17 +1544,12 @@ def appliquer_certificats(base, data, origine):
         base.ca_source = "%s, champ%s « %s »" % (origine, "s" if len(champs) > 1 else "", " », « ".join(champs))
 
 
-def lire_certificats_fichier(chemin):
-    """Certificats publics d'un fichier .pem / .crt / .cer (PEM, DER, ou base64 d'un PEM).
-    ValueError si le fichier n'en contient aucun."""
-    chemin = os.path.expanduser(chemin)
-    if not fichier_ordinaire(chemin):
-        raise ValueError("Fichier de certificat introuvable, ou pas un fichier ordinaire : %s" % chemin_court(chemin))
-    try:
-        with open(chemin, "rb") as f:
-            brut = f.read(2000000)
-    except OSError as e:
-        raise ValueError("Fichier de certificat illisible (%s) : %s" % (chemin_court(chemin), e.strerror or e))
+TAILLE_CERTIFICAT_MAX = 2000000
+
+
+def certificats_depuis_octets(brut, libelle):
+    """Certificats publics (PEM) d'un contenu PEM, DER ou base64 d'un PEM. Une clé privée éventuelle n'est
+    jamais retenue. ValueError s'il n'y a aucun certificat."""
     texte = brut.decode("ascii", "ignore")
     pems = extraire_certificats(texte)
     if not pems and brut[:1] == b"\x30":
@@ -1518,43 +1560,80 @@ def lire_certificats_fichier(chemin):
         except Exception:
             pems = []
     if not pems:
-        raise ValueError("Aucun certificat dans %s (formats acceptés : PEM, DER, base64)." % chemin_court(chemin))
+        raise ValueError("Aucun certificat dans %s (formats acceptés : PEM, DER, base64)." % libelle)
     return "\n".join(pems) + "\n"
 
 
-FICHIER_CERTIFICAT_COMMUN = "dbaasexplorer.pem"
+def lire_certificats_fichier(chemin):
+    """Certificats publics d'un fichier .pem / .crt / .cer (PEM, DER, ou base64 d'un PEM).
+    ValueError si le fichier n'en contient aucun."""
+    chemin = os.path.expanduser(chemin)
+    if not fichier_ordinaire(chemin):
+        raise ValueError("Fichier de certificat introuvable, ou pas un fichier ordinaire : %s" % chemin_court(chemin))
+    try:
+        with open(chemin, "rb") as f:
+            brut = f.read(TAILLE_CERTIFICAT_MAX)
+    except OSError as e:
+        raise ValueError("Fichier de certificat illisible (%s) : %s" % (chemin_court(chemin), e.strerror or e))
+    return certificats_depuis_octets(brut, chemin_court(chemin))
+
+
+# Certificats rangés à côté du script, jamais servis par le site web :
+#   cert/global.pem                    commun à toutes les bases (déposé à la main, pas modifiable dans la page)
+#   cert/<namespace>/<base>.pem        propre à une base, déposé depuis sa fiche, rechargé à chaque connexion
+DOSSIER_CERTIFICATS = "cert"
+FICHIER_CERTIFICAT_COMMUN = "global.pem"
+
+
+def dossier_certificats():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), DOSSIER_CERTIFICATS)
 
 
 def chemin_certificat_commun():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), FICHIER_CERTIFICAT_COMMUN)
+    return os.path.join(dossier_certificats(), FICHIER_CERTIFICAT_COMMUN)
 
 
 def certificat_bases_utilise(reglages=None):
-    """(chemin, origine) du certificat d'autorité commun à toutes les bases : celui choisi dans les
-    Paramètres (« parametres »), sinon dbaasexplorer.pem à côté du script (« script »), sinon ("", "")."""
-    choisi = str((reglages or {}).get("certificatBases") or "").strip()
-    if choisi:
-        return os.path.expanduser(choisi), "parametres"
+    """(chemin, origine) du certificat d'autorité commun à toutes les bases : cert/global.pem à côté du script
+    (« global »), sinon ("", "")."""
     chemin = chemin_certificat_commun()
     if os.path.lexists(chemin):
-        return chemin, "script"
+        return chemin, "global"
     return "", ""
 
 
 def certificat_commun(reglages=None):
     """Certificat(s) d'autorité commun(s) à toutes les bases (le même partout chez IBM Cloud Databases).
-    "" s'il n'y en a pas ; ErreurOutil s'il est introuvable ou illisible."""
-    chemin, origine = certificat_bases_utilise(reglages)
+    "" s'il n'y en a pas ; ErreurOutil s'il est illisible."""
+    chemin, _origine = certificat_bases_utilise(reglages)
     if not chemin:
         return ""
     try:
         return lire_certificats_fichier(chemin)
     except ValueError as e:
-        if origine == "parametres":
-            raise ErreurOutil("%s\nParamètres › « Certificat des bases » : choisissez le certificat d'autorité des "
-                              "bases (PEM), ou videz le champ." % e)
-        raise ErreurOutil("%s\nRemplacez %s (à côté du script) par le certificat d'autorité des bases au format "
-                          "PEM." % (e, FICHIER_CERTIFICAT_COMMUN))
+        raise ErreurOutil("%s\nRemplacez %s/%s (à côté du script) par le certificat d'autorité des bases au format "
+                          "PEM, ou retirez-le." % (e, DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
+
+
+def _segment_certificat(texte):
+    """Morceau de chemin sûr : lettres, chiffres, . _ - (ni « .. », ni chemin caché)."""
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(texte or "")).strip("._")
+    return s[:120] or "_"
+
+
+def certificat_de_la_base(base):
+    """(chemin, chemin affiché) de cert/<namespace>/<base>.pem ; ("", "") pour une connexion manuelle.
+    ErreurOutil si un lien symbolique ferait sortir le chemin du dossier cert/."""
+    if base is None or base.source == "manuel" or not base.nom:
+        return "", ""
+    morceaux = [_segment_certificat(m) for m in norm_ns(base.ns).split("/") if m] or ["_racine"]
+    morceaux.append(_segment_certificat(base.nom) + ".pem")
+    racine = os.path.realpath(dossier_certificats())
+    chemin = os.path.join(racine, *morceaux)
+    if not os.path.realpath(os.path.dirname(chemin)).startswith(racine + os.sep):
+        raise ErreurOutil("Dossier de certificats refusé (lien symbolique hors de %s/) : %s"
+                          % (DOSSIER_CERTIFICATS, "/".join(morceaux[:-1])))
+    return chemin, "%s/%s" % (DOSSIER_CERTIFICATS, "/".join(morceaux))
 
 
 # ----------------------------------------------------------------------
@@ -3179,6 +3258,7 @@ class Connecteur:
         ligne.update({"vault": self.audit.get("vault", ""), "vault_display_name": ident.get("display_name", ""),
                       "vault_entity_id": ident.get("entity_id", ""), "vault_auth": ident.get("auth", ""),
                       "compte_vault": self.audit.get("compte", ""), "origine_compte": self.audit.get("origine", ""),
+                      "poste": self.audit.get("poste", ""),
                       "base": self.base.nom, "moteur": self.base.moteur,
                       "hote": self.base.hote_principal() or urllib.parse.urlsplit(self.base.url_es or "").netloc,
                       "base_courante": self.base_courante, "session": self.session_audit})
@@ -3286,16 +3366,16 @@ class Connecteur:
         return ""
 
     def certificats_base(self):
-        """Certificats des bases : dbaasexplorer.pem à côté du script (commun à toutes), ceux trouvés dans
-        Vault, plus le fichier choisi dans la fiche."""
+        """Certificats des bases : cert/global.pem (commun à toutes), ceux trouvés dans Vault, plus
+        cert/<namespace>/<base>.pem s'il a été déposé depuis la fiche (rechargé à chaque connexion)."""
         morceaux = [p for p in (certificat_commun(self.reglages), self.base.ca_pem) if p]
-        manuel = (self.reglages.get("certificatsBases") or {}).get(self.base.cle_certificat()) or ""
-        if manuel:
+        chemin, affiche = certificat_de_la_base(self.base)
+        if chemin and os.path.lexists(chemin):
             try:
-                morceaux.append(lire_certificats_fichier(manuel))
+                morceaux.append(lire_certificats_fichier(chemin))
             except ValueError as e:
-                raise ErreurOutil("%s\nChoisissez un autre fichier dans la fiche de la base "
-                                  "(« Certificat de la base… »)." % e)
+                raise ErreurOutil("%s\nDéposez un autre fichier dans la fiche de la base (« Certificat de la "
+                                  "base… ») : il remplacera %s." % (e, affiche))
         return "\n".join(morceaux)
 
     def autorites(self):
@@ -3341,27 +3421,30 @@ def aide_tls(base, texte, reglages):
     else:
         lignes.append("le certificat de %s est signé par une autorité que l'outil ne connaît pas (autorité propre "
                       "au service DBaaS, autorité interne, ou certificat autosigné)." % hote)
-    chemin_commun, origine = certificat_bases_utilise(reglages)
+    chemin_commun, _origine = certificat_bases_utilise(reglages)
     commun = bool(chemin_commun) and fichier_ordinaire(chemin_commun)
     if commun:
-        lignes.append("Certificat des bases (%s), utilisé mais insuffisant." % (
-            "Paramètres : " + chemin_court(chemin_commun) if origine == "parametres"
-            else FICHIER_CERTIFICAT_COMMUN + " à côté du script"))
+        lignes.append("Certificat des bases (%s/%s), utilisé mais insuffisant."
+                      % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
     if base.ca_pem:
         lignes.append("Autorité trouvée dans Vault (%s), utilisée mais insuffisante." % base.ca_source)
-    if (reglages.get("certificatsBases") or {}).get(base.cle_certificat()):
-        lignes.append("Certificat choisi pour cette base : %s, utilisé mais insuffisant."
-                      % chemin_court(reglages["certificatsBases"][base.cle_certificat()]))
+    try:
+        chemin_base, affiche_base = certificat_de_la_base(base)
+    except ErreurOutil:
+        chemin_base, affiche_base = "", ""
+    if chemin_base and fichier_ordinaire(chemin_base):
+        lignes.append("Certificat déposé pour cette base (%s), utilisé mais insuffisant." % affiche_base)
     lignes.append("")
     lignes.append("Que faire :")
     if not commun:
-        lignes.append("  • Paramètres › « Certificat des bases » : choisissez le certificat d'autorité commun à "
-                      "toutes les bases (PEM, celui d'IBM Cloud Databases) ;")
+        lignes.append("  • déposez le certificat d'autorité commun à toutes les bases (PEM, celui d'IBM Cloud "
+                      "Databases) dans %s/%s, à côté du script ;" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
     if base.source == "manuel":
-        lignes.append("  • fenêtre « Connexion manuelle » › Certificat : choisir l'autorité de cette base (.pem, .crt) ;")
+        lignes.append("  • fenêtre « Connexion manuelle » › Certificat : joindre l'autorité de cette base (.pem, .crt) ;")
     else:
-        lignes.append("  • fiche de la base › « Certificat de la base… » : choisir le certificat d'autorité fourni par "
-                      "le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ;")
+        lignes.append("  • fiche de la base › « Certificat de la base… » : déposer le certificat d'autorité fourni par "
+                      "le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ; il est "
+                      "rangé dans %s et rechargé à chaque connexion ;" % (affiche_base or "cert/<namespace>/<base>.pem"))
     lignes.append("  • ou, pour une autorité d'entreprise : fenêtre de connexion à Vault › Avancé › certificat ;")
     if base.moteur == "postgres":
         demande = sslmode_demande(base.options)
@@ -4446,217 +4529,29 @@ def connecteur_pour(base, utilisateur, mdp, reglages, net):
     return cls(base, utilisateur, mdp, reglages, net)
 
 
+
 # ======================================================================
-# Qt (après la vérification de PySide6)
+# Flask (après la vérification de Flask)
 # ======================================================================
 
 if __name__ == "__main__":
-    _code_cli = ligne_de_commande_sans_qt()
+    _code_cli = ligne_de_commande_sans_flask()
     if _code_cli is not None:
         sys.exit(_code_cli)
-    if not verifier_pyside():
+    if not verifier_flask():
         sys.exit(1)
 
-from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QPointF, QRectF, QRunnable, Qt,
-                            QThreadPool, QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon,
-                           QImageReader, QKeySequence,
-                           QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
-                           QSyntaxHighlighter, QTextCharFormat, QTextCursor)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
-                               QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-                               QSpinBox, QSplitter, QTabWidget, QTableView, QToolButton, QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QWidget)
+from flask import Flask, Response, redirect, request
+from werkzeug.serving import make_server
 
+MAX_HISTORIQUE = 40
+ANALYSES_PARALLELES = 3
+PORT_DEFAUT = 8765
+FICHIER_CSS = "dbaasexplorer.css"
+ACTUEL = "__actuel__"
+TAILLE_JSON_MAX = 3000000
 
-# ----------------------------------------------------------------------
-# Thème clair Windows 11
-# ----------------------------------------------------------------------
-
-C = {
-    "fond": "#f3f3f3", "surface": "#ffffff", "surface2": "#f9f9f9", "bord": "#e5e5e5", "bordfort": "#d1d1d1",
-    "texte": "#1b1b1b", "texte2": "#5d5d5d", "texte3": "#8a8a8a", "accent": "#0067c0", "accentsurvol": "#1975c5",
-    "accentpresse": "#3183ca", "accentclair": "#e8f1fb", "selection": "#dbe9f7", "survol": "#ececec",
-    "ok": "#0f7b0f", "err": "#c42b1c", "ambre": "#9d5d00", "gris": "#6e6e6e",
-    "errfond": "#fdf0ef", "errbord": "#f1bbb5", "okfond": "#eef7ee", "okbord": "#b7dcb7",
-    "jaunefond": "#fff8e6", "null": "#a0a0a0",
-}
-
-COULEURS_MOTEURS = {"postgres": "#336791", "mongo": "#2f8a4a", "elastic": "#00838f", "oracle": "#c74634",
-                    "mssql": "#6a3fa0", "inconnu": "#8a8a8a"}
-
-STYLESHEET = """
-QMainWindow, QDialog { background: @fond; }
-QWidget { color: @texte; font-size: 13px; }
-QLabel#titre { font-size: 20px; font-weight: 600; }
-QLabel#titreFiche { font-size: 18px; font-weight: 600; }
-QLabel#sousTitre { color: @texte2; }
-QLabel#section { font-size: 14px; font-weight: 600; margin-top: 6px; }
-QLabel#discret { color: @texte3; font-size: 12px; }
-QLabel#badgeDemo { background: @ambre; color: white; border-radius: 4px; padding: 2px 8px; font-weight: 600; }
-QLabel#badgeLecture { background: @okfond; border: 1px solid @okbord; color: @ok; border-radius: 4px;
-              padding: 2px 8px; font-weight: 600; }
-QLabel#badgeEcriture { background: @err; color: white; border-radius: 4px; padding: 2px 8px; font-weight: 600; }
-QLabel#bandeauEcriture { background: @errfond; border: 1px solid @errbord; border-radius: 6px; padding: 6px 10px;
-              color: @err; font-weight: 600; }
-QLabel#erreur { color: @err; }
-QLabel#boiteErreur { background: @errfond; border: 1px solid @errbord; border-radius: 6px; padding: 8px; color: @err; }
-QLabel#bandeau { background: @jaunefond; border: 1px solid #f0d8a0; border-radius: 6px; padding: 8px; }
-QLabel#valeur { background: @surface; border: 1px solid @bord; border-radius: 4px; padding: 4px 6px; }
-QFrame#carte { background: @surface; border: 1px solid @bord; border-radius: 8px; }
-QFrame#entete { background: @surface; border-bottom: 1px solid @bord; }
-QPushButton { background: @surface; border: 1px solid @bordfort; border-bottom-color: #c4c4c4;
-              border-radius: 4px; padding: 5px 12px; min-height: 18px; }
-QPushButton:hover { background: @surface2; }
-QPushButton:pressed { background: @survol; color: @texte2; }
-QPushButton:disabled { color: @texte3; background: @surface2; border-color: @bord; }
-QPushButton[accent="true"] { background: @accent; color: white; border: 1px solid #005ba1; }
-QPushButton[accent="true"]:hover { background: @accentsurvol; }
-QPushButton[accent="true"]:pressed { background: @accentpresse; }
-QPushButton[accent="true"]:disabled { background: #a9c6e3; border-color: #a9c6e3; color: white; }
-QPushButton[plat="true"] { background: transparent; border: none; color: @accent; padding: 4px 6px; }
-QPushButton[plat="true"]:hover { background: @survol; }
-QPushButton[danger="true"] { color: @err; border-color: @errbord; }
-QCheckBox#ecriture:checked { color: @err; font-weight: 600; }
-QLineEdit, QComboBox, QPlainTextEdit, QSpinBox { background: @surface; border: 1px solid @bordfort;
-              border-bottom: 1px solid #8a8a8a; border-radius: 4px; padding: 4px 6px;
-              selection-background-color: @accent; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-bottom: 2px solid @accent; }
-QPlainTextEdit#editeur { border-radius: 6px; border: 1px solid @bord; padding: 4px; }
-QTreeWidget, QTableView { background: @surface; border: 1px solid @bord; border-radius: 6px;
-              alternate-background-color: #fafafa; outline: none; gridline-color: @bord;
-              selection-background-color: @selection; selection-color: @texte; }
-QTreeWidget::item { padding: 3px 2px; }
-QTreeWidget::item:hover { background: @survol; }
-QTreeWidget::item:selected { background: @selection; color: @texte; }
-QHeaderView::section { background: @surface; border: none; border-bottom: 1px solid @bord;
-              border-right: 1px solid @bord; padding: 5px 6px; font-weight: 600; color: @texte2; }
-QTabWidget::pane { border: 1px solid @bord; border-radius: 6px; background: @surface; top: -1px; }
-QTabBar::tab { background: transparent; padding: 6px 14px; border: none; color: @texte2; }
-QTabBar::tab:selected { color: @texte; border-bottom: 2px solid @accent; font-weight: 600; }
-QTabBar::tab:hover { color: @texte; }
-QStatusBar { background: @fond; color: @texte2; border-top: 1px solid @bord; }
-QMenuBar { background: @fond; }
-QMenu { background: @surface; border: 1px solid @bord; padding: 4px; }
-QMenu::item { padding: 5px 24px 5px 12px; border-radius: 4px; }
-QMenu::item:selected { background: @survol; color: @texte; }
-QSplitter::handle { background: @fond; }
-QToolTip { background: @surface; color: @texte; border: 1px solid @bord; padding: 4px; }
-QScrollArea { border: none; background: transparent; }
-"""
-
-
-def _feuille_de_style():
-    return re.sub(r"@([a-z0-9]+)", lambda m: C.get(m.group(1), m.group(0)), STYLESHEET)
-
-
-def apply_theme(app):
-    app.setStyle("Fusion")
-    pal = QPalette()
-    pal.setColor(QPalette.ColorRole.Window, QColor(C["fond"]))
-    pal.setColor(QPalette.ColorRole.WindowText, QColor(C["texte"]))
-    pal.setColor(QPalette.ColorRole.Base, QColor(C["surface"]))
-    pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#fafafa"))
-    pal.setColor(QPalette.ColorRole.Text, QColor(C["texte"]))
-    pal.setColor(QPalette.ColorRole.Button, QColor(C["surface"]))
-    pal.setColor(QPalette.ColorRole.ButtonText, QColor(C["texte"]))
-    pal.setColor(QPalette.ColorRole.Highlight, QColor(C["accent"]))
-    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
-    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(C["surface"]))
-    pal.setColor(QPalette.ColorRole.ToolTipText, QColor(C["texte"]))
-    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(C["texte3"]))
-    pal.setColor(QPalette.ColorRole.Link, QColor(C["accent"]))
-    app.setPalette(pal)
-    police = app.font()
-    if sys.platform == "darwin":
-        police.setPointSize(13)
-    app.setFont(police)
-    app.setStyleSheet(_feuille_de_style())
-
-
-def police_mono(taille=None):
-    f = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    f.setPointSize(taille or (12 if sys.platform == "darwin" else 10))
-    return f
-
-
-def bouton(texte, accent=False, plat=False, infobulle="", danger=False):
-    b = QPushButton(texte)
-    if accent:
-        b.setProperty("accent", True)
-    if plat:
-        b.setProperty("plat", True)
-    if danger:
-        b.setProperty("danger", True)
-    if infobulle:
-        b.setToolTip(infobulle)
-    b.setCursor(Qt.CursorShape.PointingHandCursor)
-    return b
-
-
-def etiquette(texte="", nom="", selectionnable=False):
-    l = QLabel(texte)
-    if nom:
-        l.setObjectName(nom)
-    l.setTextFormat(Qt.TextFormat.PlainText)
-    if selectionnable:
-        l.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-    return l
-
-
-def _boite(icone_boite, parent, titre, texte, boutons=QMessageBox.StandardButton.Ok,
-           defaut=QMessageBox.StandardButton.NoButton):
-    """Même usage que QMessageBox.warning / question…, mais toujours en texte brut : un nom de base, de compte ou
-    d'hôte venu de Vault ou d'un serveur ne peut pas être pris pour du HTML."""
-    b = QMessageBox(icone_boite, titre, str(texte), boutons, parent)
-    b.setTextFormat(Qt.TextFormat.PlainText)
-    if defaut != QMessageBox.StandardButton.NoButton:
-        b.setDefaultButton(defaut)
-    b.exec()
-    clic = b.clickedButton()
-    return b.standardButton(clic) if clic is not None else QMessageBox.StandardButton.NoButton
-
-
-def boite_avertir(parent, titre, texte, boutons=QMessageBox.StandardButton.Ok,
-                  defaut=QMessageBox.StandardButton.NoButton):
-    return _boite(QMessageBox.Icon.Warning, parent, titre, texte, boutons, defaut)
-
-
-def boite_info(parent, titre, texte, boutons=QMessageBox.StandardButton.Ok,
-               defaut=QMessageBox.StandardButton.NoButton):
-    return _boite(QMessageBox.Icon.Information, parent, titre, texte, boutons, defaut)
-
-
-def boite_question(parent, titre, texte,
-                   boutons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                   defaut=QMessageBox.StandardButton.NoButton):
-    return _boite(QMessageBox.Icon.Question, parent, titre, texte, boutons, defaut)
-
-
-def copier_texte(texte, secret=False):
-    """Copie dans le presse-papiers ; un secret est effacé au bout de 30 s s'il n'a pas changé."""
-    pp = QApplication.clipboard()
-    pp.setText(texte)
-    if secret:
-        QTimer.singleShot(30000, lambda: pp.clear() if pp.text() == texte else None)
-
-
-# ----------------------------------------------------------------------
-# Icônes des outils : une seule source, le dossier « icones » du dépôt (les mêmes images que
-# les raccourcis). Le programme ne dessine aucune icône d'application.
-# ----------------------------------------------------------------------
-
-ICONES_OUTILS = {
-    "explorateur": "icone-winexplorer.png",
-    "annoteur": "icone-annoteur.png",
-    "barre": "icone-winbarre.png",
-    "blocnotes": "icone-blocnotespro.png",
-    "terminal": "icone-terminal.png",
-    "paas": "icone-paasexplorer.png",
-    "dbaas": "icone-dbaasexplorer.png",
-}
-_ICONES_CHARGEES = {}
+ICONES_OUTILS = {"dbaas": "icone-dbaasexplorer.png"}
 
 
 def fichier_icone(outil):
@@ -4665,393 +4560,17 @@ def fichier_icone(outil):
     nom = ICONES_OUTILS.get(outil, "")
     here = os.path.dirname(os.path.abspath(__file__))
     for path in (os.path.join(here, "icones", nom), os.path.join(here, nom)):
-        if nom and os.path.isfile(path):
+        if nom and fichier_ordinaire(path):
             return path
     return ""
 
 
-def icone_outil(outil):
-    """Icône d'un outil, à toutes les tailles. Sans le fichier : icône vide (le système met la sienne)."""
-    icon = _ICONES_CHARGEES.get(outil)
-    if icon is None:
-        icon = QIcon()
-        path = fichier_icone(outil)
-        if path:
-            reader = QImageReader(path, b"png")
-            reader.setAutoDetectImageFormat(False)
-            image = reader.read()
-            if not image.isNull():
-                for px in (16, 24, 32, 48, 64, 128, 256, 512):
-                    icon.addPixmap(QPixmap.fromImage(image.scaled(
-                        px, px, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
-        _ICONES_CHARGEES[outil] = icon
-    return icon
-
-
-def icone_ou_rien(outil):
-    """Pour un menu : l'icône de l'outil, ou None si son fichier manque."""
-    icon = icone_outil(outil)
-    return None if icon.isNull() else icon
-
-
-def logo_outil(taille):
-    """Logo de l'outil (son image du dossier « icones ») ; rien du tout si l'image manque."""
-    logo = QLabel()
-    icon = icone_ou_rien("dbaas")
-    if icon is None:
-        logo.hide()
-    else:
-        logo.setPixmap(icon.pixmap(taille, taille))
-    return logo
+def chemin_css():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), FICHIER_CSS)
 
 
 # ----------------------------------------------------------------------
-# Icônes dessinées en QPainter des boutons et des objets (aucune image, aucun logo, jamais l'icône de
-# l'application)
-# ----------------------------------------------------------------------
-
-_CACHE_ICONES = {}
-
-
-def _cylindre(p, s, x, y, w, h):
-    e = h * 0.22
-    chemin = QPainterPath()
-    chemin.moveTo(s * x, s * (y + e / 2))
-    chemin.lineTo(s * x, s * (y + h - e / 2))
-    chemin.arcTo(QRectF(s * x, s * (y + h - e), s * w, s * e), 180, 180)
-    chemin.lineTo(s * (x + w), s * (y + e / 2))
-    p.drawPath(chemin)
-    p.drawEllipse(QRectF(s * x, s * y, s * w, s * e))
-
-
-def icone(nom, couleur=None, taille=20):
-    cle = (nom, couleur, taille)
-    if cle in _CACHE_ICONES:
-        return _CACHE_ICONES[cle]
-    ratio = 2
-    pm = QPixmap(taille * ratio, taille * ratio)
-    pm.setDevicePixelRatio(ratio)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    col = QColor(couleur or C["texte2"])
-    s = float(taille)
-    stylo = QPen(col, 1.5)
-    stylo.setCapStyle(Qt.PenCapStyle.RoundCap)
-    stylo.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    p.setPen(stylo)
-    if nom == "base":
-        _cylindre(p, s, 0.2, 0.12, 0.6, 0.76)
-    elif nom == "ns":
-        chemin = QPainterPath()
-        chemin.moveTo(s * 0.1, s * 0.25)
-        chemin.lineTo(s * 0.4, s * 0.25)
-        chemin.lineTo(s * 0.5, s * 0.35)
-        chemin.lineTo(s * 0.9, s * 0.35)
-        chemin.lineTo(s * 0.9, s * 0.8)
-        chemin.lineTo(s * 0.1, s * 0.8)
-        chemin.closeSubpath()
-        p.drawPath(chemin)
-    elif nom == "compte":
-        p.drawEllipse(QPointF(s * 0.5, s * 0.34), s * 0.16, s * 0.16)
-        chemin = QPainterPath()
-        chemin.moveTo(s * 0.18, s * 0.88)
-        chemin.cubicTo(s * 0.2, s * 0.56, s * 0.8, s * 0.56, s * 0.82, s * 0.88)
-        p.drawPath(chemin)
-    elif nom == "cle":
-        p.drawEllipse(QPointF(s * 0.32, s * 0.5), s * 0.16, s * 0.16)
-        p.drawLine(QPointF(s * 0.48, s * 0.5), QPointF(s * 0.9, s * 0.5))
-        p.drawLine(QPointF(s * 0.78, s * 0.5), QPointF(s * 0.78, s * 0.66))
-        p.drawLine(QPointF(s * 0.66, s * 0.5), QPointF(s * 0.66, s * 0.62))
-    elif nom == "sablier":
-        p.drawLine(QPointF(s * 0.25, s * 0.15), QPointF(s * 0.75, s * 0.15))
-        p.drawLine(QPointF(s * 0.25, s * 0.85), QPointF(s * 0.75, s * 0.85))
-        p.drawLine(QPointF(s * 0.3, s * 0.15), QPointF(s * 0.7, s * 0.85))
-        p.drawLine(QPointF(s * 0.7, s * 0.15), QPointF(s * 0.3, s * 0.85))
-    elif nom == "interdit":
-        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.34, s * 0.34)
-        p.drawLine(QPointF(s * 0.26, s * 0.74), QPointF(s * 0.74, s * 0.26))
-    elif nom in ("table", "vue"):
-        p.drawRoundedRect(QRectF(s * 0.14, s * 0.2, s * 0.72, s * 0.6), 2, 2)
-        p.drawLine(QPointF(s * 0.14, s * 0.4), QPointF(s * 0.86, s * 0.4))
-        p.drawLine(QPointF(s * 0.14, s * 0.6), QPointF(s * 0.86, s * 0.6))
-        p.drawLine(QPointF(s * 0.4, s * 0.2), QPointF(s * 0.4, s * 0.8))
-        if nom == "vue":
-            p.setBrush(col)
-            p.drawEllipse(QPointF(s * 0.78, s * 0.76), s * 0.1, s * 0.1)
-    elif nom == "schema":
-        p.drawRoundedRect(QRectF(s * 0.12, s * 0.18, s * 0.34, s * 0.26), 2, 2)
-        p.drawRoundedRect(QRectF(s * 0.54, s * 0.56, s * 0.34, s * 0.26), 2, 2)
-        p.drawLine(QPointF(s * 0.29, s * 0.44), QPointF(s * 0.29, s * 0.69))
-        p.drawLine(QPointF(s * 0.29, s * 0.69), QPointF(s * 0.54, s * 0.69))
-    elif nom == "colonne":
-        p.drawRoundedRect(QRectF(s * 0.36, s * 0.14, s * 0.28, s * 0.72), 2, 2)
-        p.drawLine(QPointF(s * 0.36, s * 0.38), QPointF(s * 0.64, s * 0.38))
-    elif nom == "collection":
-        for k in range(3):
-            p.drawRoundedRect(QRectF(s * (0.16 + k * 0.08), s * (0.18 + k * 0.16), s * 0.56, s * 0.36), 2, 2)
-    elif nom in ("index", "alias"):
-        p.drawEllipse(QPointF(s * 0.42, s * 0.42), s * 0.24, s * 0.24)
-        p.drawLine(QPointF(s * 0.6, s * 0.6), QPointF(s * 0.86, s * 0.86))
-    elif nom == "champ":
-        p.setBrush(col)
-        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.12, s * 0.12)
-    elif nom == "bases":
-        _cylindre(p, s, 0.1, 0.18, 0.42, 0.6)
-        _cylindre(p, s, 0.48, 0.28, 0.42, 0.6)
-    elif nom == "executer":
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(col)
-        p.drawPolygon(QPolygonF([QPointF(s * 0.28, s * 0.16), QPointF(s * 0.84, s * 0.5), QPointF(s * 0.28, s * 0.84)]))
-    elif nom == "stop":
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(col)
-        p.drawRoundedRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), 2, 2)
-    elif nom == "actualiser":
-        p.drawArc(QRectF(s * 0.2, s * 0.2, s * 0.6, s * 0.6), 40 * 16, 290 * 16)
-        p.setBrush(col)
-        p.drawPolygon(QPolygonF([QPointF(s * 0.83, s * 0.12), QPointF(s * 0.85, s * 0.42), QPointF(s * 0.57, s * 0.33)]))
-    elif nom == "copier":
-        p.drawRoundedRect(QRectF(s * 0.32, s * 0.12, s * 0.5, s * 0.56), 2, 2)
-        p.drawRoundedRect(QRectF(s * 0.16, s * 0.32, s * 0.5, s * 0.56), 2, 2)
-    elif nom == "deconnexion":
-        p.drawLine(QPointF(s * 0.5, s * 0.12), QPointF(s * 0.5, s * 0.48))
-        p.drawArc(QRectF(s * 0.18, s * 0.2, s * 0.64, s * 0.64), 120 * 16, 300 * 16)
-    elif nom == "parametres":
-        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.14, s * 0.14)
-        for k in range(8):
-            a = k * math.pi / 4
-            p.drawLine(QPointF(s * (0.5 + 0.24 * math.cos(a)), s * (0.5 + 0.24 * math.sin(a))),
-                       QPointF(s * (0.5 + 0.36 * math.cos(a)), s * (0.5 + 0.36 * math.sin(a))))
-        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.26, s * 0.26)
-    elif nom in ("cadenas", "cadenas_ouvert"):
-        p.drawRoundedRect(QRectF(s * 0.22, s * 0.45, s * 0.56, s * 0.42), 2, 2)
-        if nom == "cadenas":
-            p.drawArc(QRectF(s * 0.32, s * 0.14, s * 0.36, s * 0.5), 0, 180 * 16)
-            p.drawLine(QPointF(s * 0.32, s * 0.39), QPointF(s * 0.32, s * 0.45))
-            p.drawLine(QPointF(s * 0.68, s * 0.39), QPointF(s * 0.68, s * 0.45))
-        else:
-            p.drawArc(QRectF(s * 0.5, s * 0.1, s * 0.36, s * 0.5), 0, 180 * 16)
-            p.drawLine(QPointF(s * 0.5, s * 0.35), QPointF(s * 0.5, s * 0.45))
-    elif nom == "oeil":
-        chemin = QPainterPath()
-        chemin.moveTo(s * 0.08, s * 0.5)
-        chemin.quadTo(s * 0.5, s * 0.05, s * 0.92, s * 0.5)
-        chemin.quadTo(s * 0.5, s * 0.95, s * 0.08, s * 0.5)
-        p.drawPath(chemin)
-        p.setBrush(col)
-        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.11, s * 0.11)
-    elif nom == "info":
-        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.36, s * 0.36)
-        p.drawLine(QPointF(s * 0.5, s * 0.45), QPointF(s * 0.5, s * 0.7))
-        p.setBrush(col)
-        p.drawEllipse(QPointF(s * 0.5, s * 0.32), s * 0.03, s * 0.03)
-    p.end()
-    ic = QIcon(pm)
-    _CACHE_ICONES[cle] = ic
-    return ic
-
-
-def icone_moteur(moteur, taille=20):
-    """Petite pastille colorée avec le sigle du moteur (dessinée, pas un logo)."""
-    cle = ("moteur", moteur, taille)
-    if cle in _CACHE_ICONES:
-        return _CACHE_ICONES[cle]
-    ratio = 2
-    pm = QPixmap(taille * ratio, taille * ratio)
-    pm.setDevicePixelRatio(ratio)
-    pm.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(COULEURS_MOTEURS.get(moteur, COULEURS_MOTEURS["inconnu"])))
-    p.drawRoundedRect(QRectF(1, 1, taille - 2, taille - 2), taille * 0.24, taille * 0.24)
-    f = QFont()
-    f.setBold(True)
-    f.setPixelSize(max(7, int(taille * 0.42)))
-    p.setFont(f)
-    p.setPen(QColor("white"))
-    p.drawText(QRectF(0, 0, taille, taille), int(Qt.AlignmentFlag.AlignCenter), SIGLES.get(moteur, "?"))
-    p.end()
-    ic = QIcon(pm)
-    _CACHE_ICONES[cle] = ic
-    return ic
-
-
-# ----------------------------------------------------------------------
-# Tâches de fond (le réseau ne bloque jamais l'interface)
-# ----------------------------------------------------------------------
-
-class _Relais(QObject):
-    fini = Signal(object, object)
-
-    def __init__(self, ok, erreur):
-        QObject.__init__(self)
-        self._ok = ok
-        self._erreur = erreur
-        self.fini.connect(self._terminer)
-
-    @Slot(object, object)
-    def _terminer(self, resultat, err):
-        _RELAIS_ACTIFS.discard(self)
-        try:
-            if err is None:
-                self._ok(resultat)
-            elif self._erreur is not None:
-                self._erreur(err)
-        except RuntimeError as e:
-            if "deleted" not in str(e):
-                raise
-        self.deleteLater()
-
-
-class _Tache(QRunnable):
-    def __init__(self, fonction, relais):
-        QRunnable.__init__(self)
-        self.fonction = fonction
-        self.relais = relais
-        self.setAutoDelete(True)
-
-    def run(self):
-        try:
-            res, err = self.fonction(), None
-        except Exception as e:
-            if not isinstance(e, (HttpError, ErreurOutil)):
-                traceback.print_exc()
-            res, err = None, e
-        try:
-            self.relais.fini.emit(res, err)
-        except RuntimeError:
-            pass
-
-
-_RELAIS_ACTIFS = set()
-
-
-def lancer(fonction, ok, erreur=None):
-    """Exécute fonction() dans un fil de fond ; ok(résultat) ou erreur(exception) dans le fil principal."""
-    relais = _Relais(ok, erreur)
-    _RELAIS_ACTIFS.add(relais)
-    QThreadPool.globalInstance().start(_Tache(fonction, relais))
-
-
-# ----------------------------------------------------------------------
-# Coloration : JSON, SQL, commandes mongosh, requêtes Elasticsearch
-# ----------------------------------------------------------------------
-
-def _format(couleur, gras=False, italique=False):
-    f = QTextCharFormat()
-    f.setForeground(QColor(couleur))
-    if gras:
-        f.setFontWeight(QFont.Weight.DemiBold)
-    if italique:
-        f.setFontItalic(True)
-    return f
-
-
-class SurligneurJson(QSyntaxHighlighter):
-    def __init__(self, document):
-        QSyntaxHighlighter.__init__(self, document)
-        self.regles = [
-            (re.compile(r"-?\b\d+(\.\d+)?([eE][+-]?\d+)?\b"), _format("#9d5d00")),
-            (re.compile(r"\b(true|false|null)\b"), _format("#8a2da5")),
-            (re.compile(r'"(?:[^"\\]|\\.)*"'), _format("#107c10")),
-            (re.compile(r'"(?:[^"\\]|\\.)*"(?=\s*:)'), _format("#0050a0", True)),
-        ]
-
-    def highlightBlock(self, texte):
-        for regex, f in self.regles:
-            for m in regex.finditer(texte):
-                self.setFormat(m.start(), m.end() - m.start(), f)
-
-
-MOTS_SQL = ("select from where and or not in is null like ilike between join inner left right full outer cross on "
-            "group by order having limit offset fetch first next rows only top distinct as case when then else end "
-            "union all intersect except exists insert into values update set delete merge create alter drop table "
-            "view index schema database grant revoke truncate with recursive asc desc count sum avg min max "
-            "begin commit rollback declare exec execute call returning over partition window nulls true false "
-            "show explain analyze describe use go cast coalesce nvl dual sysdate current_date current_timestamp")
-
-
-class SurligneurRequete(QSyntaxHighlighter):
-    def __init__(self, document, langage):
-        QSyntaxHighlighter.__init__(self, document)
-        self.langage = langage
-        self.f_cle = _format("#0050a0", True)
-        self.f_chaine = _format("#107c10")
-        self.f_nombre = _format("#9d5d00")
-        self.f_comm = _format("#8a8a8a", italique=True)
-        self.f_methode = _format("#8a2da5", True)
-        self.mots = re.compile(r"\b(%s)\b" % "|".join(MOTS_SQL.split()), re.I)
-
-    def highlightBlock(self, texte):
-        if self.langage == "sql":
-            for m in self.mots.finditer(texte):
-                self.setFormat(m.start(), m.end() - m.start(), self.f_cle)
-        elif self.langage == "mongo":
-            for m in re.finditer(r"\b(db|show|use)\b|\.(\w+)\s*(?=\()", texte):
-                self.setFormat(m.start(), m.end() - m.start(), self.f_methode)
-            for m in re.finditer(r"\$\w+", texte):
-                self.setFormat(m.start(), m.end() - m.start(), self.f_cle)
-        else:
-            m = _RE_LIGNE_ES.match(texte)
-            if m:
-                self.setFormat(m.start(1), len(m.group(1)), self.f_methode)
-                self.setFormat(m.start(2), len(m.group(2)), self.f_cle)
-            for m in re.finditer(r'"(?:[^"\\]|\\.)*"(?=\s*:)', texte):
-                self.setFormat(m.start(), m.end() - m.start(), self.f_cle)
-        for m in re.finditer(r"-?\b\d+(\.\d+)?\b", texte):
-            self.setFormat(m.start(), m.end() - m.start(), self.f_nombre)
-        for m in re.finditer(r"'(?:[^'\\]|\\.|'')*'|\"(?:[^\"\\]|\\.)*\"(?!\s*:)", texte):
-            if self.langage == "sql" and m.group(0).startswith('"'):
-                continue
-            self.setFormat(m.start(), m.end() - m.start(), self.f_chaine)
-        motif = r"--.*$" if self.langage == "sql" else (r"//.*$" if self.langage == "mongo" else r"^\s*#.*$")
-        for m in re.finditer(motif, texte):
-            self.setFormat(m.start(), m.end() - m.start(), self.f_comm)
-
-
-def zone_texte(texte, json_ok=True, retour=True):
-    z = QPlainTextEdit()
-    z.setReadOnly(True)
-    z.setFont(police_mono())
-    z.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth if retour else QPlainTextEdit.LineWrapMode.NoWrap)
-    z.setPlainText(texte)
-    if json_ok:
-        z._surligneur = SurligneurJson(z.document())
-    return z
-
-
-class EditeurRequete(QPlainTextEdit):
-    def __init__(self, langage):
-        QPlainTextEdit.__init__(self)
-        self.setObjectName("editeur")
-        self.setFont(police_mono())
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.setTabStopDistance(QFontMetrics(self.font()).horizontalAdvance(" ") * 4)
-        self._surligneur = SurligneurRequete(self.document(), langage)
-        self.setPlaceholderText({"sql": "SELECT …   (Ctrl+Entrée exécute la sélection ou le bloc sous le curseur)",
-                                 "mongo": "db.getCollection(\"nom\").find({})   (Ctrl+Entrée)",
-                                 "es": "GET index/_search\n{ \"query\": { \"match_all\": {} } }   (Ctrl+Entrée)"
-                                 }.get(langage, ""))
-
-    def keyPressEvent(self, ev):
-        if ev.key() == Qt.Key.Key_Tab and not ev.modifiers():
-            self.insertPlainText("    ")
-            return
-        if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not ev.modifiers():
-            bloc = self.textCursor().block().text()
-            retrait = re.match(r"^\s*", bloc).group(0)
-            QPlainTextEdit.keyPressEvent(self, ev)
-            if retrait:
-                self.insertPlainText(retrait)
-            return
-        QPlainTextEdit.keyPressEvent(self, ev)
-
-
-# ----------------------------------------------------------------------
-# Grille de résultats
+# Mise en forme des résultats pour le navigateur
 # ----------------------------------------------------------------------
 
 def texte_cellule(v):
@@ -5066,300 +4585,55 @@ def texte_cellule(v):
     return str(v)
 
 
-class ModeleResultat(QAbstractTableModel):
-    def __init__(self, resultat):
-        QAbstractTableModel.__init__(self)
-        self.colonnes = resultat.colonnes
-        self.lignes = list(resultat.lignes)
-
-    def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.lignes)
-
-    def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.colonnes)
-
-    def valeur(self, index):
-        ligne = self.lignes[index.row()]
-        return ligne[index.column()] if index.column() < len(ligne) else None
-
-    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid():
-            return None
-        v = self.valeur(index)
-        if role == Qt.ItemDataRole.DisplayRole:
-            t = texte_cellule(v)
-            t = t.replace("\n", " ↵ ")
-            return t if len(t) <= 300 else t[:300] + "…"
-        if role == Qt.ItemDataRole.ToolTipRole:
-            t = texte_cellule(v)
-            return t[:3000] if len(t) > 40 else None
-        if role == Qt.ItemDataRole.ForegroundRole and v is None:
-            return QBrush(QColor(C["null"]))
-        if role == Qt.ItemDataRole.FontRole and v is None:
-            f = QFont()
-            f.setItalic(True)
-            return f
-        if (role == Qt.ItemDataRole.TextAlignmentRole and isinstance(v, (int, float, decimal.Decimal))
-                and not isinstance(v, bool)):
-            return int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+def cellule_json(v):
+    """null, true/false, ["123.4"] pour un nombre (aligné à droite, trié comme un nombre), sinon le texte."""
+    if v is None:
         return None
-
-    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
-        if role != Qt.ItemDataRole.DisplayRole:
-            return None
-        if orientation == Qt.Orientation.Horizontal:
-            return self.colonnes[section] if section < len(self.colonnes) else ""
-        return str(section + 1)
-
-    def sort(self, colonne, ordre=Qt.SortOrder.AscendingOrder):
-        def cle(l):
-            v = l[colonne] if colonne < len(l) else None
-            if v is None:
-                return (0, 0)
-            if isinstance(v, bool):
-                return (1, int(v))
-            if isinstance(v, (int, float, decimal.Decimal)):
-                return (1, float(v))
-            return (2, str(v).lower())
-        self.layoutAboutToBeChanged.emit()
-        try:
-            self.lignes.sort(key=cle, reverse=(ordre == Qt.SortOrder.DescendingOrder))
-        except TypeError:
-            pass
-        self.layoutChanged.emit()
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float, decimal.Decimal)):
+        return [texte_cellule(v)]
+    return texte_cellule(v)
 
 
-class DialogueValeur(QDialog):
-    def __init__(self, titre, valeur, parent=None):
-        QDialog.__init__(self, parent)
-        self.setWindowTitle(titre)
-        self.resize(720, 480)
-        lay = QVBoxLayout(self)
-        texte = texte_cellule(valeur)
-        est_json = False
-        if isinstance(valeur, str) and valeur[:1] in "{[":
-            try:
-                texte = json.dumps(json.loads(valeur), indent=2, ensure_ascii=False)
-                est_json = True
-            except ValueError:
-                pass
-        lay.addWidget(zone_texte(texte, est_json))
-        bas = QHBoxLayout()
-        bas.addWidget(etiquette("%d caractères" % len(texte), "discret"))
-        bas.addStretch(1)
-        b = bouton("Copier")
-        b.clicked.connect(lambda: copier_texte(texte))
-        bas.addWidget(b)
-        f = bouton("Fermer", accent=True)
-        f.clicked.connect(self.accept)
-        bas.addWidget(f)
-        lay.addLayout(bas)
+def resultat_json(r):
+    texte = r.json_texte or ""
+    if len(texte) >= TAILLE_JSON_MAX:
+        texte = texte[:TAILLE_JSON_MAX] + "\n…"
+    return {"colonnes": [str(c) for c in r.colonnes], "lignes": [[cellule_json(v) for v in l] for l in r.lignes],
+            "message": r.message or "", "tronque": bool(r.tronque), "json": texte, "duree": float(r.duree or 0)}
 
 
-class GrilleResultat(QTableView):
-    def __init__(self, resultat, config):
-        QTableView.__init__(self)
-        self.config = config
-        self.modele = ModeleResultat(resultat)
-        self.setModel(self.modele)
-        self.setAlternatingRowColors(True)
-        self.setSortingEnabled(True)
-        self.horizontalHeader().setSortIndicatorShown(True)
-        self.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.verticalHeader().setDefaultSectionSize(24)
-        self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.setWordWrap(False)
-        fm = QFontMetrics(self.font())
-        for c, nom in enumerate(self.modele.colonnes):
-            largeur = fm.horizontalAdvance(nom) + 34
-            for l in self.modele.lignes[:60]:
-                if c < len(l):
-                    largeur = max(largeur, fm.horizontalAdvance(texte_cellule(l[c])[:60]) + 18)
-            self.setColumnWidth(c, min(largeur, 360))
-        self.doubleClicked.connect(self._voir)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._menu)
-        QShortcut(QKeySequence.StandardKey.Copy, self, activated=lambda: self.copier(False))
-
-    def _voir(self, index):
-        if index.isValid():
-            DialogueValeur(self.modele.colonnes[index.column()], self.modele.valeur(index), self).exec()
-
-    def _selection(self):
-        index = self.selectionModel().selectedIndexes()
-        if not index:
-            return [], []
-        lignes = sorted({i.row() for i in index})
-        cols = sorted({i.column() for i in index})
-        return lignes, cols
-
-    def copier(self, entetes):
-        lignes, cols = self._selection()
-        if not lignes:
-            return
-        sortie = []
-        if entetes:
-            sortie.append("\t".join(self.modele.colonnes[c] for c in cols))
-        choisis = {(i.row(), i.column()) for i in self.selectionModel().selectedIndexes()}
-        for l in lignes:
-            sortie.append("\t".join(texte_cellule(self.modele.lignes[l][c]).replace("\t", " ").replace("\n", " ")
-                                    if (l, c) in choisis else "" for c in cols))
-        copier_texte("\n".join(sortie))
-
-    def exporter_csv(self):
-        nom, _f = QFileDialog.getSaveFileName(self, "Exporter en CSV", os.path.join(os.path.expanduser("~"),
-                                              "resultat.csv"), "CSV (*.csv);;Tous les fichiers (*)")
-        if not nom:
-            return
-        if os.path.exists(nom) and not fichier_ordinaire(nom):
-            boite_avertir(self, APP_NAME, "%s n'est pas un fichier ordinaire : rien n'a été exporté."
-                                % chemin_court(nom))
-            return
-        sep = self.config.get("separateur") or ";"
-        sep = "\t" if sep == "tab" else sep
-        try:
-            with open(nom, "w", encoding="utf-8-sig", newline="") as f:
-                w = csv.writer(f, delimiter=sep)
-                w.writerow(self.modele.colonnes)
-                for l in self.modele.lignes:
-                    w.writerow(["" if v is None else texte_cellule(v) for v in l])
-        except Exception as e:
-            boite_avertir(self, APP_NAME, "Export impossible : %s" % e)
-            return
-        boite_info(self, APP_NAME, "%d ligne(s) exportée(s) dans %s" % (len(self.modele.lignes),
-                                                                                 chemin_court(nom)))
-
-    def _menu(self, pos):
-        m = QMenu(self)
-        index = self.indexAt(pos)
-        a = m.addAction("Copier")
-        a.triggered.connect(lambda: self.copier(False))
-        a = m.addAction("Copier avec les en-têtes")
-        a.triggered.connect(lambda: self.copier(True))
-        if index.isValid():
-            a = m.addAction("Voir la valeur…")
-            a.triggered.connect(lambda: self._voir(index))
-        m.addSeparator()
-        a = m.addAction("Exporter en CSV…")
-        a.triggered.connect(self.exporter_csv)
-        m.exec(self.viewport().mapToGlobal(pos))
+GENRES_NOEUDS = {"schemas", "schema", "table", "vue", "colonne", "bases", "base", "collection", "champ", "index",
+                 "alias", "info"}
 
 
-class VueResultats(QWidget):
-    def __init__(self, config):
-        QWidget.__init__(self)
-        self.config = config
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
-        self.onglets = QTabWidget()
-        self.onglets.setDocumentMode(True)
-        lay.addWidget(self.onglets, 1)
-        bas = QHBoxLayout()
-        self.etat = etiquette("", "discret")
-        bas.addWidget(self.etat, 1)
-        self.btn_csv = bouton("Exporter en CSV…", plat=True)
-        self.btn_csv.clicked.connect(self._exporter)
-        self.btn_csv.setEnabled(False)
-        bas.addWidget(self.btn_csv)
-        lay.addLayout(bas)
-        self.messages = QPlainTextEdit()
-        self.messages.setReadOnly(True)
-        self.messages.setFont(police_mono())
-        self.messages.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
-        self.erreur = QLabel()
-        self.erreur.setObjectName("boiteErreur")
-        self.erreur.setTextFormat(Qt.TextFormat.PlainText)
-        self.erreur.setWordWrap(True)
-        self.erreur.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self.erreur.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.grilles = []
-        self._reconstruire([])
-
-    def _journal(self, texte):
-        self.messages.appendPlainText("[%s] %s" % (datetime.datetime.now().strftime("%H:%M:%S"), texte))
-
-    def _reconstruire(self, widgets):
-        while self.onglets.count():
-            w = self.onglets.widget(0)
-            self.onglets.removeTab(0)
-            if w is not self.messages and w is not self.erreur:
-                w.hide()
-                w.deleteLater()
-        for w, titre in widgets:
-            self.onglets.addTab(w, titre)
-        self.onglets.addTab(self.messages, "Messages")
-
-    def occupe(self, texte):
-        self.etat.setText(texte)
-
-    def afficher(self, resultats, duree):
-        self.grilles = []
-        widgets = []
-        json_texte = ""
-        nb_grilles = sum(1 for r in resultats if r.colonnes)
-        for k, r in enumerate(resultats):
-            if r.colonnes:
-                g = GrilleResultat(r, self.config)
-                self.grilles.append(g)
-                widgets.append((g, "Résultat" if nb_grilles == 1 else "Résultat %d" % len(self.grilles)))
-            if r.json_texte:
-                json_texte = r.json_texte
-            self._journal(("%s · %.2f s" % (r.message, r.duree)) if r.message else "OK · %.2f s" % r.duree)
-        if json_texte:
-            widgets.append((zone_texte(json_texte if len(json_texte) < 3000000 else json_texte[:3000000] + "\n…",
-                                       True, False), "JSON"))
-        self._reconstruire(widgets)
-        self.onglets.setCurrentIndex(0)
-        dernier = [r for r in resultats if r.colonnes]
-        if dernier:
-            r = dernier[-1]
-            self.etat.setText("%d ligne(s)%s · %.2f s%s" % (len(r.lignes), " — limite atteinte, d'autres lignes "
-                                                            "existent" if r.tronque else "", duree,
-                                                            (" · " + r.message) if r.message and "ligne" not in r.message
-                                                            else ""))
-        else:
-            self.etat.setText(" · ".join(r.message for r in resultats if r.message) + " · %.2f s" % duree)
-        self.btn_csv.setEnabled(bool(self.grilles))
-
-    def afficher_erreur(self, message):
-        self._journal("ERREUR : " + message)
-        self.grilles = []
-        self.erreur.setText(message)
-        self._reconstruire([(self.erreur, "Erreur")])
-        self.onglets.setCurrentIndex(0)
-        self.etat.setText("Erreur")
-        self.btn_csv.setEnabled(False)
-
-    def _exporter(self):
-        k = self.onglets.currentIndex()
-        w = self.onglets.widget(k)
-        if isinstance(w, GrilleResultat):
-            w.exporter_csv()
-        elif self.grilles:
-            self.grilles[-1].exporter_csv()
+def noeud_json(n, conn=None):
+    d = {"nom": str(n.nom), "genre": n.genre, "chemin": [str(x) for x in n.chemin], "info": str(n.info or ""),
+         "feuille": bool(n.feuille)}
+    if conn is not None and conn.langage == "sql" and len(n.chemin) >= 2:
+        d["complet"] = ".".join(conn.guillemets(x) for x in n.chemin[:2])
+    return d
 
 
-# ======================================================================
-# Onglet de connexion : explorateur d'objets, éditeur, résultats
-# ======================================================================
-
-ROLE_NOEUD = Qt.ItemDataRole.UserRole + 1
-ROLE_CHARGE = Qt.ItemDataRole.UserRole + 2
-ICONES_NOEUDS = {"schema": "schema", "table": "table", "vue": "vue", "colonne": "colonne", "bases": "bases",
-                 "base": "base", "collection": "collection", "champ": "champ", "index": "index", "alias": "alias"}
-MAX_HISTORIQUE = 40
+def noeud_depuis_json(d):
+    if not isinstance(d, dict) or d.get("genre") not in GENRES_NOEUDS:
+        raise ErreurOutil("Objet inconnu.")
+    chemin = d.get("chemin") or []
+    if not isinstance(chemin, list) or len(chemin) > 6 or not all(isinstance(x, str) for x in chemin):
+        raise ErreurOutil("Objet inconnu.")
+    return Noeud(str(d.get("nom") or ""), d["genre"], chemin, str(d.get("info") or ""), bool(d.get("feuille")))
 
 
-class OngletConnexion(QWidget):
-    titreChange = Signal()
+# ----------------------------------------------------------------------
+# État du serveur (une seule « fenêtre » : un seul utilisateur, sur ce poste)
+# ----------------------------------------------------------------------
 
-    def __init__(self, fen, base, compte, connecteur, bail="", duree=0):
-        QWidget.__init__(self)
-        self.fen = fen
-        self.config = fen.config
+class Onglet:
+    """Onglet de connexion à une base (côté serveur : la connexion, son compte, son historique)."""
+
+    def __init__(self, oid, base, compte, connecteur, bail="", duree=0):
+        self.id = oid
         self.base = base
         self.compte = compte
         self.conn = connecteur
@@ -5369,2444 +4643,4095 @@ class OngletConnexion(QWidget):
         self.duree = duree
         self.occupe = False
         self.historique = []
-        langage = connecteur.langage
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 8, 8, 4)
-        lay.setSpacing(6)
+        self.editeur = connecteur.exemple()
 
-        barre = QHBoxLayout()
-        barre.setSpacing(6)
-        self.btn_exec = bouton("Exécuter", accent=True, infobulle="Sélection, ou bloc sous le curseur (Ctrl+Entrée)")
-        self.btn_exec.setIcon(icone("executer", "white", 14))
-        self.btn_exec.clicked.connect(lambda: self.executer(False))
-        barre.addWidget(self.btn_exec)
-        self.btn_tout = bouton("Tout exécuter", infobulle="Tout le contenu de l'éditeur (Ctrl+Maj+Entrée)")
-        self.btn_tout.clicked.connect(lambda: self.executer(True))
-        barre.addWidget(self.btn_tout)
-        self.btn_stop = bouton("Arrêter", infobulle="Interrompre la requête en cours")
-        self.btn_stop.setIcon(icone("stop", C["err"], 14))
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.interrompre)
-        barre.addWidget(self.btn_stop)
-        self.btn_hist = bouton("Historique")
-        self.btn_hist.clicked.connect(self._menu_historique)
-        barre.addWidget(self.btn_hist)
-        barre.addSpacing(12)
-        self.badge = etiquette("LECTURE SEULE", "badgeLecture")
-        barre.addWidget(self.badge)
-        self.chk_ecriture = QCheckBox("Autoriser l'écriture")
-        self.chk_ecriture.setObjectName("ecriture")
-        self.chk_ecriture.setToolTip("Lecture seule par défaut. Cocher demande une confirmation et ne vaut que pour "
-                                     "cet onglet.")
-        self.chk_ecriture.clicked.connect(self._basculer_ecriture)
-        barre.addWidget(self.chk_ecriture)
-        self.btn_valider = bouton("Valider (COMMIT)")
-        self.btn_valider.clicked.connect(self.valider)
-        self.btn_annuler = bouton("Annuler (ROLLBACK)", danger=True)
-        self.btn_annuler.clicked.connect(self.annuler_transaction)
-        barre.addWidget(self.btn_valider)
-        barre.addWidget(self.btn_annuler)
-        self.info = etiquette("", "discret")
-        self.info.setMinimumWidth(40)
-        self.info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.info.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        barre.addWidget(self.info, 1)
-        lay.addLayout(barre)
-
-        self.bandeau = etiquette("", "bandeauEcriture")
-        self.bandeau.setWordWrap(True)
-        self.bandeau.hide()
-        lay.addWidget(self.bandeau)
-
-        sep = QSplitter(Qt.Orientation.Horizontal)
-        gauche = QWidget()
-        gl = QVBoxLayout(gauche)
-        gl.setContentsMargins(0, 0, 0, 0)
-        gl.setSpacing(4)
-        haut_g = QHBoxLayout()
-        haut_g.addWidget(etiquette("Objets", "section"))
-        haut_g.addStretch(1)
-        ract = QToolButton()
-        ract.setIcon(icone("actualiser", C["texte2"], 16))
-        ract.setToolTip("Recharger les objets")
-        ract.setAutoRaise(True)
-        ract.clicked.connect(self.charger_racines)
-        haut_g.addWidget(ract)
-        gl.addLayout(haut_g)
-        self.objets = QTreeWidget()
-        self.objets.setHeaderLabels(["Nom", "Détail"])
-        self.objets.setColumnWidth(0, 210)
-        self.objets.setUniformRowHeights(True)
-        self.objets.itemExpanded.connect(self._deplier)
-        self.objets.itemDoubleClicked.connect(self._double_clic)
-        self.objets.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.objets.customContextMenuRequested.connect(self._menu_objets)
-        gl.addWidget(self.objets, 1)
-        sep.addWidget(gauche)
-
-        droite = QSplitter(Qt.Orientation.Vertical)
-        self.editeur = EditeurRequete(langage)
-        self.editeur.setPlainText(connecteur.exemple())
-        droite.addWidget(self.editeur)
-        self.resultats = VueResultats(self.config)
-        droite.addWidget(self.resultats)
-        droite.setSizes([260, 420])
-        sep.addWidget(droite)
-        sep.setSizes([300, 1000])
-        sep.setStretchFactor(1, 1)
-        lay.addWidget(sep, 1)
-
-        self._maj_etat()
-        self.charger_racines()
-        QTimer.singleShot(0, lambda: self.editeur.setFocus())
-
-    # --- titre et état ---
     def titre(self):
         return "%s · %s" % (self.base.nom + (" / " + self.conn.base_courante if self.conn.base_courante
                                               and self.conn.base_courante != self.base.base
                                               and self.conn.langage == "sql" else ""), self.conn.utilisateur)
 
-    def _maj_etat(self):
-        e = self.conn.ecriture
-        self.badge.setText("ÉCRITURE AUTORISÉE" if e else "LECTURE SEULE")
-        self.badge.setObjectName("badgeEcriture" if e else "badgeLecture")
-        self.badge.setStyleSheet("")
-        self.badge.style().unpolish(self.badge)
-        self.badge.style().polish(self.badge)
-        transac = e and self.conn.langage == "sql"
-        self.btn_valider.setVisible(transac)
-        self.btn_annuler.setVisible(transac)
-        self.btn_valider.setEnabled(transac and self.conn.en_transaction and not self.occupe)
-        self.btn_annuler.setEnabled(transac and self.conn.en_transaction and not self.occupe)
+    def etat(self):
+        c = self.conn
+        e = c.ecriture
+        transac = e and c.langage == "sql"
+        bandeau = ""
         if e:
-            texte = ("Écriture autorisée sur %s avec le compte %s : les requêtes modifient réellement la base "
-                     "(journal d'audit : %s)." % (self.base.nom, self.conn.utilisateur, FICHIER_JOURNAL))
+            bandeau = ("Écriture autorisée sur %s avec le compte %s : les requêtes modifient réellement la base "
+                       "(journal d'audit : %s)." % (self.base.nom, c.utilisateur, FICHIER_JOURNAL))
             if transac:
-                texte += (" Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s. Une exécution "
-                          "en erreur est annulée en entier, la transaction continue."
-                          % (" — modifications en attente" if self.conn.en_transaction else ""))
-            self.bandeau.setText(texte)
-        self.bandeau.setVisible(e)
-        restant = ""
-        if self.bail and self.duree:
-            reste = self.duree - (time.time() - self.ouvert_le)
-            restant = " · compte temporaire, %s" % ("expiré" if reste <= 0 else "encore " + duree_lisible(reste))
-        courant = (" · base : %s" % self.conn.base_courante) if self.conn.base_courante else ""
-        if self.conn.dialecte == "oracle" and getattr(self.conn, "schema", ""):
-            courant += " · schéma : %s" % self.conn.schema
-        self.info.setText("%s%s%s" % (self.conn.version, courant, restant))
-        self.btn_exec.setEnabled(not self.occupe)
-        self.btn_tout.setEnabled(not self.occupe)
-        self.btn_stop.setEnabled(self.occupe)
-        self.chk_ecriture.setEnabled(not self.occupe)
-
-    # --- explorateur d'objets ---
-    def _item(self, noeud):
-        it = QTreeWidgetItem([noeud.nom, noeud.info])
-        it.setData(0, ROLE_NOEUD, noeud)
-        it.setIcon(0, icone(ICONES_NOEUDS.get(noeud.genre, "champ"), COULEURS_MOTEURS.get(self.base.moteur)
-                            if noeud.genre in ("schema", "base", "bases") else C["texte2"], 16))
-        if noeud.info:
-            it.setToolTip(1, noeud.info)
-        if not noeud.feuille:
-            it.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
-        if noeud.info in ("base courante", "schéma courant"):
-            f = it.font(0)
-            f.setBold(True)
-            it.setFont(0, f)
-        return it
-
-    def charger_racines(self):
-        self.objets.clear()
-        attente = QTreeWidgetItem(["Chargement…", ""])
-        self.objets.addTopLevelItem(attente)
-
-        def ok(noeuds):
-            self.objets.clear()
-            for n in noeuds:
-                self.objets.addTopLevelItem(self._item(n))
-            if len(noeuds) <= 3:
-                for k in range(self.objets.topLevelItemCount()):
-                    it = self.objets.topLevelItem(k)
-                    if it.data(0, ROLE_NOEUD).genre in ("schema", "base"):
-                        it.setExpanded(True)
-                        break
-
-        def ko(e):
-            self.objets.clear()
-            it = QTreeWidgetItem(["Erreur", ""])
-            it.setToolTip(0, message_erreur(e))
-            it.setForeground(0, QBrush(QColor(C["err"])))
-            self.objets.addTopLevelItem(it)
-            self.resultats.afficher_erreur(message_erreur(e))
-        lancer(self.conn.racines, ok, ko)
-
-    def _deplier(self, it):
-        noeud = it.data(0, ROLE_NOEUD)
-        if noeud is None or it.data(0, ROLE_CHARGE):
-            return
-        it.setData(0, ROLE_CHARGE, True)
-        attente = QTreeWidgetItem(["Chargement…", ""])
-        it.addChild(attente)
-
-        def ok(enfants):
-            try:
-                it.takeChildren()
-            except RuntimeError:
-                return
-            for n in enfants:
-                it.addChild(self._item(n))
-            if not enfants:
-                vide = QTreeWidgetItem(["(vide)", ""])
-                vide.setForeground(0, QBrush(QColor(C["texte3"])))
-                it.addChild(vide)
-
-        def ko(e):
-            try:
-                it.takeChildren()
-                err = QTreeWidgetItem(["Erreur", message_erreur(e).split("\n")[0]])
-                err.setForeground(0, QBrush(QColor(C["err"])))
-                err.setToolTip(1, message_erreur(e))
-                it.addChild(err)
-                it.setData(0, ROLE_CHARGE, False)
-            except RuntimeError:
-                pass
-        lancer(lambda: self.conn.enfants(noeud), ok, ko)
-
-    def _double_clic(self, it, _col):
-        noeud = it.data(0, ROLE_NOEUD)
-        if noeud is None:
-            return
-        if noeud.genre in ("table", "vue", "collection", "index", "alias"):
-            self.lancer_modele(noeud, "select")
-        elif noeud.genre == "base" and self.conn.langage == "sql":
-            if noeud.nom != self.conn.base_courante:
-                self.fen.ouvrir_autre_base(self, noeud.nom)
-        elif noeud.genre in ("colonne", "champ"):
-            self.editeur.insertPlainText(noeud.nom)
-            self.editeur.setFocus()
-
-    def lancer_modele(self, noeud, genre):
-        texte = self.conn.requete_pour(noeud, genre)
-        if not texte:
-            return
-        self._ajouter_et_executer(texte)
-        self._maj_etat()
-
-    def _ajouter_et_executer(self, texte):
-        actuel = self.editeur.toPlainText().rstrip()
-        debut = len(actuel) + (2 if actuel else 0)
-        self.editeur.setPlainText(actuel + ("\n\n" if actuel else "") + texte + "\n")
-        cur = self.editeur.textCursor()
-        cur.setPosition(debut)
-        cur.setPosition(debut + len(texte), QTextCursor.MoveMode.KeepAnchor)
-        self.editeur.setTextCursor(cur)
-        self.editeur.ensureCursorVisible()
-        self.executer(False)
-
-    def _menu_objets(self, pos):
-        it = self.objets.itemAt(pos)
-        noeud = it.data(0, ROLE_NOEUD) if it else None
-        if noeud is None:
-            return
-        m = QMenu(self)
-        if noeud.genre in ("table", "vue", "collection", "index", "alias"):
-            a = m.addAction("Afficher les premières lignes")
-            a.triggered.connect(lambda: self.lancer_modele(noeud, "select"))
-            a = m.addAction("Compter")
-            a.triggered.connect(lambda: self.lancer_modele(noeud, "count"))
-            m.addSeparator()
-        if noeud.genre == "base" and self.conn.langage == "sql" and noeud.nom != self.conn.base_courante:
-            a = m.addAction("Ouvrir cette base dans un nouvel onglet")
-            a.triggered.connect(lambda: self.fen.ouvrir_autre_base(self, noeud.nom))
-        a = m.addAction("Insérer le nom dans l'éditeur")
-        a.triggered.connect(lambda: (self.editeur.insertPlainText(noeud.nom), self.editeur.setFocus()))
-        a = m.addAction("Copier le nom")
-        a.triggered.connect(lambda: copier_texte(noeud.nom))
-        if len(noeud.chemin) >= 2 and self.conn.langage == "sql":
-            complet = ".".join(self.conn.guillemets(x) for x in noeud.chemin[:2])
-            a = m.addAction("Copier le nom complet (%s)" % complet)
-            a.triggered.connect(lambda: copier_texte(complet))
-        m.exec(self.objets.viewport().mapToGlobal(pos))
-
-    # --- exécution ---
-    def _texte_a_executer(self, tout):
-        cur = self.editeur.textCursor()
-        if cur.hasSelection() and not tout:
-            return cur.selectedText().replace("\u2029", "\n")
-        texte = self.editeur.toPlainText()
-        if tout:
-            return texte
-        if self.conn.langage == "es":
-            return bloc_es_sous_curseur(texte, cur.position())
-        return bloc_sous_curseur(texte, cur.position())
-
-    def executer(self, tout=False):
-        if self.occupe:
-            return
-        texte = self._texte_a_executer(tout).strip()
-        if not texte:
-            return
-        if self.conn.langage != "sql" and tout and texte.count("\n\n") > 0:
-            texte = bloc_es_sous_curseur(texte, 0) if self.conn.langage == "es" else bloc_sous_curseur(texte, 0)
-        question = self.conn.avertissement(texte)
-        if question and boite_question(self, APP_NAME, question,
-                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                       QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            return
-        self.occupe = True
-        self._maj_etat()
-        self.resultats.occupe("Exécution…")
-        t0 = time.time()
-        limite = int(self.config.get("limiteLignes") or 1000)
-        if texte not in self.historique[-1:]:
-            self.historique.append(texte)
-            del self.historique[:-MAX_HISTORIQUE]
-
-        def ok(resultats):
-            self.occupe = False
-            self.resultats.afficher(resultats, time.time() - t0)
-            self._maj_etat()
-            self.titreChange.emit()
-
-        def ko(e):
-            self.occupe = False
-            self.resultats.afficher_erreur(message_erreur(e))
-            self._maj_etat()
-        lancer(lambda: self.conn.executer(texte, limite), ok, ko)
-
-    def interrompre(self):
-        def ko(e):
-            self.resultats.occupe(message_erreur(e))
-        lancer(self.conn.interrompre, lambda _r: self.resultats.occupe("Interruption demandée…"), ko)
-
-    def _menu_historique(self):
-        m = QMenu(self)
-        if not self.historique:
-            a = m.addAction("(vide)")
-            a.setEnabled(False)
-        for texte in reversed(self.historique):
-            court = " ".join(texte.split())
-            a = m.addAction(court[:90] + ("…" if len(court) > 90 else ""))
-            a.triggered.connect(lambda _c=False, t=texte: self._ajouter_texte(t))
-        m.exec(self.btn_hist.mapToGlobal(self.btn_hist.rect().bottomLeft()))
-
-    def _ajouter_texte(self, texte):
-        actuel = self.editeur.toPlainText().rstrip()
-        self.editeur.setPlainText(actuel + ("\n\n" if actuel else "") + texte + "\n")
-        self.editeur.moveCursor(QTextCursor.MoveOperation.End)
-        self.editeur.setFocus()
-
-    # --- écriture et transactions ---
-    def _basculer_ecriture(self, coche):
-        if coche:
-            rep = boite_avertir(
-                self, APP_NAME,
-                "Autoriser l'écriture sur %s (%s) avec le compte %s ?\n\n"
-                "Les requêtes pourront modifier ou supprimer des données réelles.%s\n\n"
-                "L'autorisation ne vaut que pour cet onglet. Elle est inscrite au journal d'audit "
-                "(%s, à côté du script) avec votre identité Vault, le namespace et le compte de la base, "
-                "comme le type de chaque requête."
-                % (self.base.nom, self.base.libelle_moteur, self.conn.utilisateur,
-                   "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution "
-                   "en erreur est annulée en entier et la transaction continue : pas besoin de décocher."
-                   if self.conn.langage == "sql" else
-                   "\nMongoDB et Elasticsearch n'ont pas de transaction : chaque modification est immédiate.",
-                   FICHIER_JOURNAL),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-            if rep != QMessageBox.StandardButton.Yes:
-                self.chk_ecriture.setChecked(False)
-                return
-        elif self.conn.en_transaction:
-            choix = self._demander_fin_transaction("revenir en lecture seule")
-            if choix is None:
-                self.chk_ecriture.setChecked(True)
-                return
-        self.occupe = True
-        self._maj_etat()
-
-        def ok(_r):
-            self.occupe = False
-            self.chk_ecriture.setChecked(self.conn.ecriture)
-            self._maj_etat()
-
-        def ko(e):
-            self.occupe = False
-            self.chk_ecriture.setChecked(self.conn.ecriture)
-            self._maj_etat()
-            boite_avertir(self, APP_NAME, message_erreur(e))
-        vault = self.fen.vault_de(self.base)
-        lancer(lambda: self.conn.changer_ecriture(coche, vault), ok, ko)
-
-    def _demander_fin_transaction(self, action):
-        """True = validée, False = annulée, None = l'utilisateur renonce."""
-        b = QMessageBox(self)
-        b.setIcon(QMessageBox.Icon.Warning)
-        b.setWindowTitle(APP_NAME)
-        b.setTextFormat(Qt.TextFormat.PlainText)
-        b.setText("Une transaction est en cours sur %s.\nQue faire avant de %s ?" % (self.base.nom, action))
-        valider = b.addButton("Valider (COMMIT)", QMessageBox.ButtonRole.AcceptRole)
-        annuler = b.addButton("Annuler (ROLLBACK)", QMessageBox.ButtonRole.DestructiveRole)
-        b.addButton("Ne rien faire", QMessageBox.ButtonRole.RejectRole)
-        b.exec()
-        try:
-            if b.clickedButton() is valider:
-                self.conn.valider()
-                return True
-            if b.clickedButton() is annuler:
-                self.conn.annuler_transaction()
-                return False
-        except Exception as e:
-            boite_avertir(self, APP_NAME, message_erreur(e))
-            return None
-        return None
-
-    def valider(self):
-        def ok(_r):
-            self.resultats._journal("COMMIT effectué")
-            self.resultats.occupe("Modifications enregistrées (COMMIT).")
-            self._maj_etat()
-        lancer(self.conn.valider, ok, lambda e: boite_avertir(self, APP_NAME, message_erreur(e)))
-
-    def annuler_transaction(self):
-        def ok(_r):
-            self.resultats._journal("ROLLBACK effectué")
-            self.resultats.occupe("Modifications annulées (ROLLBACK).")
-            self._maj_etat()
-        lancer(self.conn.annuler_transaction, ok, lambda e: boite_avertir(self, APP_NAME, message_erreur(e)))
-
-    def peut_fermer(self):
-        if self.conn.en_transaction:
-            return self._demander_fin_transaction("fermer l'onglet") is not None
-        return True
-
-    def fermer(self, vault, revoquer, synchrone=False):
-        """Ferme la connexion ; révoque le compte temporaire éventuel (bail Vault)."""
-        conn, bail, ns = self.conn, self.bail, self.bail_ns
-
-        def travail():
-            ecriture, en_cours = conn.ecriture, conn.en_transaction
-            conn.fermer()
-            conn._mdp = ""                              # mot de passe oublié dès la fermeture
-            if ecriture and en_cours:
-                conn.journal("fermeture", sans_echec=True, transaction_annulee=True)
-            else:
-                conn.journal("fermeture", sans_echec=True)
-            if bail and revoquer:
-                try:
-                    vault.revoquer(bail, ns)
-                except Exception:
-                    pass
-        if synchrone:
-            try:
-                travail()
-            except Exception:
-                pass
-        else:
-            lancer(travail, lambda _r: None, lambda _e: None)
-
-
-# ======================================================================
-# Inventaire (arbre) et fiche d'une base
-# ======================================================================
-
-ROLE_OBJET = Qt.ItemDataRole.UserRole + 3
-ROLE_VAULT = Qt.ItemDataRole.UserRole + 4
-
-
-class PanneauInventaire(QWidget):
-    selection = Signal(object)
-    connexionDemandee = Signal(object, object)
-    autreCompteDemande = Signal(object)
-    ouvertureVaultDemandee = Signal(object, object)
-    retraitVault = Signal(str)
-
-    def __init__(self, config):
-        QWidget.__init__(self)
-        self.config = config
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
-        haut = QHBoxLayout()
-        self.filtre = QLineEdit()
-        self.filtre.setPlaceholderText("Rechercher : nom, hôte, compte, namespace… (Ctrl+F)")
-        self.filtre.setClearButtonEnabled(True)
-        self.filtre.textChanged.connect(self.appliquer_filtre)
-        haut.addWidget(self.filtre, 1)
-        self.moteur = QComboBox()
-        self.moteur.addItem("Tous les moteurs", "")
-        for m in MOTEURS:
-            self.moteur.addItem(icone_moteur(m, 16), NOMS_MOTEURS[m], m)
-        self.moteur.addItem(icone_moteur("inconnu", 16), "Autres", "inconnu")
-        self.moteur.currentIndexChanged.connect(lambda _i: self.appliquer_filtre())
-        haut.addWidget(self.moteur)
-        lay.addLayout(haut)
-        self.avancement = etiquette("", "discret")
-        lay.addWidget(self.avancement)
-        self.arbre = QTreeWidget()
-        self.arbre.setHeaderLabels(["Nom", "Moteur", "Hôte"])
-        self.arbre.setColumnWidth(0, 260)
-        self.arbre.setColumnWidth(1, 110)
-        self.arbre.setUniformRowHeights(True)
-        self.arbre.currentItemChanged.connect(self._courant)
-        self.arbre.itemDoubleClicked.connect(self._double_clic)
-        self.arbre.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.arbre.customContextMenuRequested.connect(self._menu)
-        lay.addWidget(self.arbre, 1)
-        self.items_vault = {}
-        self.items_ns = {}
-        self.resultats = {}
-
-    def vider(self):
-        self.arbre.clear()
-        self.items_ns = {}
-        self.items_vault = {}
-        self.resultats = {}
-
-    def _item_vault(self, vid):
-        """Nœud de tête d'un autre Vault que celui de la connexion (vid = son adresse)."""
-        if vid in self.items_vault:
-            return self.items_vault[vid]
-        it = QTreeWidgetItem(["Vault %s" % urllib.parse.urlsplit(vid).netloc, "autre Vault", ""])
-        it.setIcon(0, icone("cle", C["accent"], 16))
-        it.setData(0, ROLE_OBJET, ("vault", vid))
-        it.setData(0, ROLE_VAULT, vid)
-        it.setToolTip(0, "%s\nJeton en mémoire seulement" % vid)
-        f = it.font(0)
-        f.setBold(True)
-        it.setFont(0, f)
-        self.arbre.addTopLevelItem(it)
-        it.setExpanded(True)
-        self.items_vault[vid] = it
-        return it
-
-    def _item_ns(self, ns, vid=""):
-        if (vid, ns) in self.items_ns:
-            return self.items_ns[(vid, ns)]
-        parent_ns = "/".join(ns.split("/")[:-1]) if "/" in ns else None
-        it = QTreeWidgetItem([ns.split("/")[-1] if ns else "(racine)", "", ""])
-        it.setIcon(0, icone("ns", C["ambre"], 16))
-        it.setData(0, ROLE_OBJET, ("ns", ns))
-        it.setData(0, ROLE_VAULT, vid)
-        it.setToolTip(0, "Namespace %s%s" % (nom_ns(ns), ("\nVault %s" % vid) if vid else ""))
-        f = it.font(0)
-        f.setBold(True)
-        it.setFont(0, f)
-        parent = self.items_ns.get((vid, parent_ns)) if parent_ns is not None else None
-        if parent is None and vid:
-            parent = self._item_vault(vid)
-        if parent is not None:
-            parent.addChild(it)
-        else:
-            self.arbre.addTopLevelItem(it)
-        self.items_ns[(vid, ns)] = it
-        return it
-
-    def preparer(self, namespaces, vid=""):
-        for ns in namespaces:
-            it = self._item_ns(ns, vid)
-            it.setText(1, "analyse…")
-            it.setIcon(1, icone("sablier", C["texte3"], 14))
-        for it in self.items_ns.values():
-            it.setExpanded(True)
-
-    def retirer_vault(self, vid):
-        it = self.items_vault.pop(vid, None)
-        if it is not None:
-            self.arbre.takeTopLevelItem(self.arbre.indexOfTopLevelItem(it))
-        for cle in [k for k in self.items_ns if k[0] == vid]:
-            del self.items_ns[cle]
-        for cle in [k for k in self.resultats if k[0] == vid]:
-            del self.resultats[cle]
-
-    def remplir(self, res):
-        self.resultats[(res.vid, res.ns)] = res
-        it = self._item_ns(res.ns, res.vid)
-        for k in reversed(range(it.childCount())):
-            enfant = it.child(k)
-            if (enfant.data(0, ROLE_OBJET) or ("",))[0] != "ns":
-                it.removeChild(enfant)
-        it.setIcon(1, QIcon())
-        if res.refuse:
-            it.setText(1, "accès refusé")
-            it.setIcon(1, icone("interdit", C["err"], 14))
-            it.setForeground(1, QBrush(QColor(C["err"])))
-        else:
-            it.setText(1, "%d base(s)" % len(res.bases) if res.bases else "aucune base")
-            it.setForeground(1, QBrush(QColor(C["texte3"])))
-        if res.notes:
-            it.setToolTip(1, "\n".join(res.notes))
-        for b in sorted(res.bases, key=lambda x: (x.moteur == "inconnu", x.nom.lower())):
-            ib = QTreeWidgetItem([b.nom, b.libelle_moteur, b.hote_principal()])
-            ib.setIcon(0, icone_moteur(b.moteur, 16))
-            ib.setData(0, ROLE_OBJET, ("base", b))
-            ib.setToolTip(0, "%s\n%s" % (b.chemin_vault(), chaine_connexion(b)))
-            if b.moteur == "inconnu":
-                ib.setForeground(0, QBrush(QColor(C["texte3"])))
-            for c in b.comptes:
-                ic = QTreeWidgetItem([c.libelle() or c.nom, LIBELLES_ORIGINE.get(c.origine, c.origine).split(" (")[0], ""])
-                ic.setIcon(0, icone("cle" if c.connectable() else "compte",
-                                    C["accent"] if c.connectable() else C["texte3"], 15))
-                ic.setData(0, ROLE_OBJET, ("compte", c))
-                ic.setToolTip(0, "%s\n%s%s" % (LIBELLES_ORIGINE.get(c.origine, c.origine), c.chemin or c.nom,
-                                               ("\n" + c.details) if c.details else ""))
-                if not c.connectable():
-                    ic.setForeground(0, QBrush(QColor(C["texte3"])))
-                ib.addChild(ic)
-            it.addChild(ib)
-        it.setExpanded(True)
-        self.appliquer_filtre()
-
-    def toutes_les_bases(self):
-        bases = []
-        for r in self.resultats.values():
-            bases.extend(r.bases)
-        return bases
-
-    def appliquer_filtre(self):
-        texte = self.filtre.text().strip().lower()
-        moteur = self.moteur.currentData()
-        mots = texte.split()
-
-        def visite(it):
-            genre, obj = it.data(0, ROLE_OBJET) or ("", None)
-            visible_enfant = False
-            for k in range(it.childCount()):
-                if visite(it.child(k)):
-                    visible_enfant = True
-            if genre == "base":
-                ok = (not moteur or obj.moteur == moteur) and all(m in obj.texte_recherche() for m in mots)
-                if ok and mots:
-                    for k in range(it.childCount()):
-                        it.child(k).setHidden(False)
-                visible = ok or (visible_enfant and (not moteur or obj.moteur == moteur))
-            elif genre == "compte":
-                b = obj.base
-                cible = ("%s %s %s" % (obj.libelle(), obj.nom, b.texte_recherche() if b else "")).lower()
-                visible = (not moteur or (b and b.moteur == moteur)) and all(m in cible for m in mots)
-            elif genre == "ns":
-                propre = bool(mots) and not moteur and all(m in (obj or "(racine)").lower() for m in mots)
-                visible = visible_enfant or propre or (not mots and not moteur)
-            elif genre == "vault":
-                visible = visible_enfant or (not mots and not moteur)
-            else:
-                visible = True
-            it.setHidden(not visible)
-            if mots and visible and genre in ("ns", "vault"):
-                it.setExpanded(True)
-            return visible
-        for k in range(self.arbre.topLevelItemCount()):
-            visite(self.arbre.topLevelItem(k))
-
-    def _courant(self, it, _avant):
-        objet = it.data(0, ROLE_OBJET) if it else None
-        if objet and objet[0] in ("ns", "vault"):
-            objet = ("ns", objet[1] if objet[0] == "ns" else None, it.data(0, ROLE_VAULT) or "")
-        self.selection.emit(objet)
-
-    def _double_clic(self, it, _col):
-        genre, obj = it.data(0, ROLE_OBJET) or ("", None)
-        if genre == "compte":
-            self.connexionDemandee.emit(obj.base, obj)
-        elif genre == "base":
-            meilleurs = [c for c in obj.comptes if c.connectable()]
-            if len(meilleurs) == 1:
-                self.connexionDemandee.emit(obj, meilleurs[0])
-
-    def _menu(self, pos):
-        it = self.arbre.itemAt(pos)
-        if not it:
-            return
-        genre, obj = it.data(0, ROLE_OBJET) or ("", None)
-        m = QMenu(self)
-        if genre == "base":
-            sous = m.addMenu("Se connecter avec")
-            for c in obj.comptes:
-                a = sous.addAction(icone("cle" if c.connectable() else "compte", C["accent"], 14),
-                                   "%s  (%s)" % (c.libelle() or c.nom, LIBELLES_ORIGINE.get(c.origine, c.origine)))
-                a.setEnabled(c.connectable())
-                a.triggered.connect(lambda _c=False, c=c: self.connexionDemandee.emit(obj, c))
-            if not obj.comptes:
-                a = sous.addAction("(aucun compte visible)")
-                a.setEnabled(False)
-            a = m.addAction("Se connecter avec un autre compte…")
-            a.setEnabled(obj.moteur != "inconnu")
-            a.triggered.connect(lambda: self.autreCompteDemande.emit(obj))
-            a = m.addAction("Copier la chaîne de connexion (sans mot de passe)")
-            a.triggered.connect(lambda: copier_texte(chaine_connexion(obj, mdp="")))
-            a = m.addAction("Copier le chemin Vault")
-            a.triggered.connect(lambda: copier_texte(obj.chemin_vault()))
-            a = m.addAction("Ouvrir dans Vault")
-            a.setEnabled(obj.source in ("database", "kv"))
-            a.triggered.connect(lambda: self.ouvertureVaultDemandee.emit(obj, None))
-        elif genre == "compte":
-            a = m.addAction("Se connecter")
-            a.setEnabled(obj.connectable())
-            a.triggered.connect(lambda: self.connexionDemandee.emit(obj.base, obj))
-            if obj.utilisateur:
-                a = m.addAction("Copier l'utilisateur")
-                a.triggered.connect(lambda: copier_texte(obj.utilisateur))
-            if obj.chemin:
-                a = m.addAction("Copier le chemin Vault")
-                a.triggered.connect(lambda: copier_texte(obj.chemin))
-            if obj.base is not None and obj.base.source in ("database", "kv"):
-                a = m.addAction("Ouvrir dans Vault")
-                a.triggered.connect(lambda: self.ouvertureVaultDemandee.emit(obj.base, obj))
-        elif genre == "ns":
-            a = m.addAction("Copier le nom du namespace")
-            a.triggered.connect(lambda: copier_texte(obj or ""))
-        elif genre == "vault":
-            a = m.addAction("Copier l'adresse")
-            a.triggered.connect(lambda: copier_texte(obj))
-            a = m.addAction("Retirer ce Vault de l'inventaire")
-            a.triggered.connect(lambda: self.retraitVault.emit(obj))
-        m.exec(self.arbre.viewport().mapToGlobal(pos))
-
-
-class FicheBase(QScrollArea):
-    """Panneau de droite (premier onglet) : vue d'ensemble, ou fiche de la base sélectionnée."""
-    connexionDemandee = Signal(object, object)
-    autreCompteDemande = Signal(object)
-
-    def __init__(self, fen):
-        QScrollArea.__init__(self)
-        self.fen = fen
-        self.setWidgetResizable(True)
-        self.base = None
-        self.compte = None
-        self.vue_ensemble()
-
-    def _nouveau_contenu(self):
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(8)
-        ancien = self.takeWidget()
-        if ancien is not None:
-            ancien.hide()
-            ancien.deleteLater()
-        self.setWidget(w)
-        return lay
-
-    def vue_ensemble(self, ns=None, vid=""):
-        self.base = None
-        lay = self._nouveau_contenu()
-        panneau = self.fen.inventaire
-        resultats = panneau.resultats if panneau else {}
-        autre = (" · Vault %s" % urllib.parse.urlsplit(vid).netloc) if vid else ""
-        if ns is not None:
-            lay.addWidget(etiquette("Namespace %s%s" % (nom_ns(ns), autre), "titreFiche"))
-            choisis = [r for (v, k), r in resultats.items() if v == vid and (k == ns or k.startswith(ns + "/"))]
-            if ns == "":
-                choisis = [resultats[(vid, ns)]] if (vid, ns) in resultats else []
-        elif vid:
-            lay.addWidget(etiquette("Vault %s" % urllib.parse.urlsplit(vid).netloc, "titreFiche"))
-            choisis = [r for (v, _k), r in resultats.items() if v == vid]
-        else:
-            lay.addWidget(etiquette("Inventaire de Vault", "titreFiche"))
-            choisis = list(resultats.values())
-        bases = [b for r in choisis for b in r.bases]
-        comptes = sum(len(b.comptes) for b in bases)
-        lay.addWidget(etiquette("%d base(s), %d compte(s) visible(s), %d namespace(s) analysé(s)."
-                                % (len(bases), comptes, len(choisis)), "sousTitre"))
-        grille = QGridLayout()
-        grille.setHorizontalSpacing(18)
-        k = 0
-        for m in MOTEURS + ("inconnu",):
-            n = sum(1 for b in bases if b.moteur == m)
-            if not n:
-                continue
-            ic = QLabel()
-            ic.setPixmap(icone_moteur(m, 28).pixmap(28, 28))
-            grille.addWidget(ic, k // 3, (k % 3) * 2)
-            grille.addWidget(etiquette("%s : %d" % (NOMS_MOTEURS.get(m, m) if m != "inconnu" else "Autres", n)),
-                             k // 3, (k % 3) * 2 + 1)
-            k += 1
-        if k:
-            cadre = QFrame()
-            cadre.setObjectName("carte")
-            cadre.setLayout(grille)
-            grille.setContentsMargins(14, 12, 14, 12)
-            lay.addWidget(cadre)
-        notes = [(r.ns, n) for r in choisis for n in r.notes]
-        if notes:
-            lay.addWidget(etiquette("Remarques de l'analyse", "section"))
-            for ns_n, n in notes[:60]:
-                l = etiquette("• %s : %s" % (nom_ns(ns_n), n), "discret")
-                l.setWordWrap(True)
-                lay.addWidget(l)
-        aide = etiquette("Sélectionnez une base dans l'arbre pour voir sa chaîne de connexion et ses comptes. "
-                         "Double-cliquez sur un compte pour vous connecter. Les mots de passe sont lus dans Vault "
-                         "au moment de la connexion et restent en mémoire.", "discret")
-        aide.setWordWrap(True)
-        lay.addSpacing(8)
-        lay.addWidget(aide)
-        lay.addStretch(1)
-
-    def _ligne_tls(self, base):
-        """Autorités utilisées pour vérifier le certificat de la base + choix d'un certificat."""
-        config = self.fen.config
-        cle = base.cle_certificat()
-        manuel = (config.get("certificatsBases") or {}).get(cle) or ""
-        morceaux = []
-        if base.moteur == "postgres":
-            demande = sslmode_demande(base.options)
-            utilise = demande
-            if config.get("verifierTlsBases") and demande in ("require", "verify-ca"):
-                utilise = "verify-full"
-            morceaux.append("sslmode %s" % (demande if demande == utilise else "%s (Vault) → %s" % (demande, utilise)))
-            if utilise not in ("verify-full", "verify-ca"):
-                morceaux.append("certificat non vérifié par libpq dans ce mode")
-        elif base.moteur == "oracle":
-            morceaux.append("TCPS (TLS)" if oracle_tcps(base) else "TCP sans TLS (protocole demandé par Vault)")
-        elif base.moteur == "mssql":
-            morceaux.append(("chiffrement exigé (encrypt)" if mssql_chiffre(base.options)
-                             else "chiffrement par défaut de pymssql")
-                            + " · pymssql ne vérifie pas le certificat du serveur")
-        sources = ["trousseau du Mac"]
-        chemin_commun, origine = certificat_bases_utilise(config.data)
-        if chemin_commun and fichier_ordinaire(chemin_commun):
-            sources.append("certificat des bases (Paramètres)" if origine == "parametres"
-                           else "%s (à côté du script)" % FICHIER_CERTIFICAT_COMMUN)
-        elif chemin_commun:
-            sources.append("certificat des bases INTROUVABLE (%s)" % chemin_court(chemin_commun))
-        if config.get("caFile"):
-            sources.append("certificat d'entreprise")
-        if base.ca_pem:
-            sources.append(base.ca_source)
-        if manuel:
-            sources.append("fichier %s" % os.path.basename(manuel))
-        if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)):
-            morceaux.append("autorités : " + " + ".join(sources))
-        nom = (config.get("nomsTlsBases") or {}).get(cle) or ""
-        if nom:
-            morceaux.append("nom vérifié : %s" % nom)
-        h = QHBoxLayout()
-        v = etiquette(" · ".join(morceaux), "valeur", selectionnable=True)
-        v.setWordWrap(True)
-        if manuel:
-            v.setToolTip(chemin_court(manuel))
-        h.addWidget(v, 1)
-        b = bouton("Certificat de la base…", plat=True,
-                   infobulle="Certificat d'autorité (public) fourni par le service DBaaS pour %s.\n"
-                             "Retenu pour cette adresse ; seul le chemin du fichier est enregistré." % (cle or base.nom))
-        b.clicked.connect(lambda: self._choisir_certificat(base))
-        b.setEnabled(bool(cle))
-        h.addWidget(b)
-        if manuel:
-            r = bouton("Retirer", plat=True, infobulle="Ne plus utiliser %s pour cette base" % chemin_court(manuel))
-            r.clicked.connect(lambda: self._retirer_certificat(base))
-            h.addWidget(r)
-        return h
-
-    def _choisir_certificat(self, base):
-        chemin, _f = QFileDialog.getOpenFileName(self, "Certificat d'autorité de %s" % base.nom,
-                                                 os.path.expanduser("~"),
-                                                 "Certificats (*.pem *.crt *.cer *.der *.txt *.b64);;Tous (*)")
-        if not chemin:
-            return
-        try:
-            pems = lire_certificats_fichier(chemin)
-        except ValueError as e:
-            boite_avertir(self, APP_NAME, str(e))
-            return
-        config = self.fen.config
-        certs = dict(config.get("certificatsBases") or {})
-        certs[base.cle_certificat()] = chemin
-        config.set("certificatsBases", certs)
-        config.enregistrer()
-        n = pems.count("BEGIN CERTIFICATE")
-        self.fen.statusBar().showMessage("%d certificat(s) retenu(s) pour %s. Relancez la connexion."
-                                         % (n, base.cle_certificat()), 8000)
-        self.afficher(base, self.compte)
-
-    def _retirer_certificat(self, base):
-        config = self.fen.config
-        certs = dict(config.get("certificatsBases") or {})
-        certs.pop(base.cle_certificat(), None)
-        config.set("certificatsBases", certs)
-        noms = dict(config.get("nomsTlsBases") or {})
-        noms.pop(base.cle_certificat(), None)
-        config.set("nomsTlsBases", noms)
-        config.enregistrer()
-        self.afficher(base, self.compte)
-
-    def afficher(self, base, compte=None):
-        self.base = base
-        comptes_ok = [c for c in base.comptes if c.connectable()]
-        self.compte = compte or (comptes_ok[0] if comptes_ok else (base.comptes[0] if base.comptes else None))
-        lay = self._nouveau_contenu()
-        haut = QHBoxLayout()
-        ic = QLabel()
-        ic.setPixmap(icone_moteur(base.moteur, 40).pixmap(40, 40))
-        haut.addWidget(ic)
-        tl = QVBoxLayout()
-        tl.addWidget(etiquette(base.nom, "titreFiche"))
-        tl.addWidget(etiquette("%s · namespace %s · %s" % (base.libelle_moteur, nom_ns(base.ns),
-                                                          "moteur database de Vault" if base.source == "database"
-                                                          else "secret KV"), "sousTitre"))
-        haut.addLayout(tl, 1)
-        lay.addLayout(haut)
-
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setVerticalSpacing(6)
-
-        def ligne(texte, copiable=None, secret=False):
-            h = QHBoxLayout()
-            v = etiquette(texte, "valeur", selectionnable=True)
-            v.setWordWrap(True)
-            h.addWidget(v, 1)
-            if copiable is not None:
-                b = QToolButton()
-                b.setIcon(icone("copier", C["texte2"], 14))
-                b.setToolTip("Copier")
-                b.setAutoRaise(True)
-                b.clicked.connect(lambda: copier_texte(copiable() if callable(copiable) else copiable, secret))
-                h.addWidget(b)
-            return h
-        if base.vault is not None and base.vault is not self.fen.vault:
-            form.addRow("Vault", ligne(base.vault.base, base.vault.base))
-        form.addRow("Chemin Vault", ligne(base.chemin_vault(), base.chemin_vault()))
-        if base.hotes:
-            form.addRow("Hôte(s)", ligne(base.hotes_texte()))
-        if base.base or base.sid:
-            libelle = {"oracle": "Service" if base.base else "SID", "elastic": "Index"}.get(base.moteur, "Base")
-            form.addRow(libelle, ligne(base.base or base.sid))
-        if base.options:
-            form.addRow("Options", ligne(", ".join("%s=%s" % kv for kv in sorted(base.options.items()))))
-        util = self.compte.utilisateur if self.compte else ""
-        self.lbl_chaine = etiquette(chaine_connexion(base, util), "valeur", True)
-        self.lbl_chaine.setWordWrap(True)
-        h = QHBoxLayout()
-        h.addWidget(self.lbl_chaine, 1)
-        b = QToolButton()
-        b.setIcon(icone("copier", C["texte2"], 14))
-        b.setToolTip("Copier sans mot de passe")
-        b.setAutoRaise(True)
-        b.clicked.connect(lambda: copier_texte(chaine_connexion(base, self.compte.utilisateur if self.compte else "",
-                                                                mdp="")))
-        h.addWidget(b)
-        form.addRow("Chaîne de connexion", h)
-        jdbc = chaine_connexion(base, jdbc=True)
-        if jdbc:
-            form.addRow("JDBC", ligne(jdbc, jdbc))
-        for k, v in base.details.items():
-            if v:
-                form.addRow(k, ligne(str(v)))
-        if base.moteur in ("postgres", "mongo", "oracle", "elastic"):
-            form.addRow("TLS", self._ligne_tls(base))
-        lay.addLayout(form)
-        for n in base.notes:
-            l = etiquette(n, "bandeau")
-            l.setWordWrap(True)
-            lay.addWidget(l)
-
-        lay.addWidget(etiquette("Comptes visibles (%d)" % len(base.comptes), "section"))
-        self.table = QTreeWidget()
-        self.table.setRootIsDecorated(False)
-        self.table.setHeaderLabels(["Compte", "Utilisateur", "Type", "Détails", "Mot de passe"])
-        for i, w in enumerate((170, 170, 220, 170)):
-            self.table.setColumnWidth(i, w)
-        self.table.setMinimumHeight(140)
-        for c in base.comptes:
-            it = QTreeWidgetItem([c.nom, c.utilisateur or "(généré à la connexion)",
-                                  LIBELLES_ORIGINE.get(c.origine, c.origine), c.details or "", self._texte_mdp(c)])
-            it.setIcon(0, icone("cle" if c.connectable() else "compte", C["accent"] if c.connectable() else C["texte3"], 15))
-            it.setData(0, ROLE_OBJET, c)
-            if not c.connectable():
-                for col in range(5):
-                    it.setForeground(col, QBrush(QColor(C["texte3"])))
-            self.table.addTopLevelItem(it)
-            if c is self.compte:
-                self.table.setCurrentItem(it)
-        self.table.currentItemChanged.connect(self._compte_change)
-        self.table.itemDoubleClicked.connect(lambda it, _c: self._connecter())
-        lay.addWidget(self.table)
-        boutons = QHBoxLayout()
-        self.btn_cnx = bouton("Se connecter", accent=True)
-        self.btn_cnx.clicked.connect(self._connecter)
-        boutons.addWidget(self.btn_cnx)
-        self.btn_autre = bouton("Autre compte…", infobulle="Se connecter avec un utilisateur et un mot de passe tapés "
-                                                         "à la main (rien n'est enregistré)")
-        self.btn_autre.clicked.connect(lambda: self.autreCompteDemande.emit(self.base))
-        self.btn_autre.setEnabled(base.moteur != "inconnu")
-        boutons.addWidget(self.btn_autre)
-        self.btn_vault = bouton("Ouvrir dans Vault")
-        self.btn_vault.setIcon(icone("cle", C["texte2"], 16))
-        self.btn_vault.clicked.connect(lambda: self.fen.ouvrir_dans_vault(self.base, self.compte))
-        boutons.addWidget(self.btn_vault)
-        boutons.addStretch(1)
-        lay.addLayout(boutons)
-        self.erreur = etiquette("", "erreur")
-        self.erreur.setWordWrap(True)
-        lay.addWidget(self.erreur)
-        aide = etiquette("Rôle statique : mot de passe lu dans Vault (static-creds). Rôle dynamique : Vault crée un "
-                         "compte temporaire à chaque connexion, révoqué à la fermeture de l'onglet. Compte racine : "
-                         "utilisé par Vault lui-même, son mot de passe n'est pas lisible.", "discret")
-        aide.setWordWrap(True)
-        lay.addWidget(aide)
-        lay.addStretch(1)
-        self._maj_boutons()
-
-    def _texte_mdp(self, c):
-        if c.origine == "admin":
-            return "non lisible"
-        if c.origine == "dynamique":
-            return "généré à la connexion"
-        if c.a_mdp():
-            return MASQUE
-        return "absent"
-
-    def _compte_change(self, it, _avant):
-        self.compte = it.data(0, ROLE_OBJET) if it else None
-        if self.base is not None:
-            self.lbl_chaine.setText(chaine_connexion(self.base, self.compte.utilisateur if self.compte else ""))
-        self._maj_boutons()
-
-    def _maj_boutons(self):
-        c = self.compte
-        ok = bool(c and c.connectable() and self.base.moteur != "inconnu")
-        self.btn_cnx.setEnabled(ok)
-        self.btn_vault.setEnabled(self.base.source in ("database", "kv"))
-        cible = {"statique": "identifiants du rôle statique (mot de passe lisible dans Vault)",
-                 "dynamique": "page du rôle dynamique (« Generate credentials » crée un compte temporaire)"}
-        self.btn_vault.setToolTip("Ouvre dans le navigateur la page de Vault : %s." % (
-            cible.get(c.origine, "") if c is not None and self.base.source == "database" and c.origine in cible
-            else ("configuration de la connexion" if self.base.source == "database" else "secret KV")))
-
-    def selectionner_compte(self, compte):
-        for k in range(self.table.topLevelItemCount()):
-            it = self.table.topLevelItem(k)
-            if it.data(0, ROLE_OBJET) is compte:
-                self.table.setCurrentItem(it)
-
-    def _connecter(self):
-        if self.base is not None and self.compte is not None and self.compte.connectable():
-            self.connexionDemandee.emit(self.base, self.compte)
-
-
-
-# ======================================================================
-# Fenêtres : connexion à Vault, paramètres
-# ======================================================================
-
-class DialogueConnexion(QDialog):
-    """Adresse de Vault + jeton. Le jeton n'est jamais enregistré ; l'adresse l'est après une
-    connexion réussie (plusieurs adresses retenues)."""
-
-    def __init__(self, config, net, parent=None, message="", ns_actuel=""):
-        QDialog.__init__(self, parent)
+                bandeau += (" Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s. Une "
+                            "exécution en erreur est annulée en entier, la transaction continue."
+                            % (" — modifications en attente" if c.en_transaction else ""))
+        courant = (" · base : %s" % c.base_courante) if c.base_courante else ""
+        if c.dialecte == "oracle" and getattr(c, "schema", ""):
+            courant += " · schéma : %s" % c.schema
+        question = ("Autoriser l'écriture sur %s (%s) avec le compte %s ?\n\n"
+                    "Les requêtes pourront modifier ou supprimer des données réelles.%s\n\n"
+                    "L'autorisation ne vaut que pour cet onglet. Elle est inscrite au journal d'audit "
+                    "(%s, à côté du script) avec votre identité Vault, le namespace et le compte de la base, "
+                    "comme le type de chaque requête."
+                    % (self.base.nom, self.base.libelle_moteur, c.utilisateur,
+                       "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution "
+                       "en erreur est annulée en entier et la transaction continue : pas besoin de décocher."
+                       if c.langage == "sql" else
+                       "\nMongoDB et Elasticsearch n'ont pas de transaction : chaque modification est immédiate.",
+                       FICHIER_JOURNAL))
+        return {"id": self.id, "titre": self.titre(), "moteur": self.base.moteur, "langage": c.langage,
+                "ecriture": e, "en_transaction": bool(c.en_transaction), "transac": transac, "occupe": self.occupe,
+                "info": "%s%s" % (c.version, courant),
+                "expire": (self.ouvert_le + self.duree) if (self.bail and self.duree) else None,
+                "bandeau": bandeau, "infobulle": "%s\n%s" % (chaine_connexion(self.base, c.utilisateur), c.version),
+                "historique": list(self.historique), "editeur": self.editeur, "question_ecriture": question,
+                "base_nom": self.base.nom, "base_courante": c.base_courante or ""}
+
+
+class Session:
+    """Session d'un navigateur : son Vault, son inventaire, ses onglets de connexion. Rien n'est partagé entre deux
+    sessions, sauf config.json (en mode local) et les certificats rangés dans cert/."""
+
+    def __init__(self, config, net):
+        self.id = secrets.token_urlsafe(32)         # cookie HttpOnly, SameSite=Strict
+        self.csrf = secrets.token_urlsafe(32)       # dans la page, renvoyé dans l'en-tête X-CSRF de chaque appel
+        self.cree = self.vu = time.time()
+        self.poste = ""                             # adresse IP du navigateur (journal d'audit)
         self.config = config
         self.net = net
+        self.verrou = threading.RLock()
+        self.bases = {}                 # id -> Base (toutes les analyses de la session)
+        self.onglets = {}               # id -> Onglet
+        self.compteur = 0
+        self.reprises = {}              # connexions en attente d'une autorisation d'hôtes (mémoire seulement)
+        self.generation = 0
+        self.version_inv = 0
+        self.reinitialiser()
+
+    def reinitialiser(self):
         self.vault = None
-        self._occupe = False
-        self.setWindowTitle("%s - connexion à Vault" % APP_NAME)
-        self.setWindowIcon(icone_outil("dbaas"))
-        self.setMinimumWidth(600)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 22, 24, 18)
-        lay.setSpacing(10)
-        haut = QHBoxLayout()
-        haut.addWidget(logo_outil(40))
-        textes = QVBoxLayout()
-        textes.addWidget(etiquette(APP_NAME, "titre"))
-        textes.addWidget(etiquette("Bases de données rangées dans HashiCorp Vault - version %s" % VERSION, "sousTitre"))
-        haut.addLayout(textes, 1)
-        lay.addLayout(haut)
-        if message:
-            b = etiquette(message, "bandeau")
-            b.setWordWrap(True)
-            lay.addWidget(b)
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setVerticalSpacing(10)
-        ligne_url = QHBoxLayout()
-        self.url = QComboBox()
-        self.url.setEditable(True)
-        self.url.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        for v in config.adresses():
-            self.url.addItem(v["url"], v["url"])
-            self.url.setItemData(self.url.count() - 1, "Dernière connexion : %s" % (v.get("derniere") or "?"),
-                                 Qt.ItemDataRole.ToolTipRole)
-        self.url.lineEdit().setPlaceholderText("https://vault.exemple.fr:8200")
-        ligne_url.addWidget(self.url, 1)
-        self.btn_oublier = bouton("Oublier", plat=True, infobulle="Retirer cette adresse de la liste")
-        self.btn_oublier.clicked.connect(self._oublier)
-        ligne_url.addWidget(self.btn_oublier)
-        form.addRow("Adresse de Vault", ligne_url)
-        self.ns = QLineEdit(ns_actuel)
-        self.ns.setPlaceholderText("obligatoire : chemin complet, par exemple equipe-a/projet")
-        form.addRow("Namespace", self.ns)
-        ligne_jeton = QHBoxLayout()
-        self.jeton = QLineEdit()
-        self.jeton.setEchoMode(QLineEdit.EchoMode.Password)
-        self.jeton.setPlaceholderText("hvs.…")
-        ligne_jeton.addWidget(self.jeton, 1)
-        self.voir = bouton("Afficher")
-        self.voir.clicked.connect(self._basculer_jeton)
-        ligne_jeton.addWidget(self.voir)
-        form.addRow("Jeton", ligne_jeton)
-        lay.addLayout(form)
-        aide = etiquette("Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec "
-                         "« vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui "
-                         "ont fonctionné au moins une fois sont retenues dans la liste.", "discret")
-        aide.setWordWrap(True)
-        lay.addWidget(aide)
-
-        self.btn_avance = bouton("Avancé ▸", plat=True)
-        self.btn_avance.clicked.connect(self._basculer_avance)
-        lay.addWidget(self.btn_avance, 0, Qt.AlignmentFlag.AlignLeft)
-        self.avance = QFrame()
-        self.avance.setObjectName("carte")
-        fa = QFormLayout(self.avance)
-        fa.setContentsMargins(12, 10, 12, 10)
-        ligne_ca = QHBoxLayout()
-        self.ca = QLineEdit(chemin_court(config.get("caFile") or ""))
-        self.ca.setPlaceholderText("facultatif : certificat de l'autorité d'entreprise (.pem)")
-        ligne_ca.addWidget(self.ca, 1)
-        parcourir = bouton("Parcourir…")
-        parcourir.clicked.connect(self._choisir_ca)
-        ligne_ca.addWidget(parcourir)
-        fa.addRow("Certificat", ligne_ca)
-        self.proxy_mode = QComboBox()
-        self.proxy_mode.addItem("Automatique (réglages du système)", "auto")
-        self.proxy_mode.addItem("Aucun", "aucun")
-        self.proxy_mode.addItem("Adresse ci-dessous", "manuel")
-        i = self.proxy_mode.findData(config.get("proxyMode"))
-        self.proxy_mode.setCurrentIndex(max(0, i))
-        fa.addRow("Proxy", self.proxy_mode)
-        self.proxy = QLineEdit(config.get("proxy") or "")
-        self.proxy.setPlaceholderText("http://proxy.exemple.fr:8080")
-        fa.addRow("Adresse du proxy", self.proxy)
-        auto = _PROXY_AUTO["url"]
-        fa.addRow("", etiquette("Proxy détecté : %s" % (re.sub(r"//[^@/]*@", "//", auto) if auto else "aucun"),
-                                "discret"))
-        self.avance.hide()
-        lay.addWidget(self.avance)
-
-        self.erreur = etiquette("", "erreur")
-        self.erreur.setWordWrap(True)
-        lay.addWidget(self.erreur)
-        bas = QHBoxLayout()
-        bas.addStretch(1)
-        quitter = bouton("Quitter")
-        quitter.clicked.connect(self.reject)
-        bas.addWidget(quitter)
-        self.btn_ok = bouton("Se connecter", accent=True)
-        self.btn_ok.setDefault(True)
-        self.btn_ok.clicked.connect(self._connecter)
-        bas.addWidget(self.btn_ok)
-        lay.addLayout(bas)
-        if self.url.count():
-            self.url.setCurrentIndex(0)
-            (self.jeton if ns_actuel else self.ns).setFocus()
-        else:
-            self.url.setFocus()
-        self.btn_oublier.setVisible(self.url.count() > 0)
-
-    def _oublier(self):
-        url = normaliser_url_vault(self.url.currentText())
-        if not self.config.adresse(url):
-            return
-        rep = boite_question(self, APP_NAME, "Retirer %s de la liste des adresses retenues ?" % url,
-                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                   QMessageBox.StandardButton.No)
-        if rep != QMessageBox.StandardButton.Yes:
-            return
-        self.config.oublier_adresse(url)
-        self.config.enregistrer()
-        i = self.url.findData(url)
-        if i >= 0:
-            self.url.removeItem(i)
-        self.url.setEditText("")
-        self.ns.setText("")
-        self.btn_oublier.setVisible(self.url.count() > 0)
-
-    def _basculer_jeton(self):
-        cache = self.jeton.echoMode() == QLineEdit.EchoMode.Password
-        self.jeton.setEchoMode(QLineEdit.EchoMode.Normal if cache else QLineEdit.EchoMode.Password)
-        self.voir.setText("Masquer" if cache else "Afficher")
-
-    def _basculer_avance(self):
-        visible = not self.avance.isVisible()
-        self.avance.setVisible(visible)
-        self.btn_avance.setText("Avancé ▾" if visible else "Avancé ▸")
-        self.adjustSize()
-
-    def _choisir_ca(self):
-        chemin, _f = QFileDialog.getOpenFileName(self, "Certificat d'entreprise", os.path.expanduser("~"),
-                                                 "Certificats (*.pem *.crt *.cer);;Tous les fichiers (*)")
-        if chemin:
-            self.ca.setText(chemin_court(chemin))
+        self.autres_vaults = {}         # adresse -> {"vault": VaultApi, "namespaces": [...]}
+        self.ns_ajoutes = []            # namespaces ajoutés à la main, pour cette session seulement
+        self.generation += 1
+        self.file = []
+        self.actifs = 0
+        self.total = 0
+        self.faits = 0
+        self.resultats = {}             # (vid, ns) -> ResultatNs
+        self.ordre = []                 # (vid, ns) dans l'ordre d'arrivée dans l'arbre
+        self.en_attente = set()
+        self.version_inv += 1
 
 
-    def _connecter(self):
-        if self._occupe:
-            return
-        url = normaliser_url_vault(self.url.currentText())
-        ns = norm_ns(self.ns.text())
-        jeton = self.jeton.text().strip()
-        if not url:
-            self.erreur.setText("Indiquez l'adresse de Vault.")
-            return
-        if not ns:
-            self.erreur.setText("Indiquez le namespace à analyser (obligatoire) : l'outil ne liste jamais "
-                                "les namespaces de Vault.")
-            self.ns.setFocus()
-            return
-        if not jeton:
-            self.erreur.setText("Indiquez un jeton.")
-            return
-        if url.startswith("http://"):
-            rep = boite_question(self, APP_NAME, "L'adresse est en http : le jeton et les mots de passe lus "
-                                                       "circuleront en clair sur le réseau. Continuer ?",
-                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                       QMessageBox.StandardButton.No)
-            if rep != QMessageBox.StandardButton.Yes:
+SERVEUR = {"srv": None, "port": 0, "partage": False, "expiration": 8 * 3600, "config": None}
+SESSIONS = {}                                   # id -> Session
+VERROU_SESSIONS = threading.Lock()
+VERROU_CONFIG = threading.Lock()
+MAX_SESSIONS = 300
+EXPIRATION_SANS_VAULT = 15 * 60                 # session ouverte sans connexion à Vault
+
+
+class ConfigSession:
+    """Réglages d'une session sur le serveur partagé : lus dans config.json au début de la session, modifiés pour
+    elle seule (jamais écrits). Seule la liste des adresses de Vault retenues est commune et enregistrée."""
+
+    def __init__(self, commun):
+        self.commun = commun
+        self.data = json.loads(json.dumps(commun.data))
+
+    def get(self, cle):
+        return self.data.get(cle, Config.DEFAUT.get(cle))
+
+    def set(self, cle, valeur):
+        if cle in Config.DEFAUT:
+            self.data[cle] = valeur
+
+    def adresses(self):
+        return self.commun.adresses()
+
+    def adresse(self, url):
+        return self.commun.adresse(url)
+
+    def retenir_adresse(self, url, en_tete=True):
+        with VERROU_CONFIG:
+            self.commun.retenir_adresse(url, en_tete)
+            self.commun.enregistrer()
+
+    def oublier_adresse(self, url):
+        with VERROU_CONFIG:
+            self.commun.oublier_adresse(url)
+            self.commun.enregistrer()
+
+    def enregistrer(self):
+        pass                                    # réglages de session : jamais écrits
+
+
+def enregistrer_config(S):
+    with VERROU_CONFIG:
+        S.config.enregistrer()
+
+
+def nouvelle_session():
+    """Serveur partagé : réglages propres à la session ; local : config.json commun, enregistré."""
+    commun = SERVEUR["config"]
+    config = ConfigSession(commun) if SERVEUR["partage"] else commun
+    return Session(config, Network(config))
+
+
+def fermer_session(S):
+    """Ferme les connexions de la session (transactions annulées, comptes temporaires révoqués)."""
+    with S.verrou:
+        S.generation += 1                       # arrête les analyses en cours
+    fermer_tous_onglets(S)
+
+
+def fermer_toutes_sessions():
+    with VERROU_SESSIONS:
+        sessions = list(SESSIONS.values())
+        SESSIONS.clear()
+    for S in sessions:
+        fermer_session(S)
+
+
+def nettoyer_sessions():
+    """Sessions abandonnées (plus de nouvelles du navigateur) : fermées. La page envoie un signe de vie par minute."""
+    while True:
+        time.sleep(60)
+        maintenant = time.time()
+        with VERROU_SESSIONS:
+            perimees = [S for S in SESSIONS.values()
+                        if maintenant - S.vu > (SERVEUR["expiration"] if S.vault is not None else EXPIRATION_SANS_VAULT)]
+            for S in perimees:
+                SESSIONS.pop(S.id, None)
+        for S in perimees:
+            try:
+                fermer_session(S)
+            except Exception:
+                traceback.print_exc()
+
+
+def vault_de(S, base):
+    return base.vault if base is not None and base.vault is not None else S.vault
+
+
+def config_client(S):
+    c = S.config
+    return {"caFile": chemin_court(c.get("caFile") or ""), "proxyMode": c.get("proxyMode"), "proxy": c.get("proxy") or "",
+            "separateur": c.get("separateur") or ";", "limiteLignes": int(c.get("limiteLignes") or 1000)}
+
+
+def entete_vault(S):
+    v = S.vault
+    if v is None:
+        return ""
+    info = getattr(v, "info_jeton", None) or {}
+    ttl = info.get("ttl")
+    jeton = (" · jeton valide encore %s" % duree_lisible(ttl)) if ttl else ""
+    ns = (" · namespace de départ %s" % v.ns_depart) if v.ns_depart else ""
+    autres = (" · + %d autre(s) Vault" % len(S.autres_vaults)) if S.autres_vaults else ""
+    return "Vault %s%s%s%s" % (v.hote, ns, jeton, autres)
+
+
+# ----------------------------------------------------------------------
+# Analyse de Vault en tâche de fond (3 namespaces à la fois, débit de Vault limité)
+# ----------------------------------------------------------------------
+
+def reglages_analyse(S):
+    c = S.config
+    return {"lireKv": c.get("lireKv"), "maxSecretsKv": c.get("maxSecretsKv"), "filtreKv": c.get("filtreKv")}
+
+
+def _preparer(S, namespaces, vid):
+    for ns in namespaces:
+        if (vid, ns) not in S.ordre:
+            S.ordre.append((vid, ns))
+        S.en_attente.add((vid, ns))
+
+
+def analyser(S):
+    E = S
+    with E.verrou:
+        E.generation += 1
+        gen = E.generation
+        E.file, E.actifs, E.resultats, E.ordre, E.en_attente = [], 0, {}, [], set()
+        vault = E.vault
+        # seulement les namespaces saisis : jamais de liste des namespaces de Vault
+        namespaces = [vault.ns_depart] + [n for n in E.ns_ajoutes if n != vault.ns_depart]
+        _preparer(S, namespaces, "")
+        E.file = [(vault, "", n) for n in namespaces]
+        for url, autre in E.autres_vaults.items():
+            _preparer(S, autre["namespaces"], url)
+            E.file += [(autre["vault"], url, n) for n in autre["namespaces"]]
+        E.total = len(E.file)
+        E.faits = 0
+        E.version_inv += 1
+    _lancer_travailleurs(S, gen)
+
+
+def _lancer_travailleurs(S, gen):
+    E = S
+    with E.verrou:
+        while gen == E.generation and E.actifs < ANALYSES_PARALLELES and E.actifs < len(E.file):
+            E.actifs += 1
+            threading.Thread(target=_travailleur, args=(S, gen), daemon=True).start()
+
+
+def _travailleur(S, gen):
+    E = S
+    reglages = reglages_analyse(S)
+    while True:
+        with E.verrou:
+            if gen != E.generation or not E.file:
+                if gen == E.generation:
+                    E.actifs -= 1
                 return
-        ca = self.ca.text().strip()
-        if ca and not fichier_ordinaire(ca):
-            self.erreur.setText("Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s" % ca)
-            self.avance.show()
-            return
-        self.config.set("caFile", os.path.expanduser(ca) if ca else "")
-        self.config.set("proxyMode", self.proxy_mode.currentData())
-        self.config.set("proxy", self.proxy.text().strip())
-        vault = VaultApi(url, jeton, ns, self.net)
-        self._occupe = True
-        self.btn_ok.setEnabled(False)
-        self.erreur.setStyleSheet("color:%s" % C["texte2"])
-        self.erreur.setText("Connexion à %s…" % vault.hote)
-
-        def ok(info):
-            self._occupe = False
-            vault.info_jeton = info
-            self.vault = vault
-            self.config.retenir_adresse(url)
-            self.config.enregistrer()
-            self.accept()
-
-        def ko(e):
-            self._occupe = False
-            self.btn_ok.setEnabled(True)
-            self.erreur.setStyleSheet("")
-            msg = message_erreur(e)
-            if isinstance(e, HttpError) and e.status == 403:
-                msg = ("Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect.\n"
-                       + (e.detail or ""))
-            self.erreur.setText(msg.strip())
-        lancer(vault.jeton, ok, ko)
-
-
-class DialogueNamespace(QDialog):
-    """Namespace à ajouter à l'inventaire : du Vault de la connexion, ou d'un autre Vault (avec son jeton,
-    en mémoire seulement). L'adresse d'un autre Vault est retenue après une connexion réussie."""
-    ACTUEL = "__actuel__"
-
-    def __init__(self, fen):
-        QDialog.__init__(self, fen)
-        self.fen = fen
-        self.vault_choisi = None
-        self.nom = ""
-        self._occupe = False
-        self.setWindowTitle("%s - ajouter un namespace" % APP_NAME)
-        self.setMinimumWidth(620)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 20, 22, 16)
-        lay.setSpacing(10)
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        form.setVerticalSpacing(10)
-        self.url = QComboBox()
-        self.url.setEditable(True)
-        self.url.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.url.addItem("Vault de la connexion : %s" % fen.vault.hote, self.ACTUEL)
-        vus = {getattr(fen.vault, "base", "")}
-        for url in fen.autres_vaults:
-            self.url.addItem("%s (jeton déjà saisi)" % url, url)
-            vus.add(url)
-        for v in fen.config.adresses():
-            if v["url"] not in vus:
-                self.url.addItem(v["url"], v["url"])
-                vus.add(v["url"])
-        self.url.lineEdit().setPlaceholderText("https://autre-vault.exemple.fr:8200")
-        self.url.currentIndexChanged.connect(lambda _i: self._maj())
-        self.url.editTextChanged.connect(lambda _t: self._maj())
-        form.addRow("Vault", self.url)
-        self.ns = QLineEdit()
-        self.ns.setPlaceholderText("obligatoire : chemin complet, ex. equipe-a/projet")
-        form.addRow("Namespace", self.ns)
-        self.lbl_jeton = etiquette("Jeton")
-        self.bloc_jeton = QWidget()
-        lj = QHBoxLayout(self.bloc_jeton)
-        lj.setContentsMargins(0, 0, 0, 0)
-        self.jeton = QLineEdit()
-        self.jeton.setEchoMode(QLineEdit.EchoMode.Password)
-        self.jeton.setPlaceholderText("jeton de cet autre Vault (en mémoire seulement)")
-        lj.addWidget(self.jeton, 1)
-        form.addRow(self.lbl_jeton, self.bloc_jeton)
-        lay.addLayout(form)
-        aide = etiquette("Un autre Vault garde son propre jeton, en mémoire seulement ; ses namespaces apparaissent "
-                         "sous son nom dans l'inventaire et ses comptes sont lus dans ce Vault-là.", "discret")
-        aide.setWordWrap(True)
-        lay.addWidget(aide)
-        self.erreur = etiquette("", "erreur")
-        self.erreur.setWordWrap(True)
-        self.erreur.setTextFormat(Qt.TextFormat.PlainText)
-        lay.addWidget(self.erreur)
-        bas = QHBoxLayout()
-        bas.addStretch(1)
-        annuler = bouton("Annuler")
-        annuler.clicked.connect(self.reject)
-        bas.addWidget(annuler)
-        self.btn_ok = bouton("Ajouter", accent=True)
-        self.btn_ok.setDefault(True)
-        self.btn_ok.clicked.connect(self._valider)
-        bas.addWidget(self.btn_ok)
-        lay.addLayout(bas)
-        self._maj()
-        self.ns.setFocus()
-
-    def _adresse(self):
-        """ACTUEL, adresse d'un Vault déjà ouvert, ou adresse normalisée d'un nouveau Vault."""
-        i = self.url.currentIndex()
-        if i >= 0 and self.url.currentText() == self.url.itemText(i):
-            data = self.url.itemData(i)
-        else:
-            data = normaliser_url_vault(self.url.currentText())
-        if data and data == getattr(self.fen.vault, "base", None):
-            return self.ACTUEL
-        return data or ""
-
-    def _maj(self):
-        a = self._adresse()
-        nouveau = bool(a) and a != self.ACTUEL and a not in self.fen.autres_vaults
-        self.lbl_jeton.setVisible(nouveau)
-        self.bloc_jeton.setVisible(nouveau)
-
-    def _valider(self):
-        if self._occupe:
-            return
-        a = self._adresse()
-        self.nom = norm_ns(self.ns.text())
-        if not a:
-            self.erreur.setText("Indiquez l'adresse du Vault.")
-            return
-        if not self.nom:
-            self.erreur.setText("Indiquez le namespace à ajouter (chemin complet).")
-            return
-        if a == self.ACTUEL:
-            self.vault_choisi = None
-            self.accept()
-            return
-        if a in self.fen.autres_vaults:
-            self.vault_choisi = self.fen.autres_vaults[a]["vault"]
-            self.accept()
-            return
-        jeton = self.jeton.text().strip()
-        if not jeton:
-            self.erreur.setText("Indiquez le jeton de ce Vault.")
-            return
-        if a.startswith("http://"):
-            rep = boite_question(self, APP_NAME, "L'adresse est en http : le jeton et les mots de passe lus "
-                                                       "circuleront en clair sur le réseau. Continuer ?",
-                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                       QMessageBox.StandardButton.No)
-            if rep != QMessageBox.StandardButton.Yes:
+            vault, vid, ns = E.file.pop(0)
+        try:
+            r = analyser_namespace(vault, ns, reglages)
+        except Exception as e:
+            if not isinstance(e, (HttpError, ErreurOutil)):
+                traceback.print_exc()
+            r = ResultatNs(ns)
+            r.refuse = isinstance(e, HttpError) and e.status == 403
+            r.notes.append(message_erreur(e).split("\n")[0])
+        r.vault, r.vid = vault, vid
+        for b in r.bases:
+            b.vault = vault
+        with E.verrou:
+            if gen != E.generation:
                 return
-        vault = VaultApi(a, jeton, self.nom, self.fen.net)
-        self._occupe = True
-        self.btn_ok.setEnabled(False)
-        self.erreur.setStyleSheet("color:%s" % C["texte2"])
-        self.erreur.setText("Connexion à %s…" % vault.hote)
+            E.faits += 1
+            E.en_attente.discard((vid, ns))
+            if not vid or vid in E.autres_vaults:      # Vault retiré pendant l'analyse : résultat ignoré
+                E.resultats[(vid, ns)] = r
+                for b in r.bases:
+                    E.bases[b.id] = b
+            E.version_inv += 1
 
-        def ok(info):
-            self._occupe = False
-            vault.info_jeton = info
-            self.vault_choisi = vault
-            self.fen.config.retenir_adresse(a, en_tete=False)
-            self.fen.config.enregistrer()
-            self.accept()
 
-        def ko(e):
-            self._occupe = False
-            self.btn_ok.setEnabled(True)
-            self.erreur.setStyleSheet("")
-            msg = message_erreur(e)
-            if isinstance(e, HttpError) and e.status == 403:
-                msg = ("Jeton refusé par ce Vault (403) : jeton invalide ou expiré, ou namespace incorrect.\n"
-                       + (e.detail or ""))
-            self.erreur.setText(msg.strip())
-        lancer(vault.jeton, ok, ko)
+def texte_avancement(S):
+    E = S
+    bases = [b for r in E.resultats.values() for b in r.bases]
+    if E.faits < E.total:
+        if not E.faits:
+            return "Analyse : 0/%d namespace(s)…" % E.total
+        return "Analyse : %d/%d namespaces · %d base(s) trouvée(s)…" % (E.faits, E.total, len(bases))
+    return "%d base(s), %d compte(s) dans %d namespace(s)" % (len(bases), sum(len(b.comptes) for b in bases), E.total)
 
+
+# ----------------------------------------------------------------------
+# Inventaire et fiche (JSON pour le navigateur ; jamais de mot de passe)
+# ----------------------------------------------------------------------
+
+def _version_ui(vault):
+    return getattr(vault, "_version_ui", None)
+
+
+def base_inventaire_json(S, b):
+    vault = vault_de(S, b)
+    racine, version = getattr(vault, "base", ""), _version_ui(vault)
+    comptes = []
+    for k, c in enumerate(b.comptes):
+        libelle_origine = LIBELLES_ORIGINE.get(c.origine, c.origine)
+        comptes.append({
+            "k": k, "libelle": c.libelle() or c.nom, "nom": c.nom, "utilisateur": c.utilisateur, "chemin": c.chemin,
+            "origine": c.origine, "libelle_origine": libelle_origine, "type_court": libelle_origine.split(" (")[0],
+            "connectable": c.connectable(),
+            "infobulle": "%s\n%s%s" % (libelle_origine, c.chemin or c.nom, ("\n" + c.details) if c.details else ""),
+            "url_vault": url_vault_ui(racine, b, c, version)})
+    return {"id": b.id, "nom": b.nom, "moteur": b.moteur, "libelle_moteur": b.libelle_moteur, "hote": b.hote_principal(),
+            "hote_aff": b.hote_principal() or b.url_es or "?",
+            "infobulle": "%s\n%s" % (b.chemin_vault(), chaine_connexion(b)), "recherche": b.texte_recherche(),
+            "chaine_copie": chaine_connexion(b, mdp=""), "chemin_vault": b.chemin_vault(), "source": b.source,
+            "url_vault": url_vault_ui(racine, b, None, version), "comptes": comptes}
+
+
+def inventaire_json(S):
+    E = S
+    with E.verrou:
+        namespaces = []
+        for vid, ns in E.ordre:
+            r = E.resultats.get((vid, ns))
+            if r is None:
+                namespaces.append({"vid": vid, "ns": ns, "etat": "analyse", "notes": [], "bases": []})
+                continue
+            bases = sorted(r.bases, key=lambda x: (x.moteur == "inconnu", x.nom.lower()))
+            namespaces.append({"vid": vid, "ns": ns, "etat": "refuse" if r.refuse else "ok", "notes": list(r.notes),
+                               "bases": [base_inventaire_json(S, b) for b in bases]})
+        return {"version": E.version_inv, "fini": E.faits >= E.total, "avancement": texte_avancement(S),
+                "namespaces": namespaces, "entete": entete_vault(S)}
+
+
+def texte_mdp(c):
+    if c.origine == "admin":
+        return "non lisible"
+    if c.origine == "dynamique":
+        return "généré à la connexion"
+    if c.a_mdp():
+        return MASQUE
+    return "absent"
+
+
+def infobulle_vault(base, c):
+    cible = {"statique": "identifiants du rôle statique (mot de passe lisible dans Vault)",
+             "dynamique": "page du rôle dynamique (« Generate credentials » crée un compte temporaire)"}
+    return "Ouvre dans le navigateur la page de Vault : %s." % (
+        cible.get(c.origine, "") if c is not None and base.source == "database" and c.origine in cible
+        else ("configuration de la connexion" if base.source == "database" else "secret KV"))
+
+
+def etat_certificat_commun():
+    """État de cert/global.pem (affichage seulement : jamais son contenu)."""
+    chemin = chemin_certificat_commun()
+    if not os.path.lexists(chemin):
+        return "absent"
+    try:
+        return "%d certificat(s)" % lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
+    except ValueError as e:
+        return "illisible (%s)" % e
+
+
+def etat_certificat_base(base):
+    """cert/<namespace>/<base>.pem : chemin affiché, présence, détail (jamais son contenu)."""
+    try:
+        chemin, affiche = certificat_de_la_base(base)
+    except ErreurOutil as e:
+        return {"fichier": "", "present": False, "detail": str(e)}
+    if not chemin:
+        return {"fichier": "", "present": False, "detail": ""}
+    if not os.path.lexists(chemin):
+        return {"fichier": affiche, "present": False, "detail": "aucun certificat déposé"}
+    try:
+        n = lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
+        date = datetime.datetime.fromtimestamp(os.stat(chemin).st_mtime).strftime("%d/%m/%Y %H:%M")
+        return {"fichier": affiche, "present": True, "detail": "%d certificat(s), déposé le %s" % (n, date)}
+    except (ValueError, OSError) as e:
+        return {"fichier": affiche, "present": True, "detail": "illisible : %s" % e}
+
+
+def ligne_tls(S, base):
+    """Autorités utilisées pour vérifier le certificat de la base, et certificat déposé pour elle."""
+    config = S.config
+    morceaux = []
+    if base.moteur == "postgres":
+        demande = sslmode_demande(base.options)
+        utilise = demande
+        if config.get("verifierTlsBases") and demande in ("require", "verify-ca"):
+            utilise = "verify-full"
+        morceaux.append("sslmode %s" % (demande if demande == utilise else "%s (Vault) → %s" % (demande, utilise)))
+        if utilise not in ("verify-full", "verify-ca"):
+            morceaux.append("certificat non vérifié par libpq dans ce mode")
+    elif base.moteur == "oracle":
+        morceaux.append("TCPS (TLS)" if oracle_tcps(base) else "TCP sans TLS (protocole demandé par Vault)")
+    elif base.moteur == "mssql":
+        morceaux.append(("chiffrement exigé (encrypt)" if mssql_chiffre(base.options)
+                         else "chiffrement par défaut de pymssql") + " · pymssql ne vérifie pas le certificat du serveur")
+    sources = ["trousseau du Mac"]
+    commun = etat_certificat_commun()
+    if commun != "absent":
+        sources.append("%s/%s%s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN,
+                                    "" if commun.endswith("certificat(s)") else " ILLISIBLE"))
+    if config.get("caFile"):
+        sources.append("certificat d'entreprise")
+    if base.ca_pem:
+        sources.append(base.ca_source)
+    etat = etat_certificat_base(base)
+    if etat["present"]:
+        sources.append(etat["fichier"])
+    if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)):
+        morceaux.append("autorités : " + " + ".join(sources))
+    nom = (config.get("nomsTlsBases") or {}).get(base.cle_certificat()) or ""
+    if nom:
+        morceaux.append("nom vérifié : %s" % nom)
+    return {"texte": " · ".join(morceaux), "fichier": etat["fichier"], "present": etat["present"],
+            "detail": etat["detail"],
+            "infobulle": "Certificat d'autorité (public) fourni par le service DBaaS pour cette base.\nRangé dans %s "
+                         "à côté du script, rechargé à chaque connexion ; le site ne le sert jamais."
+                         % (etat["fichier"] or "cert/<namespace>/<base>.pem")}
+
+
+def fiche_json(S, base):
+    vault = vault_de(S, base)
+    racine, version = getattr(vault, "base", ""), _version_ui(vault)
+    lignes = []
+    if base.vault is not None and base.vault is not S.vault:
+        lignes.append({"libelle": "Vault", "valeur": base.vault.base, "copier": base.vault.base})
+    lignes.append({"libelle": "Chemin Vault", "valeur": base.chemin_vault(), "copier": base.chemin_vault()})
+    if base.hotes:
+        lignes.append({"libelle": "Hôte(s)", "valeur": base.hotes_texte()})
+    if base.base or base.sid:
+        libelle = {"oracle": "Service" if base.base else "SID", "elastic": "Index"}.get(base.moteur, "Base")
+        lignes.append({"libelle": libelle, "valeur": base.base or base.sid})
+    if base.options:
+        lignes.append({"libelle": "Options", "valeur": ", ".join("%s=%s" % kv for kv in sorted(base.options.items()))})
+    comptes, chaines, copies = [], {"-1": chaine_connexion(base, "")}, {"-1": chaine_connexion(base, "", mdp="")}
+    for k, c in enumerate(base.comptes):
+        chaines[str(k)] = chaine_connexion(base, c.utilisateur)
+        copies[str(k)] = chaine_connexion(base, c.utilisateur, mdp="")
+        comptes.append({"k": k, "nom": c.nom, "utilisateur": c.utilisateur or "(généré à la connexion)",
+                        "type": LIBELLES_ORIGINE.get(c.origine, c.origine), "details": c.details or "",
+                        "mdp": texte_mdp(c), "connectable": c.connectable(), "url_vault": url_vault_ui(racine, base, c, version),
+                        "infobulle_vault": infobulle_vault(base, c)})
+    ok = [c["k"] for c in comptes if c["connectable"]]
+    return {"id": base.id, "nom": base.nom, "moteur": base.moteur, "libelle_moteur": base.libelle_moteur,
+            "hote_aff": base.hote_principal() or base.url_es or "?",
+            "sous_titre": "%s · namespace %s · %s" % (base.libelle_moteur, nom_ns(base.ns),
+                                                      "moteur database de Vault" if base.source == "database" else "secret KV"),
+            "lignes": lignes, "chaines": chaines, "copies": copies, "jdbc": chaine_connexion(base, jdbc=True),
+            "details": [[k, str(v)] for k, v in base.details.items() if v],
+            "tls": ligne_tls(S, base) if base.moteur in ("postgres", "mongo", "oracle", "elastic") else None,
+            "notes": list(base.notes), "comptes": comptes,
+            "compte_defaut": ok[0] if ok else (0 if comptes else None),
+            "peut_autre": base.moteur != "inconnu", "source": base.source,
+            "url_vault": url_vault_ui(racine, base, None, version), "infobulle_vault": infobulle_vault(base, None)}
+
+
+# ----------------------------------------------------------------------
+# Connexions aux bases
+# ----------------------------------------------------------------------
 
 _RE_HOTE_SAISI = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)$")
 _RE_NOM_SAISI = re.compile(r"^[A-Za-z0-9_.$#\-]+$")
 
 
-def champ_mot_de_passe():
-    c = QLineEdit()
-    c.setEchoMode(QLineEdit.EchoMode.Password)
-    c.setPlaceholderText("tapé ici, gardé en mémoire le temps de la connexion seulement")
-    return c
+def _decoder_fichier(contenu_b64, nom):
+    """Contenu d'un fichier envoyé par la page (base64). ValueError s'il est illisible, vide ou trop gros."""
+    try:
+        brut = base64.b64decode(str(contenu_b64 or ""), validate=True)
+    except ValueError:
+        raise ValueError("Fichier illisible : %s" % nom)
+    if not brut:
+        raise ValueError("Fichier vide : %s" % nom)
+    if len(brut) > TAILLE_CERTIFICAT_MAX:
+        raise ValueError("Fichier trop gros (2 Mo au plus) : %s" % nom)
+    return brut
 
 
-class DialogueIdentifiants(QDialog):
-    """Utilisateur et mot de passe tapés à la main pour une base de l'inventaire. Rien n'est enregistré."""
-
-    def __init__(self, fen, base):
-        QDialog.__init__(self, fen)
-        self.base = base
-        self.setWindowTitle("%s - autre compte" % APP_NAME)
-        self.setMinimumWidth(480)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 14)
-        t = etiquette("Se connecter à %s (%s, %s) avec un compte qui n'est pas dans Vault. Rien n'est enregistré : "
-                      "le mot de passe reste en mémoire le temps de la connexion, puis il est oublié."
-                      % (base.nom, base.libelle_moteur, base.hote_principal() or base.url_es or "?"), "discret")
-        t.setWordWrap(True)
-        lay.addWidget(t)
-        f = QFormLayout()
-        self.util = QLineEdit()
-        self.util.setPlaceholderText("utilisateur de la base")
-        f.addRow("Utilisateur", self.util)
-        self.mdp = champ_mot_de_passe()
-        f.addRow("Mot de passe", self.mdp)
-        self.schema = QLineEdit()
-        self.schema.setPlaceholderText("facultatif : schéma courant après la connexion (sinon celui du compte)")
-        if base.moteur == "oracle":
-            f.addRow("Schéma", self.schema)
-        lay.addLayout(f)
-        self.erreur = etiquette("", "erreur")
-        self.erreur.setWordWrap(True)
-        lay.addWidget(self.erreur)
-        bas = QHBoxLayout()
-        bas.addStretch(1)
-        b = bouton("Annuler")
-        b.clicked.connect(self.reject)
-        bas.addWidget(b)
-        b = bouton("Se connecter", accent=True)
-        b.clicked.connect(self._valider)
-        bas.addWidget(b)
-        lay.addLayout(bas)
-        self.util.setFocus()
-
-    def _valider(self):
-        if not self.util.text().strip():
-            self.erreur.setText("Indiquez l'utilisateur.")
-            return
-        if self.schema_choisi():
-            try:
-                nom_schema_oracle(self.schema_choisi())
-            except ErreurOutil as e:
-                self.erreur.setText(str(e))
-                return
-        self.accept()
-
-    def schema_choisi(self):
-        return self.schema.text().strip() if self.base.moteur == "oracle" else ""
-
-    def identifiants(self):
-        u, m = self.util.text().strip(), self.mdp.text()
-        self.mdp.clear()
-        return u, m
+def ranger_certificat(chemin, pems):
+    """Écrit cert/<namespace>/<base>.pem (certificats publics, en PEM). L'ancien fichier est gardé en .bak."""
+    os.makedirs(os.path.dirname(chemin), mode=0o700, exist_ok=True)
+    if os.path.lexists(chemin):
+        os.replace(chemin, chemin + ".bak")
+    tmp = "%s.%s.tmp" % (chemin, secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(pems)
+    os.replace(tmp, chemin)
 
 
-class DialogueConnexionManuelle(QDialog):
-    """Connexion à une base qui n'est pas dans l'inventaire. Champs selon le moteur ; rien n'est enregistré
-    (ni réglage, ni historique, ni inventaire) : la connexion dure le temps de l'onglet. precedent : champs
-    d'une tentative ratée (en mémoire) pour corriger une valeur sans tout retaper."""
+def base_manuelle(v):
+    """Base qui n'est pas dans l'inventaire, d'après les champs de la fenêtre « Connexion manuelle ».
+    ValueError (message pour la fenêtre) si un champ est invalide. Rien n'est enregistré."""
+    def texte(cle):
+        return str(v.get(cle) or "").strip()
 
-    def __init__(self, fen, precedent=None):
-        QDialog.__init__(self, fen)
-        self.base = None
-        self.setWindowTitle("%s - connexion manuelle" % APP_NAME)
-        self.setMinimumWidth(560)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 14)
-        t = etiquette("Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré "
-                      "(ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et "
-                      "les requêtes, comme pour les autres bases.", "discret")
-        t.setWordWrap(True)
-        lay.addWidget(t)
-        f = self.form = QFormLayout()
-        self.moteur = QComboBox()
-        for m in MOTEURS:
-            self.moteur.addItem(icone_moteur(m, 16), NOMS_MOTEURS[m], m)
-        self.moteur.currentIndexChanged.connect(self._moteur_change)
-        f.addRow("Moteur", self.moteur)
-        self.url = QLineEdit()
-        self.url.setPlaceholderText("https://hote:9200")
-        f.addRow("Adresse", self.url)
-        self.hote = QLineEdit()
-        self.hote.setPlaceholderText("nom du serveur ou adresse IP")
-        f.addRow("Hôte", self.hote)
-        self.hotes = QLineEdit()
-        self.hotes.setPlaceholderText("hote1:27017,hote2:27017")
-        f.addRow("Hôtes", self.hotes)
-        self.port = QLineEdit()
-        f.addRow("Port", self.port)
-        self.instance = QLineEdit()
-        self.instance.setPlaceholderText("facultatif : instance nommée (sans port, trouvée par SQL Browser)")
-        f.addRow("Instance", self.instance)
-        ligne_svc = QHBoxLayout()
-        self.genre_svc = QComboBox()
-        self.genre_svc.addItem("Service", "service")
-        self.genre_svc.addItem("SID", "sid")
-        ligne_svc.addWidget(self.genre_svc)
-        self.service = QLineEdit()
-        self.service.setPlaceholderText("nom du service Oracle (ou SID)")
-        ligne_svc.addWidget(self.service, 1)
-        self.w_service = QWidget()
-        self.w_service.setLayout(ligne_svc)
-        ligne_svc.setContentsMargins(0, 0, 0, 0)
-        f.addRow("Service / SID", self.w_service)
-        self.schema = QLineEdit()
-        self.schema.setPlaceholderText("facultatif : schéma courant après la connexion (sinon celui du compte)")
-        f.addRow("Schéma", self.schema)
-        self.protocole = QComboBox()
-        self.protocole.addItem("TCPS (TLS)", "tcps")
-        self.protocole.addItem("TCP (sans TLS)", "tcp")
-        f.addRow("Protocole", self.protocole)
-        self.nom_base = QLineEdit()
-        f.addRow("Base", self.nom_base)
-        self.source_auth = QLineEdit()
-        self.source_auth.setPlaceholderText("admin")
-        f.addRow("Base d'authentification", self.source_auth)
-        self.replica = QLineEdit()
-        self.replica.setPlaceholderText("facultatif : nom du replica set")
-        f.addRow("Replica set", self.replica)
-        self.sslmode = QComboBox()
-        for v in ("verify-full", "require", "prefer", "disable"):
-            self.sslmode.addItem(v, v)
-        self.sslmode.setCurrentIndex(1)
-        f.addRow("sslmode", self.sslmode)
-        self.tls = QCheckBox("Exiger TLS / le chiffrement")
-        self.tls.setChecked(True)
-        f.addRow("", self.tls)
-        self.util = QLineEdit()
-        f.addRow("Utilisateur", self.util)
-        self.mdp = champ_mot_de_passe()
-        f.addRow("Mot de passe", self.mdp)
-        ligne_ca = QHBoxLayout()
-        ligne_ca.setContentsMargins(0, 0, 0, 0)
-        self.ca = QLineEdit()
-        self.ca.setPlaceholderText("facultatif : autorité de cette base (en plus du certificat des bases)")
-        ligne_ca.addWidget(self.ca, 1)
-        b = bouton("Parcourir…")
-        b.clicked.connect(self._choisir_ca)
-        ligne_ca.addWidget(b)
-        self.w_ca = QWidget()
-        self.w_ca.setLayout(ligne_ca)
-        f.addRow("Certificat", self.w_ca)
-        lay.addLayout(f)
-        self.erreur = etiquette("", "erreur")
-        self.erreur.setWordWrap(True)
-        lay.addWidget(self.erreur)
-        bas = QHBoxLayout()
-        bas.addStretch(1)
-        b = bouton("Annuler")
-        b.clicked.connect(self.reject)
-        bas.addWidget(b)
-        b = bouton("Se connecter", accent=True)
-        b.clicked.connect(self._valider)
-        bas.addWidget(b)
-        lay.addLayout(bas)
-        self._moteur_change()
-        if precedent:
-            self.remplir(precedent)
-            self.erreur.setText("La connexion précédente n'a pas abouti : corrigez puis relancez.")
-
-    _TEXTES = ("url", "hote", "hotes", "port", "instance", "service", "schema", "nom_base", "source_auth", "replica",
-               "util", "mdp", "ca")
-    _LISTES = ("moteur", "genre_svc", "protocole", "sslmode")
-
-    def valeurs(self):
-        v = {k: getattr(self, k).text() for k in self._TEXTES}
-        v.update({k: getattr(self, k).currentData() for k in self._LISTES})
-        v["tls"] = self.tls.isChecked()
-        return v
-
-    def remplir(self, v):
-        for k in self._LISTES:
-            w = getattr(self, k)
-            if v.get(k) is not None and w.findData(v[k]) >= 0:
-                w.setCurrentIndex(w.findData(v[k]))
-        for k in self._TEXTES:
-            getattr(self, k).setText(str(v.get(k) or ""))
-        self.tls.setChecked(bool(v.get("tls", True)))
-        self._moteur_change()
-
-    def _moteur_change(self):
-        m = self.moteur.currentData()
-        visibles = {
-            "postgres": (self.hote, self.port, self.nom_base, self.sslmode, self.w_ca),
-            "oracle": (self.hote, self.port, self.w_service, self.schema, self.protocole, self.w_ca),
-            "mssql": (self.hote, self.port, self.instance, self.nom_base, self.tls),
-            "mongo": (self.hotes, self.source_auth, self.replica, self.tls, self.w_ca),
-            "elastic": (self.url, self.w_ca),
-        }[m]
-        for w in (self.url, self.hote, self.hotes, self.port, self.instance, self.w_service, self.schema, self.protocole,
-                  self.nom_base, self.source_auth, self.replica, self.sslmode, self.tls, self.w_ca):
-            self.form.setRowVisible(w, w in visibles)
-        self.port.setPlaceholderText(str(PORTS_DEFAUT.get(m, "")) if m != "oracle" else "1521 (TCP) ou 2484 (TCPS)")
-        self.nom_base.setPlaceholderText("facultatif" if m == "mssql" else "postgres")
-        self.tls.setText("Exiger le chiffrement (pymssql ne vérifie pas le certificat)" if m == "mssql" else "TLS")
-        self.erreur.setText("")
-        self.adjustSize()
-
-    def _choisir_ca(self):
-        chemin, _f = QFileDialog.getOpenFileName(self, "Certificat d'autorité de la base", os.path.expanduser("~"),
-                                                 "Certificats (*.pem *.crt *.cer *.der *.txt *.b64);;Tous (*)")
-        if chemin:
-            self.ca.setText(chemin_court(chemin))
-
-    def _port(self, defaut):
-        t = self.port.text().strip()
+    def port(defaut):
+        t = texte("port")
         if not t:
             return defaut
         if not t.isdigit() or not 0 < int(t) < 65536:
             raise ValueError("Port invalide : %s" % t)
         return int(t)
-
-    def _valider(self):
+    m = texte("moteur")
+    if m not in MOTEURS:
+        raise ValueError("Moteur inconnu.")
+    b = Base("", "manuel", "", "", "", m)
+    if m == "elastic":
+        u = urllib.parse.urlsplit(texte("url"))
         try:
-            self.base = self._construire()
-        except ValueError as e:
-            self.erreur.setText(str(e))
-            return
-        if not self.util.text().strip():
-            self.erreur.setText("Indiquez l'utilisateur.")
-            return
-        self.accept()
-
-    def _construire(self):
-        m = self.moteur.currentData()
-        b = Base("", "manuel", "", "", "", m)
-        if m == "elastic":
-            u = urllib.parse.urlsplit(self.url.text().strip())
-            if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password \
-                    or not _RE_HOTE_SAISI.match(u.hostname):
-                raise ValueError("Adresse attendue : https://hote:9200 (sans compte dans l'adresse).")
-            b.url_es = "%s://%s%s" % (u.scheme, u.netloc, u.path.rstrip("/"))
-            b.hotes = [(u.hostname, u.port or 9200)]
-        elif m == "mongo":
-            morceaux = [x.strip() for x in self.hotes.text().split(",") if x.strip()]
-            if not morceaux or not all(re.match(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)(:\d{1,5})?$", x)
-                                       for x in morceaux):
-                raise ValueError("Hôtes attendus : hote1:27017,hote2:27017 (rien d'autre).")
-            b.hotes = _hotes(",".join(morceaux), 27017)
-            b.base = self.source_auth.text().strip() or "admin"
-            b.options["authsource"] = b.base
-            if self.replica.text().strip():
-                if not _RE_NOM_SAISI.match(self.replica.text().strip()):
-                    raise ValueError("Nom de replica set invalide.")
-                b.options["replicaset"] = self.replica.text().strip()
-            if self.tls.isChecked():
-                b.options["tls"] = "true"
-        else:
-            h = self.hote.text().strip()
-            if not h or not _RE_HOTE_SAISI.match(h):
-                raise ValueError("Hôte invalide : un nom de serveur ou une adresse IP, sans espace ni port.")
-            if m == "postgres":
-                b.hotes = [(h, self._port(5432))]
-                b.base = self.nom_base.text().strip() or "postgres"
-                b.options["sslmode"] = self.sslmode.currentData()
-            elif m == "oracle":
-                tcps = self.protocole.currentData() == "tcps"
-                b.hotes = [(h, self._port(2484 if tcps else 1521))]
-                valeur = self.service.text().strip()
-                if not valeur or not _RE_VALEUR_TNS.match(valeur):
-                    raise ValueError("Indiquez le nom de service ou le SID Oracle (lettres, chiffres, . _ $ # -).")
-                if self.genre_svc.currentData() == "sid":
-                    b.sid = valeur
-                else:
-                    b.base = valeur
-                if self.schema.text().strip():
-                    try:
-                        nom_schema_oracle(self.schema.text())
-                    except ErreurOutil as e:
-                        raise ValueError(str(e))
-                if tcps:
-                    b.options["protocol"] = "tcps"
-            elif m == "mssql":
-                inst = self.instance.text().strip()
-                if inst and not _RE_NOM_SAISI.match(inst):
-                    raise ValueError("Nom d'instance invalide.")
-                b.hotes = [(h, self._port(0 if inst else 1433))]
-                if inst:
-                    b.options["instance"] = inst
-                b.base = self.nom_base.text().strip()
-                if self.tls.isChecked():
-                    b.options["encrypt"] = "true"
-        ca = self.ca.text().strip()
-        if ca and m != "mssql":
-            b.ca_pem = lire_certificats_fichier(ca)             # ValueError : message dans la fenêtre
-            b.ca_source = "fichier choisi pour cette connexion"
-        b.nom = "%s (manuelle)" % (b.hote_principal() or b.url_es)
-        b.vault = None
-        return b
-
-    def identifiants(self):
-        u, m = self.util.text().strip(), self.mdp.text()
-        self.mdp.clear()
-        return u, m
-
-    def schema_choisi(self):
-        return self.schema.text().strip() if self.moteur.currentData() == "oracle" else ""
+            port_url = u.port
+        except ValueError:
+            raise ValueError("Adresse attendue : https://hote:9200 (sans compte dans l'adresse).")
+        if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password \
+                or not _RE_HOTE_SAISI.match(u.hostname):
+            raise ValueError("Adresse attendue : https://hote:9200 (sans compte dans l'adresse).")
+        b.url_es = "%s://%s%s" % (u.scheme, u.netloc, u.path.rstrip("/"))
+        b.hotes = [(u.hostname, port_url or 9200)]
+    elif m == "mongo":
+        morceaux = [x.strip() for x in texte("hotes").split(",") if x.strip()]
+        if not morceaux or not all(re.match(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)(:\d{1,5})?$", x) for x in morceaux):
+            raise ValueError("Hôtes attendus : hote1:27017,hote2:27017 (rien d'autre).")
+        b.hotes = _hotes(",".join(morceaux), 27017)
+        b.base = texte("source_auth") or "admin"
+        b.options["authsource"] = b.base
+        if texte("replica"):
+            if not _RE_NOM_SAISI.match(texte("replica")):
+                raise ValueError("Nom de replica set invalide.")
+            b.options["replicaset"] = texte("replica")
+        if v.get("tls"):
+            b.options["tls"] = "true"
+    else:
+        h = texte("hote")
+        if not h or not _RE_HOTE_SAISI.match(h):
+            raise ValueError("Hôte invalide : un nom de serveur ou une adresse IP, sans espace ni port.")
+        if m == "postgres":
+            b.hotes = [(h, port(5432))]
+            b.base = texte("nom_base") or "postgres"
+            mode = texte("sslmode")
+            b.options["sslmode"] = mode if mode in ("verify-full", "require", "prefer", "disable") else "require"
+        elif m == "oracle":
+            tcps = texte("protocole") != "tcp"
+            b.hotes = [(h, port(2484 if tcps else 1521))]
+            valeur = texte("service")
+            if not valeur or not _RE_VALEUR_TNS.match(valeur):
+                raise ValueError("Indiquez le nom de service ou le SID Oracle (lettres, chiffres, . _ $ # -).")
+            if texte("genre_svc") == "sid":
+                b.sid = valeur
+            else:
+                b.base = valeur
+            if texte("schema"):
+                try:
+                    nom_schema_oracle(texte("schema"))
+                except ErreurOutil as e:
+                    raise ValueError(str(e))
+            if tcps:
+                b.options["protocol"] = "tcps"
+        elif m == "mssql":
+            inst = texte("instance")
+            if inst and not _RE_NOM_SAISI.match(inst):
+                raise ValueError("Nom d'instance invalide.")
+            b.hotes = [(h, port(0 if inst else 1433))]
+            if inst:
+                b.options["instance"] = inst
+            b.base = texte("nom_base")
+            if v.get("tls"):
+                b.options["encrypt"] = "true"
+    ca = str(v.get("ca_contenu") or "")
+    if ca and m != "mssql":                              # joint à cette connexion, en mémoire, jamais rangé
+        nom = os.path.basename(str(v.get("ca_nom") or "le fichier joint"))[:200]
+        brut = _decoder_fichier(ca, nom)                 # ValueError : message dans la fenêtre
+        b.ca_pem = certificats_depuis_octets(brut, nom)
+        b.ca_source = "fichier joint à cette connexion (%s)" % nom
+    b.nom = "%s (manuelle)" % (b.hote_principal() or b.url_es)
+    b.vault = None
+    return b
 
 
-class DialogueParametres(QDialog):
-    def __init__(self, config, parent=None):
-        QDialog.__init__(self, parent)
-        self.config = config
-        self.setWindowTitle("%s - paramètres" % APP_NAME)
-        self.setMinimumWidth(620)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 14)
-        lay.addWidget(etiquette("Analyse de Vault", "section"))
-        f1 = QFormLayout()
-        self.kv = QCheckBox("Lire les secrets KV pour y trouver des bases (sinon : moteurs « database » seulement)")
-        self.kv.setChecked(bool(config.get("lireKv")))
-        f1.addRow("", self.kv)
-        self.max_kv = QSpinBox()
-        self.max_kv.setRange(10, 20000)
-        self.max_kv.setValue(int(config.get("maxSecretsKv") or 300))
-        self.max_kv.setSuffix(" secrets par namespace")
-        f1.addRow("Au plus", self.max_kv)
-        self.filtre_kv = QLineEdit(config.get("filtreKv") or "")
-        self.filtre_kv.setPlaceholderText("facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)")
-        f1.addRow("Ne lire que", self.filtre_kv)
-        lay.addLayout(f1)
-        lay.addWidget(etiquette("Bases de données", "section"))
-        f2 = QFormLayout()
-        self.limite = QSpinBox()
-        self.limite.setRange(10, 200000)
-        self.limite.setValue(int(config.get("limiteLignes") or 1000))
-        self.limite.setSuffix(" lignes / documents")
-        f2.addRow("Résultats affichés", self.limite)
-        ligne_ca = QHBoxLayout()
-        self.ca_bases = QLineEdit(chemin_court(config.get("certificatBases") or ""))
-        self.ca_bases.setPlaceholderText("certificat d'autorité commun à toutes les bases (PEM, IBM Cloud Databases)")
-        self.ca_bases.setClearButtonEnabled(True)
-        ligne_ca.addWidget(self.ca_bases, 1)
-        b_ca = bouton("Parcourir…")
-        b_ca.clicked.connect(self._choisir_ca_bases)
-        ligne_ca.addWidget(b_ca)
-        f2.addRow("Certificat des bases", ligne_ca)
-        defaut = chemin_certificat_commun()
-        self.ca_info = etiquette("Sert à vérifier le certificat de toutes les bases, en plus du trousseau du Mac. "
-                                 "Un certificat propre à une base se choisit toujours dans sa fiche."
-                                 + (" Champ vide : %s, à côté du script, est utilisé." % FICHIER_CERTIFICAT_COMMUN
-                                    if os.path.lexists(defaut) else ""), "discret")
-        self.ca_info.setWordWrap(True)
-        f2.addRow("", self.ca_info)
-        self.tls = QCheckBox("Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)")
-        self.tls.setChecked(bool(config.get("verifierTlsBases")))
-        f2.addRow("", self.tls)
-        self.revoquer = QCheckBox("Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet")
-        self.revoquer.setChecked(bool(config.get("revoquerBaux")))
-        f2.addRow("", self.revoquer)
-        self.sys = QCheckBox("Masquer les index système d'Elasticsearch (« .kibana », « .security »…)")
-        self.sys.setChecked(bool(config.get("masquerIndexSysteme")))
-        f2.addRow("", self.sys)
-        self.sep = QComboBox()
-        for lib, val in (("Point-virgule ( ; )", ";"), ("Virgule ( , )", ","), ("Tabulation", "tab")):
-            self.sep.addItem(lib, val)
-        self.sep.setCurrentIndex(max(0, self.sep.findData(config.get("separateur") or ";")))
-        f2.addRow("Séparateur CSV", self.sep)
-        lay.addLayout(f2)
-        lay.addWidget(etiquette("Pilotes", "section"))
-        t = QTreeWidget()
-        t.setRootIsDecorated(False)
-        t.setHeaderLabels(["Moteur", "Pilote", "Version", "État"])
-        t.setColumnWidth(0, 120)
-        t.setColumnWidth(1, 160)
-        t.setColumnWidth(2, 90)
-        manquants = False
-        for m in MOTEURS:
-            info = PILOTES.get(m) or {"nom": PAQUETS_PIP.get(m, "?"), "version": "", "erreur": "non chargé"}
-            present = bool(info.get("module"))
-            manquants = manquants or not present
-            it = QTreeWidgetItem([NOMS_MOTEURS[m], info.get("nom", ""), info.get("version", ""),
-                                  "présent" if present else "absent"])
-            it.setIcon(0, icone_moteur(m, 16))
-            it.setForeground(3, QBrush(QColor(C["ok"] if present else C["err"])))
-            if not present:
-                it.setToolTip(3, info.get("erreur", ""))
-            t.addTopLevelItem(it)
-        t.setMaximumHeight(150)
-        lay.addWidget(t)
-        h = QHBoxLayout()
-        cmd = etiquette(COMMANDE_PIP, "valeur", selectionnable=True)
-        cmd.setFont(police_mono())
-        h.addWidget(cmd, 1)
-        b = bouton("Copier")
-        b.clicked.connect(lambda: copier_texte(COMMANDE_PIP))
-        h.addWidget(b)
-        lay.addLayout(h)
-        if manquants:
-            lay.addWidget(etiquette("Installez les pilotes manquants avec cette commande (sans droits administrateur), "
-                                    "puis relancez l'outil.", "discret"))
-        bas = QHBoxLayout()
-        bas.addStretch(1)
-        annuler = bouton("Annuler")
-        annuler.clicked.connect(self.reject)
-        bas.addWidget(annuler)
-        ok = bouton("Enregistrer", accent=True)
-        ok.clicked.connect(self._enregistrer)
-        bas.addWidget(ok)
-        lay.addSpacing(8)
-        lay.addLayout(bas)
-
-    def _choisir_ca_bases(self):
-        depart = os.path.dirname(os.path.expanduser(self.ca_bases.text().strip())) or os.path.expanduser("~")
-        chemin, _f = QFileDialog.getOpenFileName(self, "Certificat d'autorité des bases", depart,
-                                                 "Certificats (*.pem *.crt *.cer *.der *.txt *.b64);;Tous (*)")
-        if chemin:
-            self.ca_bases.setText(chemin_court(chemin))
-
-    def _enregistrer(self):
-        ca = os.path.expanduser(self.ca_bases.text().strip())
-        if ca:
+def ouvrir_connexion(S, vault, base, compte, identifiants, reglages, schema, origine, base_courante):
+    """Lit le compte dans Vault (ou prend celui tapé), ouvre la connexion et l'inscrit au journal.
+    (connecteur, bail, durée) ; en cas d'échec, connexion fermée et compte temporaire révoqué."""
+    identite = identite_vault(vault)            # avant de lire le compte : sans identité, rien
+    if identifiants is not None:
+        util, mdp, bail, duree = identifiants[0], identifiants[1], "", 0
+    else:
+        util, mdp, bail, duree = obtenir_identifiants(vault, compte)
+    c = connecteur_pour(base, util, mdp, reglages, S.net)
+    c.audit = {"namespace": compte.ns or base.ns, "vault": getattr(vault, "hote", ""), "poste": S.poste,
+               "compte": "" if compte.origine in ("saisi", "manuelle") else compte.nom, "origine": compte.origine}
+    c.identite_audit = identite
+    if schema:
+        c.schema_demande = schema
+    elif origine is not None:
+        c.schema_demande = origine.conn.schema_demande
+    if base_courante:
+        c.base_courante = base_courante
+    try:
+        c.ouvrir()
+        c.journal("connexion", version=c.version,    # journal impossible à écrire : pas d'onglet
+                  **({"schema": c.schema} if getattr(c, "schema", "") else {}))
+    except Exception:
+        try:
+            c.fermer()
+        except Exception:
+            pass
+        if bail:
             try:
-                n = lire_certificats_fichier(ca).count("BEGIN CERTIFICATE")
-            except ValueError as e:
-                boite_avertir(self, APP_NAME, "Certificat des bases : %s" % e)
-                return
-            if not n:
-                boite_avertir(self, APP_NAME, "Certificat des bases : aucun certificat dans %s." % chemin_court(ca))
-                return
-        self.config.set("certificatBases", ca)
-        filtre = self.filtre_kv.text().strip()
+                vault.revoquer(bail, compte.ns)
+            except Exception:
+                pass
+        raise
+    return c, bail, duree
+
+
+def connecter(S, p):
+    """p : base, compte, identifiants, schema, origine (Onglet), base_courante, confirmations.
+    Renvoie {onglet}, {question, drapeau} (confirmation à demander), {refus, reprise, question}, {info} ou {erreur}."""
+    E = S
+    base, compte, confirmations = p["base"], p["compte"], p.get("confirmations") or []
+    if base.moteur == "inconnu":
+        return {"info": "%s : moteur non pris en charge par l'outil." % base.libelle_moteur}
+    vault = vault_de(S, base)
+    if vault is None:
+        raise ErreurOutil("Pas de connexion à Vault.")
+    if not vault.demo and pilote(base.moteur) is None:
+        return {"erreur": message_pilote_absent(base.moteur)}
+    if not compte.connectable():
+        return {"info": "Le mot de passe de %s n'est pas lisible : choisissez un autre compte." % compte.libelle()}
+    reglages = dict(E.config.data)
+    if base.moteur == "elastic" and base.url_es.startswith("http://"):
+        if "http" not in confirmations:
+            return {"question": "%s est en http : le mot de passe circulera en clair. Continuer ?" % base.url_es,
+                    "drapeau": "http", "defaut": "non"}
+        reglages["_http_ok"] = True
+    identifiants, origine = p.get("identifiants"), p.get("origine")
+    if identifiants is None and origine is not None:
+        identifiants = (origine.conn.utilisateur, origine.conn._mdp)
+    elif identifiants is None and compte.origine == "dynamique" and "dynamique" not in confirmations:
+        return {"question": "Vault va créer un compte temporaire sur %s (rôle %s%s).\n%s\n\nContinuer ?"
+                % (base.nom, compte.nom, ", " + compte.details if compte.details else "",
+                   "Il sera révoqué à la fermeture de l'onglet." if E.config.get("revoquerBaux")
+                   else "Il expirera à la fin de sa durée de vie."), "drapeau": "dynamique", "defaut": "oui"}
+    try:
+        c, bail, duree = ouvrir_connexion(S, vault, base, compte, identifiants, reglages, p.get("schema") or "",
+                                          origine, p.get("base_courante"))
+    except RefusReseau as e:
+        cle = secrets.token_urlsafe(16)
+        with E.verrou:
+            E.reprises = {k: r for k, r in E.reprises.items() if r["quand"] > time.time() - 600}
+            E.reprises[cle] = dict(p, refus=list(e.refus), quand=time.time())
+        return {"reprise": cle, "refus": ["%s:%s" % r for r in e.refus],
+                "question": "Le serveur renvoie vers d'autres hôtes que %s (cluster, Oracle RAC…) :\n%s\n\n"
+                            "Les autoriser pour cette session ?" % (
+                                "celui saisi" if base.source == "manuel" else "ceux de l'inventaire",
+                                "\n".join("  %s:%s" % r for r in e.refus))}
+    except Exception as e:
+        if isinstance(e, HttpError) and e.status == 403:
+            return {"erreur": "Vault refuse de donner les identifiants de %s :\n%s"
+                              % (compte.libelle() or compte.nom, message_erreur(e))}
+        texte = message_erreur(e)
+        return {"erreur": "Connexion impossible à %s avec %s :\n\n%s%s%s" % (
+            base.nom, compte.libelle() or compte.nom, texte, aide_tls(base, texte, E.config.data),
+            aide_connexion(base, texte))}
+    with E.verrou:
+        E.compteur += 1
+        o = Onglet(E.compteur, base, compte, c, bail, duree)
+        E.onglets[o.id] = o
+    return {"onglet": o.etat(), "statut": "Connecté à %s (%s)" % (base.nom, c.version)}
+
+
+def fermer_onglet_serveur(S, o, synchrone=False):
+    """Ferme la connexion ; révoque le compte temporaire éventuel (bail Vault)."""
+    conn, bail, ns = o.conn, o.bail, o.bail_ns
+    vault, revoquer = vault_de(S, o.base), bool(S.config.get("revoquerBaux"))
+
+    def travail():
+        ecriture, en_cours = conn.ecriture, conn.en_transaction
+        conn.fermer()
+        conn._mdp = ""                              # mot de passe oublié dès la fermeture
+        if ecriture and en_cours:
+            conn.journal("fermeture", sans_echec=True, transaction_annulee=True)
+        else:
+            conn.journal("fermeture", sans_echec=True)
+        if bail and revoquer and vault is not None:
+            try:
+                vault.revoquer(bail, ns)
+            except Exception:
+                pass
+    if synchrone:
+        try:
+            travail()
+        except Exception:
+            pass
+    else:
+        threading.Thread(target=travail).start()   # pas « daemon » : la révocation va au bout avant l'arrêt
+
+
+def fermer_tous_onglets(S):
+    with S.verrou:
+        onglets = list(S.onglets.values())
+        S.onglets.clear()
+    for o in onglets:
+        fermer_onglet_serveur(S, o, synchrone=True)
+
+
+# ----------------------------------------------------------------------
+# Protection du serveur web local
+# ----------------------------------------------------------------------
+
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
+
+
+def _egal(a, b):
+    return hmac.compare_digest(str(a or "").encode("utf-8"), str(b or "").encode("utf-8"))
+
+
+def nom_cookie():
+    return "dbaas_session_%d" % SERVEUR["port"]
+
+
+URLS_PUBLIQUES = []     # adresses déclarées au lancement (--url-publique) : un proxy nginx devant l'outil
+
+
+def analyser_url_publique(texte):
+    """« http://hote.intra:443 », « https://hote.intra/dbaas/ » -> {base, origine, hotes, https}.
+    ValueError si ce n'est pas une adresse http(s) simple (schéma obligatoire, ni compte, ni paramètres)."""
+    t = str(texte or "").strip()
+    u = urllib.parse.urlsplit(t)
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError("Adresse publique invalide (port) : %s" % t)
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment:
+        raise ValueError("Adresse publique attendue : http(s)://serveur[:port][/chemin] (schéma compris) : %s" % t)
+    hote = u.hostname.lower()
+    hote = "[%s]" % hote if ":" in hote else hote
+    defaut = 443 if u.scheme == "https" else 80
+    port = port or defaut
+    origine = "%s://%s%s" % (u.scheme, hote, "" if port == defaut else ":%d" % port)
+    return {"base": origine + (u.path.rstrip("/") + "/"), "origine": origine,
+            "hotes": {hote, "%s:%d" % (hote, port)}, "https": u.scheme == "https"}
+
+
+def hotes_autorises():
+    hotes = {"127.0.0.1:%d" % SERVEUR["port"], "localhost:%d" % SERVEUR["port"]}
+    for u in URLS_PUBLIQUES:
+        hotes |= u["hotes"]
+    return hotes
+
+
+def hote_autorise():
+    """En-tête Host attendu (contre le « DNS rebinding ») : 127.0.0.1 ou localhost sur notre port, ou une adresse
+    déclarée par --url-publique (nginx peut transmettre l'une ou l'autre)."""
+    return (request.host or "").lower() in hotes_autorises()
+
+
+def origine_autorisee():
+    o = request.headers.get("Origin")
+    autorisees = {"http://127.0.0.1:%d" % SERVEUR["port"], "http://localhost:%d" % SERVEUR["port"]}
+    autorisees |= {u["origine"] for u in URLS_PUBLIQUES}
+    return not o or o.lower() in autorisees
+
+
+def requete_https():
+    """La page est-elle servie en https par le proxy ? (cookie « Secure »)"""
+    if (request.headers.get("X-Forwarded-Proto") or "").lower() == "https":
+        return True
+    hote = (request.host or "").lower()
+    return any(u["https"] and hote in u["hotes"] for u in URLS_PUBLIQUES)
+
+
+def session_courante():
+    """Session du navigateur (cookie), ou None si elle n'existe pas ou plus."""
+    cle = request.cookies.get(nom_cookie()) or ""
+    with VERROU_SESSIONS:
+        return SESSIONS.get(cle) if cle else None
+
+
+def poste_client():
+    """Adresse IP du navigateur : X-Real-IP posé par nginx, sinon l'adresse de la connexion (127.0.0.1 en local)."""
+    return (request.headers.get("X-Real-IP") or request.remote_addr or "")[:64]
+
+
+def reponse_json(donnees, statut=200):
+    return Response(json.dumps(donnees, ensure_ascii=False, default=str), status=statut,
+                    mimetype="application/json")
+
+
+def page_simple(texte, statut):
+    return Response("<!DOCTYPE html><html lang=\"fr\"><meta charset=\"utf-8\"><title>%s</title><p>%s</p></html>"
+                    % (APP_NAME, html.escape(texte)), status=statut, mimetype="text/html")
+
+
+@app.after_request
+def entetes_securite(rep):
+    rep.headers["Content-Security-Policy"] = (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    rep.headers["X-Frame-Options"] = "DENY"
+    rep.headers["X-Content-Type-Options"] = "nosniff"
+    rep.headers["Referrer-Policy"] = "no-referrer"
+    rep.headers["Cache-Control"] = "no-store"
+    rep.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    rep.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    return rep
+
+
+def api(chemin, methodes=("GET",)):
+    """Route d'API : session du navigateur (cookie), jeton anti-CSRF de la session (en-tête X-CSRF), Host et Origin
+    contrôlés. La route reçoit la session en premier paramètre. Les erreurs connues reviennent en {erreur: message}
+    (texte brut, affiché tel quel par la page)."""
+    def deco(fonction):
+        def vue(**kw):
+            if not hote_autorise() or not origine_autorisee():
+                return reponse_json({"erreur": "Accès refusé (adresse non autorisée)."}, 403)
+            S = session_courante()
+            if S is None:
+                return reponse_json({"erreur": "Session expirée ou fermée : la page va se recharger.",
+                                     "expiree": True}, 403)
+            if not _egal(request.headers.get("X-CSRF"), S.csrf):
+                return reponse_json({"erreur": "Accès refusé."}, 403)
+            if request.method == "POST" and not request.is_json:
+                return reponse_json({"erreur": "Requête refusée."}, 415)
+            S.vu = time.time()
+            S.poste = poste_client()
+            try:
+                rep = fonction(S, **kw)
+            except (ErreurOutil, HttpError) as e:
+                rep = {"erreur": message_erreur(e)}
+            except Exception as e:
+                traceback.print_exc()
+                rep = {"erreur": message_erreur(e)}
+            return reponse_json(rep)
+        app.add_url_rule(chemin, "api_" + fonction.__name__, vue, methods=list(methodes))
+        return fonction
+    return deco
+
+
+def corps():
+    d = request.get_json(silent=True)
+    return d if isinstance(d, dict) else {}
+
+
+def confirmations():
+    return [str(x) for x in (corps().get("confirmations") or []) if isinstance(x, str)][:10]
+
+
+# ----------------------------------------------------------------------
+# Pages
+# ----------------------------------------------------------------------
+
+@app.route("/")
+def r_page():
+    """Page de l'outil. Un navigateur sans session en reçoit une, vide : sans jeton Vault valide, elle ne permet
+    rien. Pas de clé d'accès : chaque session est indépendante et se protège par le jeton Vault de son utilisateur."""
+    if not hote_autorise():
+        return Response("Hôte refusé.", status=403, mimetype="text/plain")
+    if request.args.get("cle") is not None:        # ancienne adresse à clé (versions 2.0 à 2.3)
+        return redirect("./", 303)
+    S = session_courante()
+    nouvelle = S is None
+    if nouvelle:
+        with VERROU_SESSIONS:
+            if len(SESSIONS) >= MAX_SESSIONS:       # d'abord les sessions jamais connectées à Vault, les plus anciennes
+                for vieille in sorted((x for x in SESSIONS.values() if x.vault is None), key=lambda x: x.vu)[:50]:
+                    SESSIONS.pop(vieille.id, None)
+            if len(SESSIONS) >= MAX_SESSIONS:
+                return page_simple("Trop de sessions ouvertes sur ce serveur : réessayez dans quelques minutes.", 503)
+            S = nouvelle_session()
+            SESSIONS[S.id] = S
+    S.vu = time.time()
+    page = (PAGE_HTML.replace("@CSRF@", html.escape(S.csrf, quote=True))
+            .replace("@VERSION@", html.escape(VERSION, quote=True))
+            .replace("@ICONE@", '<link rel="icon" href="icone.png">' if fichier_icone("dbaas") else ""))
+    rep = Response(page, mimetype="text/html")
+    if nouvelle:
+        rep.set_cookie(nom_cookie(), S.id, httponly=True, samesite="Strict", path="/", secure=requete_https())
+    return rep
+
+
+@app.route("/app.js")
+def r_script():
+    if not hote_autorise():
+        return Response("", status=403)
+    return Response(SCRIPT_JS, mimetype="text/javascript")
+
+
+@app.route("/" + FICHIER_CSS)
+def r_css():
+    if not hote_autorise():
+        return Response("", status=403)
+    try:
+        with open(chemin_css(), "r", encoding="utf-8") as f:
+            texte = f.read()
+    except OSError:
+        texte = "/* %s introuvable à côté du script */" % FICHIER_CSS
+    return Response(texte, mimetype="text/css")
+
+
+@app.route("/favicon.ico")
+def r_favicon():
+    return Response("", status=204)
+
+
+@app.route("/icone.png")
+def r_icone():
+    chemin = fichier_icone("dbaas")
+    if not hote_autorise() or not chemin:
+        return Response("", status=404)
+    with open(chemin, "rb") as f:
+        return Response(f.read(), mimetype="image/png")
+
+
+# ----------------------------------------------------------------------
+# API : état, Vault, inventaire
+# ----------------------------------------------------------------------
+
+@api("/api/etat")
+def r_etat(S):
+    E = S
+    with E.verrou:
+        d = {"connecte": E.vault is not None,
+             "app": {"nom": APP_NAME, "version": VERSION, "date": VERSION_DATE},
+             "icone": bool(fichier_icone("dbaas")), "adresses": E.config.adresses(),
+             "proxy_auto": re.sub(r"//[^@/]*@", "//", _PROXY_AUTO["url"]) if _PROXY_AUTO["url"] else "",
+             "config": config_client(S), "journal": FICHIER_JOURNAL, "partage": SERVEUR["partage"],
+             "expiration": int(SERVEUR["expiration"] // 60)}
+        if E.vault is not None:
+            d["vault"] = {"hote": E.vault.hote, "base": E.vault.base, "ns_depart": E.vault.ns_depart}
+            d["entete"] = entete_vault(S)
+            d["autres_vaults"] = list(E.autres_vaults)
+            d["onglets"] = [o.etat() for o in sorted(E.onglets.values(), key=lambda o: o.id)]
+    return d
+
+
+def _verifier_jeton(vault, refus403):
+    try:
+        info = vault.jeton()
+    except HttpError as e:
+        if e.status == 403:
+            raise ErreurOutil((refus403 + "\n" + (e.detail or "")).strip())
+        raise
+    vault.info_jeton = info
+    version_vault(vault)            # lue une fois (sys/seal-status) : format des liens « Ouvrir dans Vault »
+
+
+@api("/api/vault/connexion", ("POST",))
+def r_vault_connexion(S):
+    E, d = S, corps()
+    url = normaliser_url_vault(str(d.get("url") or ""))
+    ns = norm_ns(str(d.get("ns") or ""))
+    jeton = str(d.get("jeton") or "").strip()
+    if not url:
+        return {"erreur": "Indiquez l'adresse de Vault.", "champ": "url"}
+    if not ns:
+        return {"erreur": "Indiquez le namespace à analyser (obligatoire) : l'outil ne liste jamais les namespaces "
+                          "de Vault.", "champ": "ns"}
+    if not jeton:
+        return {"erreur": "Indiquez un jeton.", "champ": "jeton"}
+    if url.startswith("http://") and "http" not in confirmations():
+        return {"question": "L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur le "
+                            "réseau. Continuer ?", "drapeau": "http", "defaut": "non"}
+    if not SERVEUR["partage"]:                  # serveur partagé : certificat d'entreprise et proxy dans config.json
+        ca = str(d.get("ca") or "").strip()
+        if ca and not fichier_ordinaire(ca):
+            return {"erreur": "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s" % ca,
+                    "champ": "ca", "avance": True}
+        mode = str(d.get("proxy_mode") or "auto")
+        E.config.set("caFile", os.path.abspath(os.path.expanduser(ca)) if ca else "")
+        E.config.set("proxyMode", mode if mode in ("auto", "aucun", "manuel") else "auto")
+        E.config.set("proxy", str(d.get("proxy") or "").strip())
+    vault = VaultApi(url, jeton, ns, E.net)
+    _verifier_jeton(vault, "Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect.")
+    with E.verrou:
+        E.vault = vault
+    E.config.retenir_adresse(url)
+    enregistrer_config(S)
+    analyser(S)
+    return {"ok": True}
+
+
+@api("/api/vault/oublier", ("POST",))
+def r_vault_oublier(S):
+    url = normaliser_url_vault(str(corps().get("url") or ""))
+    if S.config.adresse(url):
+        S.config.oublier_adresse(url)
+        enregistrer_config(S)
+    return {"adresses": S.config.adresses()}
+
+
+def _vault_requis(S):
+    if S.vault is None:
+        raise ErreurOutil("Pas de connexion à Vault : rechargez la page.")
+
+
+@api("/api/analyser", ("POST",))
+def r_analyser(S):
+    _vault_requis(S)
+    analyser(S)
+    return {"ok": True}
+
+
+@api("/api/inventaire")
+def r_inventaire(S):
+    _vault_requis(S)
+    try:
+        depuis = int(request.args.get("depuis", "-1"))
+    except ValueError:
+        depuis = -1
+    with S.verrou:
+        if depuis == S.version_inv:
+            return {"inchange": True, "version": depuis}
+        return inventaire_json(S)
+
+
+@api("/api/namespaces", ("POST",))
+def r_namespaces(S):
+    """Namespace à ajouter : du Vault de la connexion, ou d'un autre Vault (jeton en mémoire seulement)."""
+    _vault_requis(S)
+    E, d = S, corps()
+    brut = str(d.get("vault") or "")
+    adresse = ACTUEL if brut == ACTUEL else normaliser_url_vault(brut)
+    if adresse and adresse == E.vault.base:
+        adresse = ACTUEL
+    nom = norm_ns(str(d.get("ns") or ""))
+    if not adresse:
+        return {"erreur": "Indiquez l'adresse du Vault.", "champ": "vault"}
+    if not nom:
+        return {"erreur": "Indiquez le namespace à ajouter (chemin complet).", "champ": "ns"}
+    if adresse == ACTUEL:
+        vault = E.vault
+    elif adresse in E.autres_vaults:
+        vault = E.autres_vaults[adresse]["vault"]
+    else:
+        jeton = str(d.get("jeton") or "").strip()
+        if not jeton:
+            return {"erreur": "Indiquez le jeton de ce Vault.", "champ": "jeton"}
+        if adresse.startswith("http://") and "http" not in confirmations():
+            return {"question": "L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur "
+                                "le réseau. Continuer ?", "drapeau": "http", "defaut": "non"}
+        vault = VaultApi(adresse, jeton, nom, E.net)
+        _verifier_jeton(vault, "Jeton refusé par ce Vault (403) : jeton invalide ou expiré, ou namespace incorrect.")
+        E.config.retenir_adresse(adresse, en_tete=False)
+        enregistrer_config(S)
+    with E.verrou:
+        principal = vault is E.vault
+        url = getattr(vault, "base", "")
+        vid = "" if principal else url
+        if not principal:
+            autre = E.autres_vaults.setdefault(url, {"vault": vault, "namespaces": []})
+            autre["vault"] = vault
+        elif nom not in E.ns_ajoutes:
+            E.ns_ajoutes.append(nom)
+        gen = E.generation
+        nouveaux = [n for n in [nom] if (vid, n) not in E.resultats and (vid, n) not in E.en_attente
+                    and (vault, vid, n) not in E.file]
+        if not principal:
+            E.autres_vaults[url]["namespaces"] += [n for n in nouveaux if n not in E.autres_vaults[url]["namespaces"]]
+        if not nouveaux:
+            return {"statut": "Namespace déjà dans l'inventaire.", "entete": entete_vault(S)}
+        _preparer(S, nouveaux, vid)
+        E.file += [(vault, vid, n) for n in nouveaux]
+        E.total += len(nouveaux)
+        E.version_inv += 1
+    _lancer_travailleurs(S, gen)
+    return {"ok": True, "entete": entete_vault(S)}
+
+
+@api("/api/vaults/retirer", ("POST",))
+def r_retirer_vault(S):
+    _vault_requis(S)
+    E, url = S, str(corps().get("url") or "")
+    with E.verrou:
+        if any(o.base.vault is not None and getattr(o.base.vault, "base", "") == url for o in E.onglets.values()):
+            return {"info": "Fermez d'abord les onglets ouverts sur les bases de ce Vault."}
+        E.autres_vaults.pop(url, None)
+        avant = len(E.file)
+        E.file = [t for t in E.file if t[1] != url]
+        E.total -= avant - len(E.file)
+        E.faits += len([k for k in E.en_attente if k[0] == url])   # analyses en cours : leur résultat sera ignoré
+        E.ordre = [k for k in E.ordre if k[0] != url]
+        E.resultats = {k: r for k, r in E.resultats.items() if k[0] != url}
+        E.en_attente = set(k for k in E.en_attente if k[0] != url)
+        E.version_inv += 1
+    return {"ok": True, "entete": entete_vault(S)}
+
+
+def base_ou_erreur(S, bid):
+    try:
+        b = S.bases.get(int(bid))
+    except (TypeError, ValueError):
+        b = None
+    if b is None:
+        raise ErreurOutil("Base introuvable dans l'inventaire : relancez l'analyse (F5).")
+    return b
+
+
+@api("/api/bases/<int:bid>")
+def r_base(S, bid):
+    return fiche_json(S, base_ou_erreur(S, bid))
+
+
+@api("/api/bases/<int:bid>/certificat", ("POST",))
+def r_base_certificat(S, bid):
+    """Dépôt du certificat d'autorité d'une base : rangé dans cert/<namespace>/<base>.pem (certificats publics
+    seulement, en PEM), rechargé à chaque connexion. Aucune route ne sert ce dossier."""
+    base = base_ou_erreur(S, bid)
+    d = corps()
+    nom = os.path.basename(str(d.get("nom") or "fichier"))[:200]
+    chemin, affiche = certificat_de_la_base(base)
+    if not chemin:
+        return {"erreur": "Une connexion manuelle ne range pas de certificat : joignez-le dans sa fenêtre."}
+    try:
+        pems = certificats_depuis_octets(_decoder_fichier(d.get("contenu"), nom), nom)
+    except ValueError as e:
+        return {"erreur": str(e)}
+    remplace = os.path.lexists(chemin)
+    ranger_certificat(chemin, pems)
+    return {"statut": "%d certificat(s) rangé(s) dans %s%s ; rechargé(s) à chaque connexion à cette base."
+                      % (pems.count("BEGIN CERTIFICATE"), affiche, " (l'ancien est gardé en .bak)" if remplace else ""),
+            "fiche": fiche_json(S, base)}
+
+
+@api("/api/bases/<int:bid>/certificat/retirer", ("POST",))
+def r_base_certificat_retirer(S, bid):
+    """Le certificat déposé n'est plus utilisé : renommé en .bak (pas effacé)."""
+    base = base_ou_erreur(S, bid)
+    chemin, affiche = certificat_de_la_base(base)
+    if chemin and os.path.lexists(chemin):
+        os.replace(chemin, chemin + ".bak")
+        statut = "%s retiré : gardé en %s.bak." % (affiche, affiche)
+    else:
+        statut = "Aucun certificat déposé pour cette base."
+    return {"statut": statut, "fiche": fiche_json(S, base)}
+
+
+# ----------------------------------------------------------------------
+# API : connexions et onglets
+# ----------------------------------------------------------------------
+
+def onglet_ou_erreur(S, oid):
+    try:
+        o = S.onglets.get(int(oid))
+    except (TypeError, ValueError):
+        o = None
+    if o is None:
+        raise ErreurOutil("Cet onglet est fermé.")
+    return o
+
+
+@api("/api/connecter", ("POST",))
+def r_connecter(S):
+    _vault_requis(S)
+    d = corps()
+    p = {"confirmations": confirmations(), "identifiants": None, "schema": "", "origine": None, "base_courante": None}
+    if isinstance(d.get("manuelle"), dict):
+        v = d["manuelle"]
+        try:
+            base = base_manuelle(v)
+        except ValueError as e:
+            return {"erreur_saisie": str(e)}
+        util = str(v.get("util") or "").strip()
+        if not util:
+            return {"erreur_saisie": "Indiquez l'utilisateur."}
+        p.update(base=base, compte=Compte(util, util, "manuelle", "", details="connexion manuelle"),
+                 identifiants=(util, str(v.get("mdp") or "")),
+                 schema=str(v.get("schema") or "").strip() if base.moteur == "oracle" else "")
+    elif d.get("origine") is not None:
+        origine = onglet_ou_erreur(S, d.get("origine"))
+        p.update(base=origine.base, compte=origine.compte, origine=origine,
+                 base_courante=str(d.get("base_courante") or "") or None)
+    else:
+        base = base_ou_erreur(S, d.get("base"))
+        ident = d.get("identifiants")
+        if isinstance(ident, dict):
+            util = str(ident.get("utilisateur") or "").strip()
+            if not util:
+                return {"erreur_saisie": "Indiquez l'utilisateur."}
+            schema = str(ident.get("schema") or "").strip() if base.moteur == "oracle" else ""
+            if schema:
+                try:
+                    nom_schema_oracle(schema)
+                except ErreurOutil as e:
+                    return {"erreur_saisie": str(e)}
+            p.update(base=base, compte=Compte(util, util, "saisi", base.ns, details="saisi à la main"),
+                     identifiants=(util, str(ident.get("mdp") or "")), schema=schema)
+        else:
+            try:
+                compte = base.comptes[int(d.get("compte"))]
+            except (TypeError, ValueError, IndexError):
+                raise ErreurOutil("Compte introuvable : relancez l'analyse (F5).")
+            p.update(base=base, compte=compte)
+    return connecter(S, p)
+
+
+@api("/api/reprise", ("POST",))
+def r_reprise(S):
+    """Après « Le serveur renvoie vers d'autres hôtes… » : autorise ces hôtes et relance la connexion, ou abandonne
+    (le mot de passe tapé éventuel est alors oublié)."""
+    E, d = S, corps()
+    with E.verrou:
+        p = E.reprises.pop(str(d.get("reprise") or ""), None)
+    if p is None:
+        return {"erreur": "Demande expirée : relancez la connexion."}
+    if not d.get("autoriser"):
+        return {"abandon": True}
+    for h, port in p["refus"]:
+        try:
+            resoudre_autorise(h, port)
+        except Exception as e:
+            return {"erreur": message_erreur(e)}
+    p = dict(p)
+    p.pop("refus", None)
+    p.pop("quand", None)
+    return connecter(S, p)
+
+
+@api("/api/onglets/<int:oid>")
+def r_onglet(S, oid):
+    return {"etat": onglet_ou_erreur(S, oid).etat()}
+
+
+@api("/api/onglets/<int:oid>/racines")
+def r_racines(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    return {"noeuds": [noeud_json(n, o.conn) for n in o.conn.racines()]}
+
+
+@api("/api/onglets/<int:oid>/enfants", ("POST",))
+def r_enfants(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    noeud = noeud_depuis_json(corps().get("noeud"))
+    return {"noeuds": [noeud_json(n, o.conn) for n in o.conn.enfants(noeud)]}
+
+
+@api("/api/onglets/<int:oid>/modele", ("POST",))
+def r_modele(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    d = corps()
+    genre = "count" if d.get("genre") == "count" else "select"
+    texte = o.conn.requete_pour(noeud_depuis_json(d.get("noeud")), genre)
+    return {"texte": texte, "etat": o.etat()}
+
+
+def texte_a_executer(langage, d):
+    """Sélection, sinon bloc sous le curseur ; tout l'éditeur avec « tout »."""
+    texte = str(d.get("texte") or "")
+    selection = d.get("selection")
+    tout = bool(d.get("tout"))
+    if isinstance(selection, str) and selection.strip() and not tout:
+        t = selection
+    elif tout:
+        t = texte
+    else:
+        try:
+            position = max(0, int(d.get("position") or 0))
+        except (TypeError, ValueError):
+            position = 0
+        t = bloc_es_sous_curseur(texte, position) if langage == "es" else bloc_sous_curseur(texte, position)
+    t = t.strip()
+    if t and langage != "sql" and tout and t.count("\n\n") > 0:
+        t = bloc_es_sous_curseur(t, 0) if langage == "es" else bloc_sous_curseur(t, 0)
+    return t
+
+
+def _occuper(S, o):
+    with S.verrou:
+        if o.occupe:
+            raise ErreurOutil("Une requête est déjà en cours dans cet onglet.")
+        o.occupe = True
+
+
+@api("/api/onglets/<int:oid>/executer", ("POST",))
+def r_executer(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    d = corps()
+    if isinstance(d.get("texte"), str):
+        o.editeur = d["texte"][:5000000]
+    texte = texte_a_executer(o.conn.langage, d)
+    if not texte:
+        return {"rien": True, "etat": o.etat()}
+    question = o.conn.avertissement(texte)
+    if question and "ddl" not in confirmations():
+        return {"question": question, "drapeau": "ddl", "defaut": "non"}
+    _occuper(S, o)
+    if texte not in o.historique[-1:]:
+        o.historique.append(texte)
+        del o.historique[:-MAX_HISTORIQUE]
+    t0 = time.time()
+    try:
+        resultats = o.conn.executer(texte, int(S.config.get("limiteLignes") or 1000))
+        rep = {"resultats": [resultat_json(r) for r in resultats]}
+    except Exception as e:
+        if not isinstance(e, (HttpError, ErreurOutil)):
+            traceback.print_exc()
+        rep = {"erreur": message_erreur(e)}
+    o.occupe = False
+    rep.update(duree=time.time() - t0, etat=o.etat())
+    return rep
+
+
+@api("/api/onglets/<int:oid>/interrompre", ("POST",))
+def r_interrompre(S, oid):
+    onglet_ou_erreur(S, oid).conn.interrompre()
+    return {"ok": True}
+
+
+@api("/api/onglets/<int:oid>/editeur", ("POST",))
+def r_editeur(S, oid):
+    texte = corps().get("texte")
+    if isinstance(texte, str):
+        onglet_ou_erreur(S, oid).editeur = texte[:5000000]
+    return {"ok": True}
+
+
+@api("/api/onglets/<int:oid>/ecriture", ("POST",))
+def r_ecriture(S, oid):
+    """Déverrouille (journal d'abord) ou reverrouille l'écriture de cet onglet."""
+    o = onglet_ou_erreur(S, oid)
+    oui = bool(corps().get("oui"))
+    _occuper(S, o)
+    erreur = ""
+    try:
+        o.conn.changer_ecriture(oui, vault_de(S, o.base))
+    except Exception as e:
+        erreur = message_erreur(e)
+    o.occupe = False
+    return {"erreur": erreur, "etat": o.etat()} if erreur else {"etat": o.etat()}
+
+
+@api("/api/onglets/<int:oid>/commit", ("POST",))
+def r_commit(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    o.conn.valider()
+    return {"etat": o.etat()}
+
+
+@api("/api/onglets/<int:oid>/rollback", ("POST",))
+def r_rollback(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    o.conn.annuler_transaction()
+    return {"etat": o.etat()}
+
+
+@api("/api/onglets/<int:oid>/fermer", ("POST",))
+def r_fermer(S, oid):
+    o = onglet_ou_erreur(S, oid)
+    if o.conn.en_transaction:
+        return {"transaction": True, "etat": o.etat()}
+    with S.verrou:
+        S.onglets.pop(o.id, None)
+    fermer_onglet_serveur(S, o)
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------
+# API : paramètres, aide, déconnexion, arrêt
+# ----------------------------------------------------------------------
+
+def _entier(valeur, mini, maxi, defaut):
+    try:
+        return max(mini, min(maxi, int(valeur)))
+    except (TypeError, ValueError):
+        return defaut
+
+
+@api("/api/parametres", ("GET", "POST"))
+def r_parametres(S):
+    c = S.config
+    if request.method == "POST":
+        d = corps()
+        filtre = str(d.get("filtreKv") or "").strip()
         if filtre:
             try:
                 re.compile(filtre)
             except re.error as e:
-                boite_avertir(self, APP_NAME, "Expression régulière invalide : %s" % e)
+                return {"erreur": "Expression régulière invalide : %s" % e}
+        avant = (c.get("lireKv"), c.get("maxSecretsKv"), c.get("filtreKv"))
+        c.set("lireKv", bool(d.get("lireKv")))
+        c.set("maxSecretsKv", _entier(d.get("maxSecretsKv"), 10, 20000, 300))
+        c.set("filtreKv", filtre)
+        c.set("limiteLignes", _entier(d.get("limiteLignes"), 10, 200000, 1000))
+        c.set("verifierTlsBases", bool(d.get("verifierTlsBases")))
+        c.set("revoquerBaux", bool(d.get("revoquerBaux")))
+        c.set("masquerIndexSysteme", bool(d.get("masquerIndexSysteme")))
+        sep = str(d.get("separateur") or ";")
+        c.set("separateur", sep if sep in (";", ",", "tab") else ";")
+        enregistrer_config(S)
+        apres = (c.get("lireKv"), c.get("maxSecretsKv"), c.get("filtreKv"))
+        return {"ok": True, "relancer": avant != apres and S.vault is not None, "config": config_client(S)}
+    pilotes = []
+    for m in MOTEURS:
+        info = PILOTES.get(m) or {"nom": PAQUETS_PIP.get(m, "?"), "version": "", "erreur": "non chargé"}
+        pilotes.append({"moteur": m, "libelle": NOMS_MOTEURS[m], "nom": info.get("nom", ""),
+                        "version": info.get("version", ""), "present": bool(info.get("module")),
+                        "erreur": info.get("erreur", "")})
+    return {"lireKv": bool(c.get("lireKv")), "maxSecretsKv": int(c.get("maxSecretsKv") or 300),
+            "filtreKv": c.get("filtreKv") or "", "limiteLignes": int(c.get("limiteLignes") or 1000),
+            "certificat_commun": "%s/%s : %s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN, etat_certificat_commun()),
+            "ca_info": "Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le "
+                       "fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose "
+                       "dans sa fiche." % chemin_court(chemin_certificat_commun()),
+            "verifierTlsBases": bool(c.get("verifierTlsBases")), "revoquerBaux": bool(c.get("revoquerBaux")),
+            "masquerIndexSysteme": bool(c.get("masquerIndexSysteme")), "separateur": c.get("separateur") or ";",
+            "pilotes": pilotes, "commande_pip": COMMANDE_PIP, "partage": SERVEUR["partage"]}
+
+
+TEXTE_SYNTAXE = (
+    "SQL (PostgreSQL, Oracle, SQL Server)\n"
+    "  ⌘Entrée / Ctrl+Entrée exécute la sélection, sinon le bloc sous le curseur (lignes séparées par une\n"
+    "  ligne vide) ; avec Maj, exécute tout l'éditeur (instructions séparées par « ; », « GO »).\n"
+    "  Lecture seule : seules les requêtes SELECT / WITH / SHOW / EXPLAIN / VALUES passent, la\n"
+    "  session est en lecture seule quand la base le permet, et chaque requête finit par un ROLLBACK.\n\n"
+    "MongoDB (façon mongosh)\n"
+    "  show dbs · show collections · use crm\n"
+    "  db.getCollection(\"clients\").find({ville: \"Lyon\", ca: {$gt: 1000}}, {nom: 1}).sort({nom: 1}).limit(20)\n"
+    "  db.clients.aggregate([{$match: {actif: true}}, {$group: {_id: \"$ville\", n: {$sum: 1}}}])\n"
+    "  db.clients.countDocuments({}) · db.clients.distinct(\"ville\") · db.runCommand({ping: 1})\n"
+    "  Valeurs : ObjectId(\"…\"), ISODate(\"2026-01-01\"), /regex/i, clés sans guillemets.\n\n"
+    "Elasticsearch (façon Kibana Dev Tools)\n"
+    "  GET index/_search\n  {\"query\": {\"match\": {\"message\": \"erreur\"}}, \"size\": 20}\n\n"
+    "  GET _cat/indices · GET _cluster/health · POST _sql {\"query\": \"SELECT …\"}\n"
+    "  Lecture seule : GET, et POST vers _search, _count, _msearch, _sql, _mget…\n\n"
+    "Raccourcis : F5 analyse Vault · ⌘F / Ctrl+F recherche dans l'inventaire · Alt+W ferme l'onglet.")
+
+
+@api("/api/aide")
+def r_aide(S):
+    pilotes = "\n".join("%s : %s %s" % (NOMS_MOTEURS[m], (PILOTES.get(m) or {}).get("nom", "?"),
+                                        (PILOTES.get(m) or {}).get("version", "") if (PILOTES.get(m) or {}).get("module")
+                                        else "(absent)") for m in MOTEURS)
+    return {"a_propos": "%s\n\nPilotes :\n%s\n\nInventaire des bases rangées dans Vault, connexion et requêtes.\n"
+                        "Jeton et mots de passe en mémoire seulement ; lecture seule par défaut.\n"
+                        "Serveur local : 127.0.0.1:%d." % (version_details(), pilotes, SERVEUR["port"]),
+            "syntaxe": TEXTE_SYNTAXE}
+
+
+@api("/api/deconnexion", ("POST",))
+def r_deconnexion(S):
+    fermer_tous_onglets(S)
+    with S.verrou:
+        S.reinitialiser()
+        S.reprises = {}
+    return {"ok": True}
+
+
+@api("/api/vivant", ("POST",))
+def r_vivant(S):
+    """Signe de vie de la page (une fois par minute) : la session reste ouverte tant qu'une page l'affiche."""
+    return {"ok": True}
+
+
+@api("/api/quitter", ("POST",))
+def r_quitter(S):
+    if SERVEUR["partage"]:
+        return {"erreur": "Sur le serveur partagé, l'outil ne s'arrête pas depuis la page : « Déconnexion » ferme "
+                          "votre session seulement."}
+    fermer_toutes_sessions()
+    srv = SERVEUR.get("srv")
+    if srv is not None:
+        threading.Timer(0.3, srv.shutdown).start()
+    return {"ok": True}
+
+
+# ----------------------------------------------------------------------
+# Page servie au navigateur (le script et la feuille de style sont des fichiers à part pour la CSP)
+# ----------------------------------------------------------------------
+
+PAGE_HTML = """<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="csrf" content="@CSRF@">
+<title>DBaaS Explorer</title>
+@ICONE@
+<link rel="stylesheet" href="dbaasexplorer.css?v=@VERSION@">
+<script src="app.js?v=@VERSION@" defer></script>
+</head>
+<body>
+<div id="app" class="app"><div class="chargement">Chargement…</div></div>
+<noscript><p class="erreur-fatale">JavaScript est nécessaire pour utiliser DBaaS Explorer.</p></noscript>
+</body>
+</html>
+"""
+
+SCRIPT_JS = r""""use strict";
+(function () {
+
+/* ======================================================================
+   Constantes
+   ====================================================================== */
+
+const CSRF = document.querySelector('meta[name="csrf"]').getAttribute("content");
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+const MOD = MAC ? "⌘" : "Ctrl+";
+const MOTEURS = ["postgres", "mongo", "elastic", "oracle", "mssql"];
+const NOMS_MOTEURS = {postgres: "PostgreSQL", mongo: "MongoDB", elastic: "Elasticsearch", oracle: "Oracle",
+                      mssql: "SQL Server", inconnu: "Autres"};
+const SIGLES = {postgres: "PG", mongo: "MG", elastic: "ES", oracle: "OR", mssql: "MS", inconnu: "?"};
+const PORTS_DEFAUT = {postgres: "5432", mongo: "27017", elastic: "9200", oracle: "1521", mssql: "1433"};
+const ICONES_NOEUDS = {schema: "schema", table: "table", vue: "vue", colonne: "colonne", bases: "bases", base: "base",
+                       collection: "collection", champ: "champ", index: "index", alias: "alias"};
+const HAUTEUR_LIGNE = 24;
+const ACTUEL = "__actuel__";
+
+const E = {etat: null, inv: null, versionInv: -1, finVu: null, sondage: null, lblVault: null, manuelleRatee: null};
+let compteur = 0;
+
+/* ======================================================================
+   Utilitaires
+   ====================================================================== */
+
+function el(tag, props, ...enfants) {
+  const e = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "class") e.className = v;
+      else if (k === "text") e.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v);
+      else if (k in e && typeof v !== "string") e[k] = v;
+      else e.setAttribute(k, v === true ? "" : String(v));
+    }
+  }
+  for (const c of enfants.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return e;
+}
+
+function vider(e) { e.replaceChildren(); return e; }
+
+function hoteUrl(u) { try { return new URL(u).host; } catch (e) { return u; } }
+
+function dureeLisible(s) {
+  s = Math.floor(s);
+  if (s <= 0) return "sans limite";
+  if (s < 120) return s + " s";
+  if (s < 7200) return Math.floor(s / 60) + " min";
+  if (s < 172800) return Math.floor(s / 3600) + " h " + String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+  return Math.floor(s / 86400) + " jours";
+}
+
+function texte(v) {
+  if (v === null || v === undefined) return "NULL";
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (Array.isArray(v)) return String(v[0]);
+  return String(v);
+}
+
+let sessionFermee = false;
+
+async function api(chemin, corps) {
+  const opts = {method: corps === undefined ? "GET" : "POST", headers: {"X-CSRF": CSRF},
+                credentials: "same-origin", cache: "no-store"};
+  if (corps !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(corps);
+  }
+  let rep;
+  try {
+    rep = await fetch(chemin.replace(/^\//, ""), opts);      // relatif : marche aussi derrière un proxy
+  } catch (e) {
+    throw new Error("Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil.");
+  }
+  if (rep.status === 403) {
+    let d = {};
+    try { d = await rep.json(); } catch (e) { d = {}; }
+    if (d.expiree) {
+      // Session fermée côté serveur (inactivité, déconnexion, redémarrage) : on recharge, l'appel ne revient pas.
+      if (!sessionFermee) {
+        sessionFermee = true;
+        boite("Votre session est fermée (inactivité, ou redémarrage de l'outil) : ses connexions ont été fermées.\n" +
+              "La page va se recharger.", {icone: "avertissement"}).then(() => location.reload());
+      }
+      return new Promise(() => null);
+    }
+    throw new Error(d.erreur || "Accès refusé par le serveur de l'outil.");
+  }
+  try {
+    return await rep.json();
+  } catch (e) {
+    throw new Error("Réponse illisible du serveur de l'outil (" + rep.status + ").");
+  }
+}
+
+/* Appel qui peut demander une confirmation (question/drapeau) avant d'aller au bout. */
+async function avecConfirmations(chemin, corps) {
+  corps.confirmations = corps.confirmations || [];
+  for (;;) {
+    const d = await api(chemin, corps);
+    if (!d.question) return d;
+    const oui = await question(d.question, d.defaut !== "non");
+    if (!oui) return {abandon: true};
+    corps.confirmations.push(d.drapeau);
+  }
+}
+
+let minuteurStatut = null;
+function statut(t, ms) {
+  const s = document.getElementById("statut-texte");
+  if (!s) return;
+  s.textContent = t || "";
+  clearTimeout(minuteurStatut);
+  if (ms) minuteurStatut = setTimeout(() => { s.textContent = ""; }, ms);
+}
+
+let occupations = 0;
+function occupe(oui) {
+  occupations = Math.max(0, occupations + (oui ? 1 : -1));
+  document.body.classList.toggle("occupe", occupations > 0);
+}
+
+async function copierTexte(t) {
+  try {
+    await navigator.clipboard.writeText(t);
+    statut("Copié dans le presse-papiers.", 2500);
+  } catch (e) {
+    const z = el("textarea", {class: "hors-ecran"});
+    z.value = t;
+    document.body.append(z);
+    z.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e2) { ok = false; }
+    z.remove();
+    statut(ok ? "Copié dans le presse-papiers." : "Copie impossible.", 2500);
+  }
+}
+
+/* ======================================================================
+   Icônes dessinées (SVG constants, aucune image, aucun logo)
+   ====================================================================== */
+
+const SVG = {
+  base: '<ellipse cx="10" cy="4.6" rx="6" ry="2.1"/><path d="M4 4.6v10.8c0 1.2 2.7 2.1 6 2.1s6-.9 6-2.1V4.6"/>',
+  ns: '<path d="M2 5h6l2 2h8v9H2z"/>',
+  compte: '<circle cx="10" cy="6.8" r="3.2"/><path d="M3.6 17.6c.4-6.4 12.4-6.4 12.8 0"/>',
+  cle: '<circle cx="6.4" cy="10" r="3.2"/><path d="M9.6 10H18M15.6 10v3.2M13.2 10v2.4"/>',
+  sablier: '<path d="M5 3h10M5 17h10M6 3l8 14M14 3L6 17"/>',
+  interdit: '<circle cx="10" cy="10" r="6.8"/><path d="M5.2 14.8l9.6-9.6"/>',
+  table: '<rect x="2.8" y="4" width="14.4" height="12" rx="1.2"/><path d="M2.8 8h14.4M2.8 12h14.4M8 4v12"/>',
+  vue: '<rect x="2.8" y="4" width="14.4" height="12" rx="1.2"/><path d="M2.8 8h14.4M2.8 12h14.4M8 4v12"/>' +
+       '<circle cx="15.6" cy="15.2" r="2" fill="currentColor"/>',
+  schema: '<rect x="2.4" y="3.6" width="6.8" height="5.2" rx="1"/><rect x="10.8" y="11.2" width="6.8" height="5.2" rx="1"/>' +
+          '<path d="M5.8 8.8v5h5"/>',
+  colonne: '<rect x="7.2" y="2.8" width="5.6" height="14.4" rx="1"/><path d="M7.2 7.6h5.6"/>',
+  collection: '<rect x="3.2" y="3.6" width="11.2" height="7.2" rx="1"/><rect x="4.8" y="6.8" width="11.2" height="7.2" rx="1"/>' +
+              '<rect x="6.4" y="10" width="11.2" height="7.2" rx="1"/>',
+  index: '<circle cx="8.4" cy="8.4" r="4.8"/><path d="M12 12l5.2 5.2"/>',
+  alias: '<circle cx="8.4" cy="8.4" r="4.8"/><path d="M12 12l5.2 5.2"/>',
+  champ: '<circle cx="10" cy="10" r="2.4" fill="currentColor"/>',
+  bases: '<ellipse cx="6.2" cy="5" rx="4.2" ry="1.5"/><path d="M2 5v9c0 .8 1.9 1.5 4.2 1.5"/>' +
+         '<ellipse cx="13.8" cy="7" rx="4.2" ry="1.5"/><path d="M9.6 7v9c0 .8 1.9 1.5 4.2 1.5s4.2-.7 4.2-1.5V7"/>',
+  executer: '<path d="M5.6 3.2l11.2 6.8-11.2 6.8z" fill="currentColor" stroke="none"/>',
+  stop: '<rect x="4.8" y="4.8" width="10.4" height="10.4" rx="1.5" fill="currentColor" stroke="none"/>',
+  actualiser: '<path d="M16.2 7.6A6.4 6.4 0 1 0 16.4 12"/><path d="M16.8 2.6l.2 5.6-5.4-1.4z" fill="currentColor"/>',
+  copier: '<rect x="6.4" y="2.4" width="10" height="11.2" rx="1.2"/><path d="M13.2 13.6v2.8a1.2 1.2 0 0 1-1.2 1.2H4.4a1.2 1.2 0 0 1-1.2-1.2V7.6a1.2 1.2 0 0 1 1.2-1.2h2"/>',
+  deconnexion: '<path d="M10 2.4v7.2"/><path d="M6.2 5a6.4 6.4 0 1 0 7.6 0"/>',
+  parametres: '<circle cx="10" cy="10" r="2.6"/><circle cx="10" cy="10" r="5.2"/>' +
+              '<path d="M10 2v2.6M10 15.4V18M2 10h2.6M15.4 10H18M4.3 4.3l1.9 1.9M13.8 13.8l1.9 1.9M4.3 15.7l1.9-1.9M13.8 6.2l1.9-1.9"/>',
+  info: '<circle cx="10" cy="10" r="7.2"/><path d="M10 9v5"/><circle cx="10" cy="6.4" r=".6" fill="currentColor"/>',
+  menu: '<path d="M3.5 5.5h13M3.5 10h13M3.5 14.5h13"/>',
+  avertissement: '<path d="M10 2.8l7.6 13.4H2.4z"/><path d="M10 8v4"/><circle cx="10" cy="14.2" r=".6" fill="currentColor"/>',
+  question: '<circle cx="10" cy="10" r="7.2"/><path d="M7.8 7.8a2.3 2.3 0 1 1 3.2 2.1c-.7.3-1 .8-1 1.5v.4"/>' +
+            '<circle cx="10" cy="14.2" r=".6" fill="currentColor"/>',
+};
+
+function icone(nom, classe) {
+  const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  s.setAttribute("viewBox", "0 0 20 20");
+  s.setAttribute("aria-hidden", "true");
+  s.setAttribute("class", "ic" + (classe ? " " + classe : ""));
+  s.innerHTML = SVG[nom] || "";
+  return s;
+}
+
+function pastille(moteur, taille) {
+  const m = moteur in SIGLES ? moteur : "inconnu";
+  return el("span", {class: "pastille m-" + m + (taille ? " " + taille : ""), text: SIGLES[m], "aria-hidden": "true"});
+}
+
+function bouton(t, o) {
+  o = o || {};
+  const b = el("button", {type: "button", title: o.infobulle || null, onclick: o.onclick || null,
+    class: "btn" + (o.accent ? " accent" : "") + (o.plat ? " plat" : "") + (o.danger ? " danger" : "") +
+           (o.classe ? " " + o.classe : "")});
+  if (o.icone) b.append(icone(o.icone[0], o.icone[1]));
+  if (t) b.append(el("span", {class: "btn-texte", text: t}));
+  return b;
+}
+
+function texteBouton(b, t) { const s = b.querySelector(".btn-texte"); if (s) s.textContent = t; }
+
+const TAILLE_CERTIFICAT_MAX = 2000000;
+
+function lireBase64(fichier) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => { const u = String(r.result || ""); resolve(u.includes(",") ? u.slice(u.indexOf(",") + 1) : ""); };
+    r.onerror = () => reject(new Error("Fichier illisible : " + fichier.name));
+    r.readAsDataURL(fichier);
+  });
+}
+
+function champFichier() {
+  return el("input", {type: "file", class: "champ-fichier",
+                      accept: ".pem,.crt,.cer,.der,.txt,.b64,application/x-x509-ca-cert,application/x-pem-file"});
+}
+
+function boutonCopier(valeur, infobulle) {
+  return bouton("", {plat: true, classe: "btn-icone", icone: ["copier", "c-texte2"], infobulle: infobulle || "Copier",
+                     onclick: () => copierTexte(typeof valeur === "function" ? valeur() : valeur)});
+}
+
+/* Séparateur déplaçable : change la taille de « cible » (premier panneau). */
+function poignee(sens, cible, mini) {
+  const p = el("div", {class: "poignee " + sens});
+  p.addEventListener("pointerdown", ev => {
+    ev.preventDefault();
+    p.setPointerCapture(ev.pointerId);
+    const depart = sens === "h" ? ev.clientX : ev.clientY;
+    const r = cible.getBoundingClientRect();
+    const taille = sens === "h" ? r.width : r.height;
+    const bouger = e => {
+      const d = (sens === "h" ? e.clientX : e.clientY) - depart;
+      cible.style.flexBasis = Math.max(mini || 80, taille + d) + "px";
+    };
+    const fin = () => {
+      p.removeEventListener("pointermove", bouger);
+      p.removeEventListener("pointerup", fin);
+      p.removeEventListener("pointercancel", fin);
+    };
+    p.addEventListener("pointermove", bouger);
+    p.addEventListener("pointerup", fin);
+    p.addEventListener("pointercancel", fin);
+  });
+  return p;
+}
+
+/* ======================================================================
+   Boîtes de message et fenêtres (toujours en texte brut)
+   ====================================================================== */
+
+function boite(t, o) {
+  o = o || {};
+  const boutons = o.boutons || [{libelle: "OK", valeur: true, accent: true, defaut: true, echap: true}];
+  return new Promise(resolve => {
+    const d = el("dialog", {class: "boite"});
+    let fini = false;
+    const fin = v => {
+      if (fini) return;
+      fini = true;
+      d.close();
+      d.remove();
+      resolve(v);
+    };
+    const bas = el("div", {class: "dialogue-bas"});
+    let aFocus = null;
+    for (const b of boutons) {
+      const bt = bouton(b.libelle, {accent: b.accent, danger: b.danger, onclick: () => fin(b.valeur)});
+      bas.append(bt);
+      if (b.defaut) aFocus = bt;
+    }
+    d.addEventListener("cancel", ev => {
+      ev.preventDefault();
+      const echap = boutons.find(b => b.echap);
+      fin(echap ? echap.valeur : null);
+    });
+    const ic = o.icone || "info";
+    d.append(el("div", {class: "boite-haut"}, icone(ic, ic === "avertissement" ? "c-ambre" : "c-accent"),
+                el("div", {class: "boite-texte", text: t})), bas);
+    document.body.append(d);
+    d.showModal();
+    if (aFocus) aFocus.focus();
+  });
+}
+
+const avertir = t => boite(t, {icone: "avertissement"});
+const informer = t => boite(t, {icone: "info"});
+const question = (t, defautOui) => boite(t, {icone: "question", boutons: [
+  {libelle: "Oui", valeur: true, accent: !!defautOui, defaut: !!defautOui},
+  {libelle: "Non", valeur: false, defaut: !defautOui, echap: true}]});
+
+function dialogue(titre, o) {
+  o = o || {};
+  const d = el("dialog", {class: "dialogue" + (o.classe ? " " + o.classe : "")});
+  const corps = el("div", {class: "dialogue-corps"});
+  const bas = el("div", {class: "dialogue-bas"});
+  d.append(el("div", {class: "dialogue-titre", text: titre}), corps, bas);
+  document.body.append(d);
+  d.addEventListener("close", () => d.remove());
+  return {d, corps, bas, ouvrir: () => d.showModal(), fermer: () => { if (d.open) d.close(); }};
+}
+
+function formulaire() { return el("div", {class: "formulaire"}); }
+
+function ligneForm(form, libelle, ...champs) {
+  const l = el("div", {class: "form-libelle", text: libelle});
+  const v = el("div", {class: "form-valeur"}, ...champs);
+  form.append(l, v);
+  return [l, v];
+}
+
+function champ(o) {
+  o = o || {};
+  return el("input", {type: o.type || "text", class: "champ" + (o.classe ? " " + o.classe : ""),
+                      placeholder: o.placeholder || "", value: o.valeur || null, spellcheck: "false",
+                      autocomplete: o.type === "password" ? "new-password" : "off", autocapitalize: "off"});
+}
+
+function caseACocher(libelle, coche) {
+  const c = el("input", {type: "checkbox", checked: !!coche});
+  const l = el("label", {class: "case"}, c, el("span", {text: libelle}));
+  return {c, l};
+}
+
+function selection(options, valeur) {
+  const s = el("select", {class: "champ"}, ...options.map(([v, t]) => el("option", {value: v, text: t})));
+  if (valeur !== undefined) s.value = valeur;
+  return s;
+}
+
+/* ======================================================================
+   Menu contextuel
+   ====================================================================== */
+
+let menuOuvert = null;
+function fermerMenu() { if (menuOuvert) { menuOuvert.remove(); menuOuvert = null; } }
+
+function construireMenu(items) {
+  const m = el("div", {class: "menu", role: "menu"});
+  for (const it of items) {
+    if (it === "-") { m.append(el("div", {class: "menu-sep"})); continue; }
+    const ligne = el("div", {class: "menu-item" + (it.actif === false ? " inactif" : "") + (it.sous ? " a-sous" : ""),
+                             role: "menuitem"}, el("span", {text: it.libelle}));
+    if (it.sous) ligne.append(construireMenu(it.sous));
+    else if (it.actif !== false) {
+      ligne.addEventListener("click", ev => { ev.stopPropagation(); fermerMenu(); it.action(); });
+    }
+    m.append(ligne);
+  }
+  return m;
+}
+
+function menu(x, y, items) {
+  fermerMenu();
+  const m = construireMenu(items);
+  document.body.append(m);
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4)) + "px";
+  m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) + "px";
+  menuOuvert = m;
+}
+
+document.addEventListener("mousedown", ev => { if (menuOuvert && !menuOuvert.contains(ev.target)) fermerMenu(); }, true);
+window.addEventListener("blur", fermerMenu);
+window.addEventListener("resize", fermerMenu);
+
+/* ======================================================================
+   Coloration : requêtes (SQL, mongosh, Kibana) et JSON
+   ====================================================================== */
+
+const MOTS_SQL = ("select from where and or not in is null like ilike between join inner left right full outer cross on " +
+  "group by order having limit offset fetch first next rows only top distinct as case when then else end " +
+  "union all intersect except exists insert into values update set delete merge create alter drop table " +
+  "view index schema database grant revoke truncate with recursive asc desc count sum avg min max " +
+  "begin commit rollback declare exec execute call returning over partition window nulls true false " +
+  "show explain analyze describe use go cast coalesce nvl dual sysdate current_date current_timestamp").split(" ");
+const RE_MOTS_SQL = new RegExp("\\b(" + MOTS_SQL.join("|") + ")\\b", "gi");
+const RE_LIGNE_ES = /^(\s*)(GET|POST|PUT|DELETE|HEAD|PATCH)(\s+)(\S+)\s*$/i;
+
+function echapper(t) { return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+function appliquer(cl, re, ligne, classe, filtre) {
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(ligne)) !== null) {
+    if (!m[0].length) { re.lastIndex++; continue; }
+    if (filtre && !filtre(m)) continue;
+    for (let i = m.index; i < m.index + m[0].length; i++) cl[i] = classe;
+  }
+}
+
+function ligneHtml(ligne, cl) {
+  let sortie = "", debut = 0;
+  for (let i = 1; i <= ligne.length; i++) {
+    if (i === ligne.length || cl[i] !== cl[debut]) {
+      const s = echapper(ligne.slice(debut, i)), c = cl[debut];
+      sortie += c ? '<span class="s-' + c + '">' + s + "</span>" : s;
+      debut = i;
+    }
+  }
+  return sortie;
+}
+
+function surlignerRequete(t, langage) {
+  return t.split("\n").map(ligne => {
+    const cl = new Array(ligne.length).fill(null);
+    if (langage === "sql") appliquer(cl, RE_MOTS_SQL, ligne, "cle");
+    else if (langage === "mongo") {
+      appliquer(cl, /\b(db|show|use)\b|\.(\w+)\s*(?=\()/g, ligne, "methode");
+      appliquer(cl, /\$\w+/g, ligne, "cle");
+    } else {
+      const m = RE_LIGNE_ES.exec(ligne);
+      if (m) {
+        const d1 = m[1].length, d2 = d1 + m[2].length + m[3].length;
+        for (let i = d1; i < d1 + m[2].length; i++) cl[i] = "methode";
+        for (let i = d2; i < d2 + m[4].length; i++) cl[i] = "cle";
+      }
+      appliquer(cl, /"(?:[^"\\]|\\.)*"(?=\s*:)/g, ligne, "cle");
+    }
+    appliquer(cl, /-?\b\d+(\.\d+)?\b/g, ligne, "nombre");
+    appliquer(cl, /'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.)*"(?!\s*:)/g, ligne, "chaine",
+              m => !(langage === "sql" && m[0][0] === '"'));
+    appliquer(cl, langage === "sql" ? /--.*$/g : (langage === "mongo" ? /\/\/.*$/g : /^\s*#.*$/g), ligne, "comm");
+    return ligneHtml(ligne, cl);
+  }).join("\n");
+}
+
+function surlignerJson(t) {
+  return t.split("\n").map(ligne => {
+    const cl = new Array(ligne.length).fill(null);
+    appliquer(cl, /-?\b\d+(\.\d+)?([eE][+-]?\d+)?\b/g, ligne, "nombre");
+    appliquer(cl, /\b(true|false|null)\b/g, ligne, "mot");
+    appliquer(cl, /"(?:[^"\\]|\\.)*"/g, ligne, "chaine");
+    appliquer(cl, /"(?:[^"\\]|\\.)*"(?=\s*:)/g, ligne, "cle");
+    return ligneHtml(ligne, cl);
+  }).join("\n");
+}
+
+function zoneTexte(t, json, retour) {
+  const z = el("pre", {class: "zone-texte" + (retour === false ? " sans-retour" : "")});
+  if (json && t.length < 400000) z.innerHTML = surlignerJson(t);   // texte échappé, balises de couleur seulement
+  else z.textContent = t;
+  return z;
+}
+
+/* ======================================================================
+   Arbre (inventaire, explorateur d'objets)
+   ====================================================================== */
+
+class Arbre {
+  constructor(o) {
+    this.o = o;
+    this.racines = [];
+    this.lignes = [];
+    this.selId = null;
+    this.selection = null;
+    this.ouverts = new Map();
+    this.noeud = el("div", {class: "arbre" + (o.classe ? " " + o.classe : ""), tabindex: "0"});
+    this.entete = el("div", {class: "arbre-entete"}, ...o.colonnes.map(c => el("div", {class: "arbre-col", text: c})));
+    this.entete.style.gridTemplateColumns = o.largeurs;
+    this.corps = el("div", {class: "arbre-corps"});
+    this.noeud.append(this.entete, this.corps);
+    this.noeud.addEventListener("keydown", ev => this.clavier(ev));
+  }
+
+  definir(racines) { this.racines = racines; this.rendu(); }
+
+  estOuvert(n) {
+    if (this.ouverts.has(n.id)) return this.ouverts.get(n.id);
+    return !!n.ouvertDefaut;
+  }
+
+  rendu() {
+    const frag = document.createDocumentFragment();
+    this.lignes = [];
+    this.selection = null;
+    const parcourir = (liste, prof) => {
+      for (const n of liste) {
+        if (n.cache) continue;
+        this.lignes.push(n);
+        if (n.id === this.selId) this.selection = n;
+        frag.append(this.ligne(n, prof));
+        if (!n.feuille && n.enfants && this.estOuvert(n)) parcourir(n.enfants, prof + 1);
+      }
+    };
+    parcourir(this.racines, 0);
+    this.corps.replaceChildren(frag);
+  }
+
+  ligne(n, prof) {
+    const l = el("div", {class: "arbre-ligne" + (n.id === this.selId ? " sel" : "") + (n.grise ? " grise" : "") +
+                                (n.gras ? " gras" : "") + (n.classe ? " " + n.classe : "")});
+    l.style.gridTemplateColumns = this.o.largeurs;
+    const c0 = el("div", {class: "arbre-cell c0"});
+    c0.style.paddingLeft = (4 + prof * 16) + "px";
+    const aEnfants = !n.feuille && (n.enfants === null || n.enfants === undefined || n.enfants.length > 0);
+    const tw = el("span", {class: "twisty", text: aEnfants ? (this.estOuvert(n) ? "▾" : "▸") : ""});
+    if (aEnfants) tw.addEventListener("click", ev => { ev.stopPropagation(); this.basculer(n); });
+    c0.append(tw);
+    if (n.pastille) c0.append(pastille(n.pastille));
+    else if (n.icone) c0.append(icone(n.icone[0], n.icone[1]));
+    c0.append(el("span", {class: "arbre-texte", text: n.cols[0]}));
+    if (n.infobulles && n.infobulles[0]) c0.title = n.infobulles[0];
+    l.append(c0);
+    for (let i = 1; i < this.o.colonnes.length; i++) {
+      const c = el("div", {class: "arbre-cell" + (n.classesCols && n.classesCols[i] ? " " + n.classesCols[i] : "")});
+      if (n.iconesCols && n.iconesCols[i]) c.append(icone(n.iconesCols[i][0], n.iconesCols[i][1]));
+      c.append(el("span", {class: "arbre-texte", text: n.cols[i] || ""}));
+      if (n.infobulles && n.infobulles[i]) c.title = n.infobulles[i];
+      l.append(c);
+    }
+    l.addEventListener("mousedown", ev => { if (ev.button === 0) this.choisir(n); });
+    l.addEventListener("dblclick", ev => { if (ev.target !== tw && this.o.surDouble) this.o.surDouble(n); });
+    l.addEventListener("contextmenu", ev => {
+      ev.preventDefault();
+      this.choisir(n);
+      if (this.o.surMenu) this.o.surMenu(n, ev);
+    });
+    n._ligne = l;
+    return l;
+  }
+
+  choisir(n) {
+    if (this.selId === n.id && this.selection === n) return;
+    if (this.selection && this.selection._ligne) this.selection._ligne.classList.remove("sel");
+    this.selId = n.id;
+    this.selection = n;
+    if (n._ligne) n._ligne.classList.add("sel");
+    if (this.o.surSelection) this.o.surSelection(n);
+  }
+
+  basculer(n, ouvrir) {
+    if (n.feuille) return;
+    const o = ouvrir === undefined ? !this.estOuvert(n) : ouvrir;
+    this.ouverts.set(n.id, o);
+    if (o && this.o.surDeplier) this.o.surDeplier(n);
+    this.rendu();
+  }
+
+  clavier(ev) {
+    if (!this.lignes.length) return;
+    const i = this.lignes.indexOf(this.selection);
+    const aller = k => {
+      const n = this.lignes[Math.max(0, Math.min(this.lignes.length - 1, k))];
+      if (n) { this.choisir(n); if (n._ligne) n._ligne.scrollIntoView({block: "nearest"}); }
+    };
+    if (ev.key === "ArrowDown") { ev.preventDefault(); aller(i + 1); }
+    else if (ev.key === "ArrowUp") { ev.preventDefault(); aller(i < 0 ? 0 : i - 1); }
+    else if (ev.key === "ArrowRight" && this.selection) { ev.preventDefault(); this.basculer(this.selection, true); }
+    else if (ev.key === "ArrowLeft" && this.selection) { ev.preventDefault(); this.basculer(this.selection, false); }
+    else if (ev.key === "Enter" && this.selection && this.o.surDouble) { ev.preventDefault(); this.o.surDouble(this.selection); }
+  }
+}
+
+/* ======================================================================
+   Grille de résultats (affichage par fenêtre : seules les lignes visibles sont dessinées)
+   ====================================================================== */
+
+let mesureur = null;
+function largeurTexte(t, gras) {
+  if (!mesureur) mesureur = document.createElement("canvas").getContext("2d");
+  mesureur.font = (gras ? "600 " : "") + "13px -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif";
+  return mesureur.measureText(t).width;
+}
+
+class Grille {
+  constructor(res) {
+    this.colonnes = res.colonnes;
+    this.lignes = res.lignes.slice();
+    this.tri = {col: -1, desc: false};
+    this.plages = [];
+    this.ancre = null;
+    this.glisse = false;
+    this.noeud = el("div", {class: "grille", tabindex: "0"});
+    this.table = el("table", {class: "grille-table"});
+    this.colgroup = el("colgroup");
+    this.thead = el("thead");
+    this.tbody = el("tbody");
+    this.table.append(this.colgroup, this.thead, this.tbody);
+    this.noeud.append(this.table);
+    this.largeurs = this.colonnes.map((nom, c) => {
+      let w = largeurTexte(nom, true) + 34;
+      for (const l of this.lignes.slice(0, 60)) {
+        if (c < l.length) w = Math.max(w, largeurTexte(texte(l[c]).slice(0, 60)) + 18);
+      }
+      return Math.round(Math.min(w, 360));
+    });
+    this.largeurNum = Math.max(40, Math.round(largeurTexte(String(this.lignes.length)) + 18));
+    this.construireEntete();
+    this.attente = false;
+    this.noeud.addEventListener("scroll", () => this.planifier());
+    this.observateur = new ResizeObserver(() => this.planifier());
+    this.observateur.observe(this.noeud);
+    this.tbody.addEventListener("mousedown", ev => this.clic(ev));
+    this.tbody.addEventListener("mouseover", ev => this.survol(ev));
+    this.tbody.addEventListener("dblclick", ev => {
+      const p = this.position(ev);
+      if (p && p.c >= 0) dialogueValeur(this.colonnes[p.c], this.lignes[p.r][p.c]);
+    });
+    this.noeud.addEventListener("contextmenu", ev => this.menu(ev));
+    this.noeud.addEventListener("keydown", ev => {
+      const mod = ev.metaKey || ev.ctrlKey;
+      if (mod && (ev.key === "c" || ev.key === "C")) { ev.preventDefault(); this.copier(false); }
+      else if (mod && (ev.key === "a" || ev.key === "A")) { ev.preventDefault(); this.toutSelectionner(); }
+    });
+  }
+
+  construireEntete() {
+    vider(this.colgroup);
+    this.colgroup.append(el("col", {class: "c-num"}));
+    this.colgroup.lastChild.style.width = this.largeurNum + "px";
+    this.largeurs.forEach(w => { const c = el("col"); c.style.width = w + "px"; this.colgroup.append(c); });
+    this.majLargeur();
+    const tr = el("tr");
+    const coin = el("th", {class: "num coin", title: "Tout sélectionner"});
+    coin.addEventListener("click", () => this.toutSelectionner());
+    tr.append(coin);
+    this.colonnes.forEach((nom, c) => {
+      const indic = this.tri.col === c ? (this.tri.desc ? " ▼" : " ▲") : "";
+      const th = el("th", {title: nom}, el("span", {class: "th-texte", text: nom + indic}));
+      const poi = el("span", {class: "poignee-col"});
+      poi.addEventListener("click", ev => ev.stopPropagation());
+      poi.addEventListener("pointerdown", ev => this.redimensionner(ev, c, poi));
+      th.append(poi);
+      th.addEventListener("click", () => this.trier(c));
+      tr.append(th);
+    });
+    vider(this.thead).append(tr);
+  }
+
+  majLargeur() {
+    this.table.style.width = (this.largeurNum + this.largeurs.reduce((s, w) => s + w, 0)) + "px";
+  }
+
+  redimensionner(ev, c, poi) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    poi.setPointerCapture(ev.pointerId);
+    const x0 = ev.clientX, w0 = this.largeurs[c];
+    const col = this.colgroup.children[c + 1];
+    const bouger = e => {
+      this.largeurs[c] = Math.max(30, Math.round(w0 + e.clientX - x0));
+      col.style.width = this.largeurs[c] + "px";
+      this.majLargeur();
+    };
+    const fin = () => { poi.removeEventListener("pointermove", bouger); poi.removeEventListener("pointerup", fin); };
+    poi.addEventListener("pointermove", bouger);
+    poi.addEventListener("pointerup", fin);
+  }
+
+  planifier() {
+    if (this.attente) return;
+    this.attente = true;
+    requestAnimationFrame(() => this.rendu());
+  }
+
+  detruire() { this.observateur.disconnect(); }
+
+  rendu() {
+    this.attente = false;
+    if (!this.noeud.isConnected || this.noeud.offsetParent === null) return;
+    const n = this.lignes.length;
+    const haut = this.noeud.scrollTop, vue = this.noeud.clientHeight || 400;
+    const premier = Math.max(0, Math.floor(haut / HAUTEUR_LIGNE) - 10);
+    const dernier = Math.min(n, Math.ceil((haut + vue) / HAUTEUR_LIGNE) + 10);
+    const frag = document.createDocumentFragment();
+    if (premier > 0) frag.append(this.espace(premier * HAUTEUR_LIGNE));
+    for (let i = premier; i < dernier; i++) frag.append(this.ligne(i));
+    if (dernier < n) frag.append(this.espace((n - dernier) * HAUTEUR_LIGNE));
+    this.tbody.replaceChildren(frag);
+  }
+
+  espace(h) {
+    const tr = el("tr", {class: "espace"});
+    const td = el("td", {colspan: String(this.colonnes.length + 1)});
+    tr.style.height = h + "px";
+    td.style.height = h + "px";
+    tr.append(td);
+    return tr;
+  }
+
+  ligne(i) {
+    const row = this.lignes[i];
+    const tr = el("tr", {class: i % 2 ? "impaire" : ""});
+    tr._i = i;
+    tr.append(el("th", {class: "num", text: String(i + 1)}));
+    for (let c = 0; c < this.colonnes.length; c++) {
+      const v = c < row.length ? row[c] : null;
+      const td = document.createElement("td");
+      const t = texte(v);
+      if (v === null || v === undefined) td.className = "null";
+      else if (Array.isArray(v)) td.className = "nombre";
+      let aff = t.replace(/\n/g, " ↵ ");
+      if (aff.length > 300) aff = aff.slice(0, 300) + "…";
+      td.textContent = aff;
+      if (t.length > 40) td.title = t.slice(0, 3000);
+      if (this.estSelectionnee(i, c)) td.classList.add("sel");
+      tr.append(td);
+    }
+    return tr;
+  }
+
+  position(ev) {
+    const cell = ev.target.closest("td, th");
+    if (!cell || !cell.parentElement || cell.parentElement._i === undefined) return null;
+    return {r: cell.parentElement._i, c: cell.cellIndex - 1};
+  }
+
+  estSelectionnee(r, c) {
+    for (const p of this.plages) if (r >= p.r1 && r <= p.r2 && c >= p.c1 && c <= p.c2) return true;
+    return false;
+  }
+
+  plage(a, b) {
+    return {r1: Math.min(a.r, b.r), r2: Math.max(a.r, b.r), c1: Math.min(a.c, b.c), c2: Math.max(a.c, b.c)};
+  }
+
+  clic(ev) {
+    const p = this.position(ev);
+    if (!p) return;
+    const ajout = MAC ? ev.metaKey : ev.ctrlKey;
+    const derniere = this.colonnes.length - 1;
+    if (p.c < 0) {                                              // numéro de ligne : toute la ligne
+      if (ev.button !== 0) return;
+      const pl = ev.shiftKey && this.ancre ? {r1: Math.min(this.ancre.r, p.r), r2: Math.max(this.ancre.r, p.r), c1: 0, c2: derniere}
+                                           : {r1: p.r, r2: p.r, c1: 0, c2: derniere};
+      this.plages = ajout ? this.plages.concat([pl]) : [pl];
+      if (!ev.shiftKey) this.ancre = {r: p.r, c: 0};
+    } else {
+      if (ev.button === 2 && this.estSelectionnee(p.r, p.c)) return;
+      if (ev.shiftKey && this.ancre) {
+        const pl = this.plage(this.ancre, p);
+        this.plages = ajout ? this.plages.slice(0, -1).concat([pl]) : [pl];
+      } else if (ajout) {
+        const k = this.plages.findIndex(x => x.r1 === p.r && x.r2 === p.r && x.c1 === p.c && x.c2 === p.c);
+        if (k >= 0) this.plages.splice(k, 1); else this.plages.push(this.plage(p, p));
+        this.ancre = p;
+      } else {
+        this.plages = [this.plage(p, p)];
+        this.ancre = p;
+        this.glisse = ev.button === 0;
+        if (this.glisse) window.addEventListener("mouseup", () => { this.glisse = false; }, {once: true});
+      }
+    }
+    ev.preventDefault();
+    this.noeud.focus({preventScroll: true});
+    this.majSelection();
+  }
+
+  survol(ev) {
+    if (!this.glisse || !this.ancre) return;
+    const p = this.position(ev);
+    if (!p || p.c < 0) return;
+    this.plages = [this.plage(this.ancre, p)];
+    this.majSelection();
+  }
+
+  toutSelectionner() {
+    if (!this.lignes.length) return;
+    this.plages = [{r1: 0, r2: this.lignes.length - 1, c1: 0, c2: this.colonnes.length - 1}];
+    this.majSelection();
+  }
+
+  majSelection() {
+    for (const tr of this.tbody.children) {
+      if (tr._i === undefined) continue;
+      for (let c = 0; c < this.colonnes.length; c++) {
+        const td = tr.children[c + 1];
+        if (td) td.classList.toggle("sel", this.estSelectionnee(tr._i, c));
+      }
+    }
+  }
+
+  trier(c) {
+    const desc = this.tri.col === c ? !this.tri.desc : false;
+    this.tri = {col: c, desc};
+    const cle = v => {
+      if (v === null || v === undefined) return [0, 0];
+      if (typeof v === "boolean") return [1, v ? 1 : 0];
+      if (Array.isArray(v)) { const f = parseFloat(v[0]); return [1, isNaN(f) ? 0 : f]; }
+      return [2, String(v).toLowerCase()];
+    };
+    const cmp = (a, b) => {
+      const x = cle(a[c]), y = cle(b[c]);
+      if (x[0] !== y[0]) return x[0] - y[0];
+      return x[1] < y[1] ? -1 : (x[1] > y[1] ? 1 : 0);
+    };
+    this.lignes.sort(desc ? (a, b) => cmp(b, a) : cmp);
+    this.plages = [];
+    this.ancre = null;
+    this.construireEntete();
+    this.rendu();
+  }
+
+  copier(entetes) {
+    if (!this.plages.length) return;
+    const rangs = new Set(), cols = new Set();
+    for (const p of this.plages) {
+      for (let r = p.r1; r <= p.r2; r++) rangs.add(r);
+      for (let c = p.c1; c <= p.c2; c++) cols.add(c);
+    }
+    const lr = [...rangs].sort((a, b) => a - b), lc = [...cols].sort((a, b) => a - b);
+    const sortie = [];
+    if (entetes) sortie.push(lc.map(c => this.colonnes[c]).join("\t"));
+    for (const r of lr) {
+      sortie.push(lc.map(c => this.estSelectionnee(r, c)
+        ? texte(this.lignes[r][c]).replace(/\t/g, " ").replace(/\n/g, " ") : "").join("\t"));
+    }
+    copierTexte(sortie.join("\n"));
+  }
+
+  exporterCsv() {
+    let sep = (E.etat && E.etat.config && E.etat.config.separateur) || ";";
+    if (sep === "tab") sep = "\t";
+    const champCsv = t => (/[\r\n"]/.test(t) || t.includes(sep)) ? '"' + t.replace(/"/g, '""') + '"' : t;
+    const sortie = [this.colonnes.map(champCsv).join(sep)];
+    for (const l of this.lignes) {
+      sortie.push(this.colonnes.map((_, c) => {
+        const v = l[c];
+        return v === null || v === undefined ? "" : champCsv(texte(v));
+      }).join(sep));
+    }
+    const blob = new Blob(["﻿" + sortie.join("\r\n") + "\r\n"], {type: "text/csv;charset=utf-8"});
+    const url = URL.createObjectURL(blob);
+    const a = el("a", {href: url, download: "resultat.csv", class: "hors-ecran"});
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 20000);
+    statut(this.lignes.length + " ligne(s) exportée(s) dans resultat.csv (dossier des téléchargements)", 8000);
+  }
+
+  menu(ev) {
+    ev.preventDefault();
+    const p = this.position(ev);
+    const items = [{libelle: "Copier", action: () => this.copier(false)},
+                   {libelle: "Copier avec les en-têtes", action: () => this.copier(true)}];
+    if (p && p.c >= 0) items.push({libelle: "Voir la valeur…", action: () => dialogueValeur(this.colonnes[p.c], this.lignes[p.r][p.c])});
+    items.push("-", {libelle: "Exporter en CSV…", action: () => this.exporterCsv()});
+    menu(ev.clientX, ev.clientY, items);
+  }
+}
+
+function dialogueValeur(titre, v) {
+  let t = texte(v), json = false;
+  if (typeof v === "string" && (v[0] === "{" || v[0] === "[")) {
+    try { t = JSON.stringify(JSON.parse(v), null, 2); json = true; } catch (e) { json = false; }
+  }
+  const dl = dialogue(titre, {classe: "grand"});
+  dl.corps.append(zoneTexte(t, json));
+  dl.bas.append(el("span", {class: "discret", text: t.length + " caractères"}), el("span", {class: "espaceur"}),
+                bouton("Copier", {onclick: () => copierTexte(t)}),
+                bouton("Fermer", {accent: true, onclick: () => dl.fermer()}));
+  dl.ouvrir();
+}
+
+/* ======================================================================
+   Résultats d'un onglet : grilles, JSON, messages, erreur
+   ====================================================================== */
+
+class VueResultats {
+  constructor() {
+    this.barre = el("div", {class: "volets-barre"});
+    this.contenu = el("div", {class: "volets-contenu"});
+    this.etat = el("div", {class: "discret etat-resultats"});
+    this.btnCsv = bouton("Exporter en CSV…", {plat: true, onclick: () => this.exporter()});
+    this.btnCsv.disabled = true;
+    this.messages = el("pre", {class: "messages"});
+    this.erreur = el("div", {class: "boite-erreur"});
+    this.noeud = el("div", {class: "resultats"}, this.barre, this.contenu,
+                    el("div", {class: "rangee bas-resultats"}, this.etat, this.btnCsv));
+    this.grilles = [];
+    this.items = [];
+    this.courant = 0;
+    this.reconstruire([]);
+  }
+
+  journal(t) {
+    const h = new Date().toTimeString().slice(0, 8);
+    this.messages.append(document.createTextNode((this.messages.textContent ? "\n" : "") + "[" + h + "] " + t));
+  }
+
+  reconstruire(items) {
+    for (const it of this.items) if (it.grille && !items.includes(it)) it.grille.detruire();
+    this.items = items.concat([{titre: "Messages", noeud: this.messages}]);
+    vider(this.barre);
+    vider(this.contenu);
+    this.items.forEach((it, i) => {
+      it.tete = el("button", {type: "button", class: "volet-tete", text: it.titre, onclick: () => this.activer(i)});
+      this.barre.append(it.tete);
+      it.noeud.classList.add("volet");
+      this.contenu.append(it.noeud);
+    });
+    this.activer(0);
+  }
+
+  activer(i) {
+    this.courant = i;
+    this.items.forEach((it, k) => { it.tete.classList.toggle("actif", k === i); it.noeud.hidden = k !== i; });
+    this.rafraichir();
+  }
+
+  rafraichir() {
+    const it = this.items[this.courant];
+    if (it && it.grille) it.grille.planifier();
+  }
+
+  occupe(t) { this.etat.textContent = t; }
+
+  afficher(resultats, duree) {
+    this.grilles = [];
+    const items = [];
+    let json = "";
+    const nb = resultats.filter(r => r.colonnes.length).length;
+    for (const r of resultats) {
+      if (r.colonnes.length) {
+        const g = new Grille(r);
+        this.grilles.push(g);
+        items.push({titre: nb === 1 ? "Résultat" : "Résultat " + this.grilles.length, noeud: g.noeud, grille: g});
+      }
+      if (r.json) json = r.json;
+      this.journal(r.message ? r.message + " · " + r.duree.toFixed(2) + " s" : "OK · " + r.duree.toFixed(2) + " s");
+    }
+    if (json) items.push({titre: "JSON", noeud: zoneTexte(json, true, false)});
+    this.reconstruire(items);
+    const avecGrille = resultats.filter(r => r.colonnes.length);
+    if (avecGrille.length) {
+      const r = avecGrille[avecGrille.length - 1];
+      this.etat.textContent = r.lignes.length + " ligne(s)" +
+        (r.tronque ? " — limite atteinte, d'autres lignes existent" : "") + " · " + duree.toFixed(2) + " s" +
+        (r.message && !r.message.includes("ligne") ? " · " + r.message : "");
+    } else {
+      this.etat.textContent = resultats.filter(r => r.message).map(r => r.message).join(" · ") + " · " + duree.toFixed(2) + " s";
+    }
+    this.btnCsv.disabled = !this.grilles.length;
+  }
+
+  afficherErreur(message) {
+    this.journal("ERREUR : " + message);
+    this.grilles = [];
+    this.erreur.textContent = message;
+    this.reconstruire([{titre: "Erreur", noeud: this.erreur}]);
+    this.etat.textContent = "Erreur";
+    this.btnCsv.disabled = true;
+  }
+
+  exporter() {
+    const it = this.items[this.courant];
+    if (it && it.grille) it.grille.exporterCsv();
+    else if (this.grilles.length) this.grilles[this.grilles.length - 1].exporterCsv();
+  }
+}
+
+/* ======================================================================
+   Éditeur de requêtes (zone de texte + coloration superposée)
+   ====================================================================== */
+
+const INVITES = {
+  sql: "SELECT …   (" + MOD + "Entrée exécute la sélection ou le bloc sous le curseur)",
+  mongo: "db.getCollection(\"nom\").find({})   (" + MOD + "Entrée)",
+  es: "GET index/_search\n{ \"query\": { \"match_all\": {} } }   (" + MOD + "Entrée)",
+};
+
+class Editeur {
+  constructor(langage, t, onglet) {
+    this.langage = langage;
+    this.onglet = onglet;
+    this.attente = false;
+    this.minuteur = null;
+    this.pre = el("pre", {class: "editeur-couleurs", "aria-hidden": "true"});
+    this.ta = el("textarea", {class: "editeur-texte", spellcheck: "false", autocomplete: "off", autocorrect: "off",
+                              autocapitalize: "off", wrap: "off", placeholder: INVITES[langage] || ""});
+    this.noeud = el("div", {class: "editeur"}, this.pre, this.ta);
+    this.ta.value = t;
+    this.ta.addEventListener("input", () => { this.planifier(); this.sauverPlusTard(); });
+    this.ta.addEventListener("scroll", () => this.synchro());
+    this.ta.addEventListener("keydown", ev => this.clavier(ev));
+    this.surligner();
+  }
+
+  get valeur() { return this.ta.value; }
+
+  planifier() {
+    if (this.attente) return;
+    this.attente = true;
+    requestAnimationFrame(() => this.surligner());
+  }
+
+  surligner() {
+    this.attente = false;
+    const t = this.ta.value;
+    if (t.length > 150000) this.pre.textContent = t + "\n";
+    else this.pre.innerHTML = surlignerRequete(t, this.langage) + "\n";   // texte échappé, balises de couleur seulement
+    this.synchro();
+  }
+
+  synchro() {
+    this.pre.scrollTop = this.ta.scrollTop;
+    this.pre.scrollLeft = this.ta.scrollLeft;
+  }
+
+  sauverPlusTard() {
+    clearTimeout(this.minuteur);
+    this.minuteur = setTimeout(() => {
+      api(this.onglet.url + "/editeur", {texte: this.ta.value}).catch(() => null);
+    }, 1500);
+  }
+
+  inserer(t) {
+    this.ta.focus();
+    let ok = false;
+    try { ok = document.execCommand("insertText", false, t); } catch (e) { ok = false; }
+    if (!ok) {
+      this.ta.setRangeText(t, this.ta.selectionStart, this.ta.selectionEnd, "end");
+      this.ta.dispatchEvent(new Event("input"));
+    }
+  }
+
+  clavier(ev) {
+    const seul = !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+    if (ev.key === "Tab" && seul) {
+      ev.preventDefault();
+      this.inserer("    ");
+    } else if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault();
+      this.onglet.executer(ev.shiftKey);
+    } else if (ev.key === "Enter" && seul) {
+      const v = this.ta.value, pos = this.ta.selectionStart;
+      const debut = v.lastIndexOf("\n", pos - 1) + 1;
+      let fin = v.indexOf("\n", pos);
+      if (fin < 0) fin = v.length;
+      const retrait = /^\s*/.exec(v.slice(debut, fin))[0].replace(/\n/g, "");
+      if (retrait) { ev.preventDefault(); this.inserer("\n" + retrait); }
+    }
+  }
+
+  selectionTexte() {
+    const a = this.ta.selectionStart, b = this.ta.selectionEnd;
+    return a !== b ? this.ta.value.slice(a, b) : "";
+  }
+
+  /* Position du curseur en caractères Unicode (comme Python), pas en unités UTF-16. */
+  positionCurseur() {
+    const avant = this.ta.value.slice(0, this.ta.selectionStart);
+    return avant.length - (avant.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g) || []).length;
+  }
+
+  ajouter(t, selectionner) {
+    const actuel = this.ta.value.replace(/\s+$/, "");
+    const debut = actuel.length + (actuel ? 2 : 0);
+    this.ta.value = actuel + (actuel ? "\n\n" : "") + t + "\n";
+    this.ta.focus();
+    if (selectionner) this.ta.setSelectionRange(debut, debut + t.length);
+    else this.ta.setSelectionRange(this.ta.value.length, this.ta.value.length);
+    this.ta.scrollTop = this.ta.scrollHeight;
+    this.surligner();
+    this.sauverPlusTard();
+  }
+}
+
+/* ======================================================================
+   Onglet de connexion : explorateur d'objets, éditeur, résultats
+   ====================================================================== */
+
+class OngletUI {
+  constructor(etat) {
+    this.id = etat.id;
+    this.etat = etat;
+    this.langage = etat.langage;
+    this.url = "/api/onglets/" + etat.id;
+    this.occupe = false;
+
+    this.btnExec = bouton("Exécuter", {accent: true, icone: ["executer", "c-blanc"],
+      infobulle: "Sélection, ou bloc sous le curseur (" + MOD + "Entrée)", onclick: () => this.executer(false)});
+    this.btnTout = bouton("Tout exécuter", {infobulle: "Tout le contenu de l'éditeur (" + MOD + "Maj+Entrée)",
+      onclick: () => this.executer(true)});
+    this.btnStop = bouton("Arrêter", {icone: ["stop", "c-err"], infobulle: "Interrompre la requête en cours",
+      onclick: () => this.interrompre()});
+    this.btnHist = bouton("Historique", {onclick: () => this.menuHistorique()});
+    this.badge = el("span", {class: "badge lecture", text: "LECTURE SEULE"});
+    this.chk = el("input", {type: "checkbox"});
+    this.chk.addEventListener("change", () => this.basculerEcriture());
+    this.lblChk = el("label", {class: "case ecriture",
+      title: "Lecture seule par défaut. Cocher demande une confirmation et ne vaut que pour cet onglet."},
+      this.chk, el("span", {text: "Autoriser l'écriture"}));
+    this.btnValider = bouton("Valider (COMMIT)", {onclick: () => this.valider()});
+    this.btnAnnuler = bouton("Annuler (ROLLBACK)", {danger: true, onclick: () => this.annulerTransaction()});
+    this.info = el("div", {class: "info-connexion discret"});
+    const barre = el("div", {class: "barre-outils"}, this.btnExec, this.btnTout, this.btnStop, this.btnHist,
+                     el("span", {class: "espace12"}), this.badge, this.lblChk, this.btnValider, this.btnAnnuler, this.info);
+    this.bandeau = el("div", {class: "bandeau-ecriture"});
+
+    this.arbre = new Arbre({colonnes: ["Nom", "Détail"], largeurs: "minmax(110px, 1.7fr) minmax(40px, 1fr)",
+                            classe: "arbre-objets", surDouble: n => this.doubleObjet(n),
+                            surMenu: (n, ev) => this.menuObjet(n, ev), surDeplier: n => this.deplier(n)});
+    const recharger = bouton("", {plat: true, classe: "btn-icone", icone: ["actualiser", "c-texte2"],
+                                  infobulle: "Recharger les objets", onclick: () => this.chargerRacines()});
+    this.gauche = el("div", {class: "objets"},
+                     el("div", {class: "rangee"}, el("div", {class: "section", text: "Objets"}), el("span", {class: "espaceur"}), recharger),
+                     this.arbre.noeud);
+    this.editeur = new Editeur(this.langage, etat.editeur || "", this);
+    this.resultats = new VueResultats();
+    this.zoneEditeur = el("div", {class: "zone-editeur"}, this.editeur.noeud);
+    const droite = el("div", {class: "pile-v"}, this.zoneEditeur, poignee("v", this.zoneEditeur, 80), this.resultats.noeud);
+    const corps = el("div", {class: "pile-h corps-onglet"}, this.gauche, poignee("h", this.gauche, 160), droite);
+    this.pane = el("div", {class: "onglet-connexion"}, barre, this.bandeau, corps);
+
+    this.titreEl = el("span", {class: "onglet-titre"});
+    const fermer = el("button", {type: "button", class: "onglet-fermer", title: "Fermer l'onglet (Alt+W)", text: "×"});
+    fermer.addEventListener("click", ev => { ev.stopPropagation(); fermerOnglet(this.id); });
+    this.tete = el("div", {class: "onglet-tete", role: "tab"}, pastille(etat.moteur), this.titreEl, fermer);
+    this.majEtat(etat);
+    this.chargerRacines();
+  }
+
+  majEtat(etat) {
+    if (etat) this.etat = etat;
+    const e = this.etat;
+    this.badge.textContent = e.ecriture ? "ÉCRITURE AUTORISÉE" : "LECTURE SEULE";
+    this.badge.className = "badge " + (e.ecriture ? "ecriture" : "lecture");
+    this.btnValider.hidden = !e.transac;
+    this.btnAnnuler.hidden = !e.transac;
+    this.btnValider.disabled = !(e.transac && e.en_transaction && !this.occupe);
+    this.btnAnnuler.disabled = !(e.transac && e.en_transaction && !this.occupe);
+    this.bandeau.textContent = e.bandeau || "";
+    this.bandeau.hidden = !e.ecriture;
+    this.chk.checked = !!e.ecriture;
+    this.lblChk.classList.toggle("coche", !!e.ecriture);
+    this.btnExec.disabled = this.occupe;
+    this.btnTout.disabled = this.occupe;
+    this.btnStop.disabled = !this.occupe;
+    this.chk.disabled = this.occupe;
+    this.titreEl.textContent = e.titre;
+    this.tete.title = e.infobulle || "";
+    this.majInfo();
+  }
+
+  majInfo() {
+    let restant = "";
+    if (this.etat.expire) {
+      const reste = this.etat.expire - Date.now() / 1000;
+      restant = " · compte temporaire, " + (reste <= 0 ? "expiré" : "encore " + dureeLisible(reste));
+    }
+    this.info.textContent = this.etat.info + restant;
+    this.info.title = this.info.textContent;
+  }
+
+  /* --- explorateur d'objets --- */
+  noeudObjet(n) {
+    const couleur = ["schema", "base", "bases"].includes(n.genre) ? "mc-" + this.etat.moteur : "c-texte2";
+    return {id: "o" + (++compteur), genre: n.genre, obj: n, cols: [n.nom, n.info],
+            icone: [ICONES_NOEUDS[n.genre] || "champ", couleur],
+            gras: n.info === "base courante" || n.info === "schéma courant",
+            feuille: n.feuille, enfants: n.feuille ? [] : null, infobulles: [null, n.info || null]};
+  }
+
+  noeudSimple(t, detail, classe, infobulle) {
+    return {id: "o" + (++compteur), cols: [t, detail || ""], feuille: true, grise: classe === "grise",
+            classe: classe === "grise" ? "" : (classe || ""), infobulles: infobulle ? [infobulle, infobulle] : null};
+  }
+
+  async chargerRacines() {
+    this.arbre.definir([this.noeudSimple("Chargement…", "", "grise")]);
+    let d;
+    try { d = await api(this.url + "/racines"); } catch (e) { d = {erreur: e.message}; }
+    if (d.erreur) {
+      this.arbre.definir([this.noeudSimple("Erreur", "", "c-err", d.erreur)]);
+      this.resultats.afficherErreur(d.erreur);
+      return;
+    }
+    const noeuds = d.noeuds.map(n => this.noeudObjet(n));
+    this.arbre.definir(noeuds);
+    if (noeuds.length <= 3) {
+      const n = noeuds.find(x => x.genre === "schema" || x.genre === "base");
+      if (n) this.arbre.basculer(n, true);
+    }
+  }
+
+  deplier(n) {
+    if (n.charge || n.feuille || !n.obj) return;
+    n.charge = true;
+    n.enfants = [this.noeudSimple("Chargement…", "", "grise")];
+    api(this.url + "/enfants", {noeud: n.obj}).catch(e => ({erreur: e.message})).then(d => {
+      if (d.erreur) {
+        n.enfants = [this.noeudSimple("Erreur", d.erreur.split("\n")[0], "c-err", d.erreur)];
+        n.charge = false;
+      } else {
+        n.enfants = d.noeuds.map(x => this.noeudObjet(x));
+        if (!n.enfants.length) n.enfants = [this.noeudSimple("(vide)", "", "grise")];
+      }
+      this.arbre.rendu();
+    });
+  }
+
+  doubleObjet(n) {
+    const o = n.obj;
+    if (!o) return;
+    if (["table", "vue", "collection", "index", "alias"].includes(o.genre)) this.lancerModele(o, "select");
+    else if (o.genre === "base" && this.langage === "sql") {
+      if (o.nom !== this.etat.base_courante) this.ouvrirAutreBase(o.nom);
+    } else if (o.genre === "colonne" || o.genre === "champ") this.editeur.inserer(o.nom);
+    else if (!n.feuille) this.arbre.basculer(n);
+  }
+
+  menuObjet(n, ev) {
+    const o = n.obj;
+    if (!o) return;
+    const items = [];
+    if (["table", "vue", "collection", "index", "alias"].includes(o.genre)) {
+      items.push({libelle: "Afficher les premières lignes", action: () => this.lancerModele(o, "select")});
+      items.push({libelle: "Compter", action: () => this.lancerModele(o, "count")}, "-");
+    }
+    if (o.genre === "base" && this.langage === "sql" && o.nom !== this.etat.base_courante) {
+      items.push({libelle: "Ouvrir cette base dans un nouvel onglet", action: () => this.ouvrirAutreBase(o.nom)});
+    }
+    items.push({libelle: "Insérer le nom dans l'éditeur", action: () => this.editeur.inserer(o.nom)});
+    items.push({libelle: "Copier le nom", action: () => copierTexte(o.nom)});
+    if (o.complet) items.push({libelle: "Copier le nom complet (" + o.complet + ")", action: () => copierTexte(o.complet)});
+    menu(ev.clientX, ev.clientY, items);
+  }
+
+  async lancerModele(noeud, genre) {
+    let d;
+    try { d = await api(this.url + "/modele", {noeud, genre}); } catch (e) { return avertir(e.message); }
+    if (d.erreur) return avertir(d.erreur);
+    if (d.etat) this.majEtat(d.etat);
+    if (d.texte) {
+      this.editeur.ajouter(d.texte, true);
+      this.executer(false);
+    }
+  }
+
+  ouvrirAutreBase(nom) {
+    connecter({origine: this.id, base_courante: nom}, {libelle: this.etat.base_nom + " / " + nom, compte: ""});
+  }
+
+  /* --- exécution --- */
+  async executer(tout) {
+    if (this.occupe) return;
+    const corps = {texte: this.editeur.valeur, selection: this.editeur.selectionTexte() || null,
+                   position: this.editeur.positionCurseur(), tout: !!tout, confirmations: []};
+    clearTimeout(this.editeur.minuteur);
+    this.occupe = true;
+    this.majEtat();
+    const avant = this.resultats.etat.textContent;
+    this.resultats.occupe("Exécution…");
+    try {
+      let d = await api(this.url + "/executer", corps);
+      while (d.question) {
+        this.occupe = false;
+        this.majEtat();
+        if (!(await question(d.question, false))) { this.resultats.occupe(avant); return; }
+        this.occupe = true;
+        this.majEtat();
+        corps.confirmations.push(d.drapeau);
+        d = await api(this.url + "/executer", corps);
+      }
+      if (d.rien) this.resultats.occupe(avant);
+      else if (d.erreur) this.resultats.afficherErreur(d.erreur);
+      else if (d.resultats) this.resultats.afficher(d.resultats, d.duree || 0);
+      if (d.etat) this.etat = d.etat;
+    } catch (e) {
+      this.resultats.afficherErreur(e.message);
+    } finally {
+      this.occupe = false;
+      this.majEtat();
+    }
+  }
+
+  async interrompre() {
+    try {
+      const d = await api(this.url + "/interrompre", {});
+      this.resultats.occupe(d.erreur ? d.erreur : "Interruption demandée…");
+    } catch (e) {
+      this.resultats.occupe(e.message);
+    }
+  }
+
+  menuHistorique() {
+    const h = (this.etat.historique || []).slice().reverse();
+    const items = h.length ? h.map(t => {
+      const court = t.split(/\s+/).filter(Boolean).join(" ");
+      return {libelle: court.slice(0, 90) + (court.length > 90 ? "…" : ""), action: () => this.editeur.ajouter(t, false)};
+    }) : [{libelle: "(vide)", actif: false}];
+    const r = this.btnHist.getBoundingClientRect();
+    menu(r.left, r.bottom + 2, items);
+  }
+
+  /* --- écriture et transactions --- */
+  async basculerEcriture() {
+    const coche = this.chk.checked;
+    if (coche) {
+      const oui = await boite(this.etat.question_ecriture, {icone: "avertissement", boutons: [
+        {libelle: "Oui", valeur: true, danger: true}, {libelle: "Non", valeur: false, defaut: true, echap: true}]});
+      if (!oui) { this.chk.checked = false; return; }
+    } else if (this.etat.en_transaction) {
+      if ((await this.demanderFinTransaction("revenir en lecture seule")) === null) { this.chk.checked = true; return; }
+    }
+    this.occupe = true;
+    this.majEtat();
+    let d;
+    try { d = await api(this.url + "/ecriture", {oui: coche}); } catch (e) { d = {erreur: e.message}; }
+    this.occupe = false;
+    if (d.etat) this.etat = d.etat;
+    this.majEtat();
+    if (d.erreur) avertir(d.erreur);
+  }
+
+  /* true = validée, false = annulée, null = l'utilisateur renonce. */
+  async demanderFinTransaction(action) {
+    const choix = await boite("Une transaction est en cours sur " + this.etat.base_nom + ".\nQue faire avant de " + action + " ?",
+      {icone: "avertissement", boutons: [{libelle: "Valider (COMMIT)", valeur: "commit", accent: true},
+                                        {libelle: "Annuler (ROLLBACK)", valeur: "rollback", danger: true},
+                                        {libelle: "Ne rien faire", valeur: null, defaut: true, echap: true}]});
+    if (!choix) return null;
+    let d;
+    try { d = await api(this.url + "/" + choix, {}); } catch (e) { d = {erreur: e.message}; }
+    if (d.erreur) { await avertir(d.erreur); return null; }
+    if (d.etat) this.majEtat(d.etat);
+    return choix === "commit";
+  }
+
+  async valider() {
+    let d;
+    try { d = await api(this.url + "/commit", {}); } catch (e) { d = {erreur: e.message}; }
+    if (d.erreur) return avertir(d.erreur);
+    this.resultats.journal("COMMIT effectué");
+    this.resultats.occupe("Modifications enregistrées (COMMIT).");
+    this.majEtat(d.etat);
+  }
+
+  async annulerTransaction() {
+    let d;
+    try { d = await api(this.url + "/rollback", {}); } catch (e) { d = {erreur: e.message}; }
+    if (d.erreur) return avertir(d.erreur);
+    this.resultats.journal("ROLLBACK effectué");
+    this.resultats.occupe("Modifications annulées (ROLLBACK).");
+    this.majEtat(d.etat);
+  }
+}
+
+/* ======================================================================
+   Onglets de droite : « Fiche » + une connexion par onglet
+   ====================================================================== */
+
+const Onglets = {barre: null, contenu: null, ui: new Map(), courant: "fiche", teteFiche: null};
+
+function initialiserOnglets() {
+  Onglets.ui.clear();
+  Onglets.courant = "fiche";
+  Onglets.teteFiche = el("div", {class: "onglet-tete actif", role: "tab"}, icone("info", "c-texte2"),
+                         el("span", {class: "onglet-titre", text: "Fiche"}));
+  Onglets.teteFiche.addEventListener("click", () => activerOnglet("fiche"));
+  Onglets.barre.append(Onglets.teteFiche);
+  Onglets.contenu.append(Fiche.pane);
+}
+
+function ajouterOnglet(etat, activer) {
+  const o = new OngletUI(etat);
+  Onglets.ui.set(o.id, o);
+  o.tete.addEventListener("click", () => activerOnglet(o.id));
+  o.tete.addEventListener("auxclick", ev => { if (ev.button === 1) { ev.preventDefault(); fermerOnglet(o.id); } });
+  Onglets.barre.append(o.tete);
+  o.pane.hidden = true;
+  Onglets.contenu.append(o.pane);
+  if (activer) activerOnglet(o.id);
+  return o;
+}
+
+function activerOnglet(id) {
+  Onglets.courant = id;
+  Onglets.teteFiche.classList.toggle("actif", id === "fiche");
+  Fiche.pane.hidden = id !== "fiche";
+  for (const o of Onglets.ui.values()) {
+    const actif = o.id === id;
+    o.tete.classList.toggle("actif", actif);
+    o.pane.hidden = !actif;
+  }
+  const o = Onglets.ui.get(id);
+  if (o) {
+    o.resultats.rafraichir();
+    o.tete.scrollIntoView({block: "nearest", inline: "nearest"});
+    setTimeout(() => o.editeur.ta.focus({preventScroll: true}), 0);
+  }
+}
+
+async function fermerOnglet(id) {
+  const o = Onglets.ui.get(id);
+  if (!o) return;
+  if (o.etat.en_transaction && (await o.demanderFinTransaction("fermer l'onglet")) === null) return;
+  let d;
+  try { d = await api(o.url + "/fermer", {}); } catch (e) { return avertir(e.message); }
+  if (d.transaction) {
+    o.majEtat(d.etat);
+    if ((await o.demanderFinTransaction("fermer l'onglet")) === null) return;
+    return fermerOnglet(id);
+  }
+  if (d.erreur && d.erreur.indexOf("fermé") < 0) return avertir(d.erreur);
+  const liste = [...Onglets.ui.keys()];
+  const k = liste.indexOf(id);
+  o.tete.remove();
+  o.pane.remove();
+  Onglets.ui.delete(id);
+  if (Onglets.courant === id) {
+    const voisins = [...Onglets.ui.keys()];
+    activerOnglet(voisins.length ? voisins[Math.min(Math.max(0, k - 1), voisins.length - 1)] : "fiche");
+  }
+}
+
+/* Avant une déconnexion ou un arrêt : chaque transaction en cours est validée ou annulée, sinon on renonce. */
+async function terminerTransactions() {
+  for (const o of Onglets.ui.values()) {
+    if (o.etat.en_transaction) {
+      activerOnglet(o.id);
+      if ((await o.demanderFinTransaction("fermer l'onglet")) === null) return false;
+    }
+  }
+  return true;
+}
+
+/* ======================================================================
+   Connexion à une base
+   ====================================================================== */
+
+/* corps : {base, compte} | {base, identifiants} | {manuelle} | {origine, base_courante}.
+   rappels : saisie(message) (erreur de champ), echec(), succes(). Renvoie true si l'onglet est ouvert. */
+async function connecter(corps, quoi, rappels) {
+  rappels = rappels || {};
+  corps.confirmations = [];
+  statut("Connexion à " + quoi.libelle + (quoi.compte ? " avec " + quoi.compte : "") + "…");
+  occupe(true);
+  try {
+    let d = await api("/api/connecter", corps);
+    for (;;) {
+      if (d.question && !d.reprise) {
+        occupe(false);
+        const oui = await question(d.question, d.defaut !== "non");
+        occupe(true);
+        if (!oui) { statut(""); if (rappels.echec) rappels.echec(); return false; }
+        corps.confirmations.push(d.drapeau);
+        d = await api("/api/connecter", corps);
+        continue;
+      }
+      if (d.reprise) {
+        occupe(false);
+        const oui = await question(d.question, false);
+        occupe(true);
+        d = await api("/api/reprise", {reprise: d.reprise, autoriser: oui});
+        if (d.abandon) { statut(""); if (rappels.echec) rappels.echec(); return false; }
+        continue;
+      }
+      break;
+    }
+    statut("");
+    if (d.erreur_saisie) {
+      if (rappels.saisie) rappels.saisie(d.erreur_saisie); else await avertir(d.erreur_saisie);
+      return false;
+    }
+    if (d.info) { occupe(false); await informer(d.info); occupe(true); return false; }
+    if (d.erreur) {
+      occupe(false);
+      await avertir(d.erreur);
+      occupe(true);
+      if (rappels.echec) rappels.echec();
+      return false;
+    }
+    ajouterOnglet(d.onglet, true);
+    statut(d.statut, 6000);
+    if (rappels.succes) rappels.succes();
+    return true;
+  } catch (e) {
+    statut("");
+    occupe(false);
+    await avertir(e.message);
+    occupe(true);
+    if (rappels.echec) rappels.echec();
+    return false;
+  } finally {
+    occupe(false);
+  }
+}
+
+function connecterCompte(b, c) {
+  if (!c.connectable) return informer("Le mot de passe de " + (c.libelle || c.nom) + " n'est pas lisible : choisissez un autre compte.");
+  return connecter({base: b.id, compte: c.k}, {libelle: b.nom, compte: c.libelle || c.nom});
+}
+
+function ouvrirVault(url) {
+  if (!/^https?:\/\//i.test(url || "")) { informer("Pas de page Vault pour cette base."); return; }
+  window.open(url, "_blank", "noopener,noreferrer");
+  statut("Ouvert dans le navigateur : " + url, 8000);
+}
+
+function dialogueIdentifiants(b) {
+  const dl = dialogue("DBaaS Explorer - autre compte", {classe: "etroit"});
+  const util = champ({placeholder: "utilisateur de la base"});
+  const mdp = champ({type: "password", placeholder: "tapé ici, gardé en mémoire le temps de la connexion seulement"});
+  const schema = champ({placeholder: "facultatif : schéma courant après la connexion (sinon celui du compte)"});
+  const err = el("div", {class: "erreur"});
+  const form = formulaire();
+  ligneForm(form, "Utilisateur", util);
+  ligneForm(form, "Mot de passe", mdp);
+  if (b.moteur === "oracle") ligneForm(form, "Schéma", schema);
+  dl.corps.append(el("p", {class: "discret", text: "Se connecter à " + b.nom + " (" + b.libelle_moteur + ", " + (b.hote_aff || "?") +
+    ") avec un compte qui n'est pas dans Vault. Rien n'est enregistré : le mot de passe reste en mémoire le temps de la " +
+    "connexion, puis il est oublié."}), form, err);
+  const valider = () => {
+    if (!util.value.trim()) { err.textContent = "Indiquez l'utilisateur."; util.focus(); return; }
+    const s = b.moteur === "oracle" ? schema.value.trim() : "";
+    if (s && !/^[A-Za-z][A-Za-z0-9_$#]{0,127}$/.test(s) && !/^"[^"\x00-\x1f]{1,128}"$/.test(s)) {
+      err.textContent = "Nom de schéma Oracle invalide : " + s.slice(0, 60) + "\nLettres, chiffres, _ $ # (ou un nom exact entre guillemets).";
+      return;
+    }
+    const ident = {utilisateur: util.value.trim(), mdp: mdp.value, schema: s};
+    mdp.value = "";
+    dl.fermer();
+    connecter({base: b.id, identifiants: ident}, {libelle: b.nom, compte: ident.utilisateur});
+  };
+  for (const c of [util, mdp, schema]) c.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); valider(); } });
+  dl.bas.append(bouton("Annuler", {onclick: () => { mdp.value = ""; dl.fermer(); }}), bouton("Se connecter", {accent: true, onclick: valider}));
+  dl.d.addEventListener("close", () => { mdp.value = ""; });
+  dl.ouvrir();
+  util.focus();
+}
+
+function dialogueManuelle() {
+  const dl = dialogue("DBaaS Explorer - connexion manuelle", {classe: "moyen"});
+  const c = {
+    moteur: selection(MOTEURS.map(m => [m, NOMS_MOTEURS[m]])),
+    url: champ({placeholder: "https://hote:9200"}),
+    hote: champ({placeholder: "nom du serveur ou adresse IP"}),
+    hotes: champ({placeholder: "hote1:27017,hote2:27017"}),
+    port: champ(),
+    instance: champ({placeholder: "facultatif : instance nommée (sans port, trouvée par SQL Browser)"}),
+    genre_svc: selection([["service", "Service"], ["sid", "SID"]]),
+    service: champ({placeholder: "nom du service Oracle (ou SID)"}),
+    schema: champ({placeholder: "facultatif : schéma courant après la connexion (sinon celui du compte)"}),
+    protocole: selection([["tcps", "TCPS (TLS)"], ["tcp", "TCP (sans TLS)"]]),
+    nom_base: champ(),
+    source_auth: champ({placeholder: "admin"}),
+    replica: champ({placeholder: "facultatif : nom du replica set"}),
+    sslmode: selection([["verify-full", "verify-full"], ["require", "require"], ["prefer", "prefer"], ["disable", "disable"]], "require"),
+    util: champ(),
+    mdp: champ({type: "password", placeholder: "tapé ici, gardé en mémoire le temps de la connexion seulement"}),
+  };
+  const caFichier = champFichier();
+  const caNom = el("span", {class: "discret"});
+  const caRetirer = bouton("Retirer", {plat: true});
+  let caJoint = null, caLecture = null;
+  const majCa = () => {
+    caNom.textContent = caJoint ? "joint : " + caJoint.nom : "facultatif : autorité de cette base, en plus de cert/global.pem (rien n'est rangé)";
+    caRetirer.hidden = !caJoint;
+  };
+  caFichier.addEventListener("change", () => {
+    const f = caFichier.files[0];
+    if (!f) return;
+    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = "Fichier trop gros (2 Mo au plus) : " + f.name; caFichier.value = ""; return; }
+    caLecture = lireBase64(f).then(b64 => { caJoint = {nom: f.name, contenu: b64}; majCa(); })
+                             .catch(e => { err.textContent = e.message; });
+  });
+  caRetirer.addEventListener("click", () => { caJoint = null; caFichier.value = ""; majCa(); });
+  const tls = caseACocher("TLS", true);
+  const form = formulaire();
+  const lignes = {};
+  const ajouter = (cle, libelle, ...champs) => { lignes[cle] = ligneForm(form, libelle, ...champs); };
+  ajouter("moteur", "Moteur", c.moteur);
+  ajouter("url", "Adresse", c.url);
+  ajouter("hote", "Hôte", c.hote);
+  ajouter("hotes", "Hôtes", c.hotes);
+  ajouter("port", "Port", c.port);
+  ajouter("instance", "Instance", c.instance);
+  ajouter("service", "Service / SID", el("div", {class: "rangee pleine"}, c.genre_svc, c.service));
+  ajouter("schema", "Schéma", c.schema);
+  ajouter("protocole", "Protocole", c.protocole);
+  ajouter("nom_base", "Base", c.nom_base);
+  ajouter("source_auth", "Base d'authentification", c.source_auth);
+  ajouter("replica", "Replica set", c.replica);
+  ajouter("sslmode", "sslmode", c.sslmode);
+  ajouter("tls", "", tls.l);
+  ajouter("util", "Utilisateur", c.util);
+  ajouter("mdp", "Mot de passe", c.mdp);
+  ajouter("ca", "Certificat", el("div", {class: "pile-champs"}, caFichier, el("div", {class: "rangee"}, caNom, caRetirer)));
+  const err = el("div", {class: "erreur"});
+  dl.corps.append(el("p", {class: "discret", text: "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien " +
+    "n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les " +
+    "requêtes, comme pour les autres bases."}), form, err);
+  const visibles = {postgres: ["hote", "port", "nom_base", "sslmode", "ca"],
+                    oracle: ["hote", "port", "service", "schema", "protocole", "ca"],
+                    mssql: ["hote", "port", "instance", "nom_base", "tls"],
+                    mongo: ["hotes", "source_auth", "replica", "tls", "ca"],
+                    elastic: ["url", "ca"]};
+  const moteurChange = () => {
+    const m = c.moteur.value;
+    for (const [cle, [l, v]] of Object.entries(lignes)) {
+      const vis = ["moteur", "util", "mdp"].includes(cle) || visibles[m].includes(cle);
+      l.hidden = !vis;
+      v.hidden = !vis;
+    }
+    c.port.placeholder = m === "oracle" ? "1521 (TCP) ou 2484 (TCPS)" : (PORTS_DEFAUT[m] || "");
+    c.nom_base.placeholder = m === "mssql" ? "facultatif" : "postgres";
+    tls.l.querySelector("span").textContent = m === "mssql" ? "Exiger le chiffrement (pymssql ne vérifie pas le certificat)" : "TLS";
+    err.textContent = "";
+  };
+  c.moteur.addEventListener("change", moteurChange);
+  const valeurs = () => {
+    const v = {};
+    for (const [k, w] of Object.entries(c)) v[k] = w.value;
+    v.tls = tls.c.checked;
+    v.ca_nom = caJoint ? caJoint.nom : "";
+    v.ca_contenu = caJoint ? caJoint.contenu : "";
+    return v;
+  };
+  const remplir = v => {
+    for (const [k, w] of Object.entries(c)) if (v[k] !== undefined && v[k] !== null) w.value = v[k];
+    tls.c.checked = v.tls !== false;
+    caJoint = v.ca_contenu ? {nom: v.ca_nom, contenu: v.ca_contenu} : null;
+  };
+  let ratee = false, enCours = false, reussie = false;
+  if (E.manuelleRatee) { remplir(E.manuelleRatee); ratee = true; }
+  moteurChange();
+  majCa();
+  if (ratee) err.textContent = "La connexion précédente n'a pas abouti : corrigez puis relancez.";
+  const btnOk = bouton("Se connecter", {accent: true});
+  const valider = async () => {
+    if (enCours) return;
+    enCours = true;
+    btnOk.disabled = true;
+    err.textContent = "";
+    if (caLecture) await caLecture;
+    const v = valeurs();
+    await connecter({manuelle: v}, {libelle: (v.hote || v.hotes || v.url || "la base").trim(), compte: v.util.trim()}, {
+      saisie: m => { err.textContent = m; },
+      echec: () => {
+        ratee = true;
+        E.manuelleRatee = Object.assign({}, v, {mdp: ""});
+        err.textContent = "La connexion précédente n'a pas abouti : corrigez puis relancez.";
+      },
+      succes: () => { reussie = true; E.manuelleRatee = null; dl.fermer(); },
+    });
+    enCours = false;
+    btnOk.disabled = false;
+  };
+  btnOk.addEventListener("click", valider);
+  for (const w of Object.values(c)) {
+    if (w.tagName === "INPUT") w.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); valider(); } });
+  }
+  dl.d.addEventListener("close", () => {
+    if (!reussie && ratee) E.manuelleRatee = Object.assign({}, valeurs(), {mdp: ""});
+    c.mdp.value = "";
+  });
+  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), btnOk);
+  dl.ouvrir();
+  (ratee ? c.mdp : c.moteur).focus();
+}
+
+/* ======================================================================
+   Inventaire (arbre de gauche)
+   ====================================================================== */
+
+const Inv = {arbre: null, recherche: null, moteur: null, avancement: null, noeuds: []};
+
+function construireInventaire() {
+  Inv.recherche = el("input", {type: "search", class: "champ recherche", spellcheck: "false", autocomplete: "off",
+                               placeholder: "Rechercher : nom, hôte, compte, namespace… (" + MOD + "F)"});
+  Inv.recherche.addEventListener("input", () => filtrerInventaire());
+  Inv.moteur = selection([["", "Tous les moteurs"]].concat(MOTEURS.map(m => [m, NOMS_MOTEURS[m]]), [["inconnu", "Autres"]]));
+  Inv.moteur.addEventListener("change", () => filtrerInventaire());
+  Inv.avancement = el("div", {class: "discret"});
+  Inv.arbre = new Arbre({colonnes: ["Nom", "Moteur", "Hôte"], largeurs: "minmax(120px, 2.3fr) minmax(64px, 1fr) minmax(50px, 1.3fr)",
+                         classe: "arbre-inventaire", surSelection: selectionInventaire, surDouble: doubleInventaire,
+                         surMenu: menuInventaire});
+  return el("div", {class: "panneau-inventaire"}, el("div", {class: "rangee"}, Inv.recherche, Inv.moteur), Inv.avancement, Inv.arbre.noeud);
+}
+
+function noeudsInventaire(inv) {
+  const racines = [], vaults = new Map(), parNs = new Map();
+  const vaultNoeud = vid => {
+    if (!vaults.has(vid)) {
+      const n = {id: "v:" + vid, genre: "vault", obj: vid, vid, cols: ["Vault " + hoteUrl(vid), "autre Vault", ""],
+                 icone: ["cle", "c-accent"], gras: true, ouvertDefaut: true, enfants: [],
+                 infobulles: [vid + "\nJeton en mémoire seulement"]};
+      vaults.set(vid, n);
+      racines.push(n);
+    }
+    return vaults.get(vid);
+  };
+  for (const r of inv.namespaces) {
+    const n = {id: "ns:" + r.vid + "|" + r.ns, genre: "ns", obj: r.ns, vid: r.vid, gras: true, ouvertDefaut: true, enfants: [],
+               cols: [r.ns ? r.ns.split("/").pop() : "(racine)", "", ""], icone: ["ns", "c-ambre"], classesCols: [], iconesCols: [],
+               infobulles: ["Namespace " + (r.ns || "(racine)") + (r.vid ? "\nVault " + r.vid : ""), r.notes.join("\n")]};
+    if (r.etat === "analyse") { n.cols[1] = "analyse…"; n.iconesCols[1] = ["sablier", "c-texte3"]; n.classesCols[1] = "discret"; }
+    else if (r.etat === "refuse") { n.cols[1] = "accès refusé"; n.iconesCols[1] = ["interdit", "c-err"]; n.classesCols[1] = "c-err"; }
+    else { n.cols[1] = r.bases.length ? r.bases.length + " base(s)" : "aucune base"; n.classesCols[1] = "discret"; }
+    const parentNs = r.ns.includes("/") ? r.ns.split("/").slice(0, -1).join("/") : null;
+    let parent = parentNs !== null ? parNs.get(r.vid + "|" + parentNs) : null;
+    if (!parent && r.vid) parent = vaultNoeud(r.vid);
+    (parent ? parent.enfants : racines).push(n);
+    parNs.set(r.vid + "|" + r.ns, n);
+    for (const b of r.bases) {
+      const nb = {id: "b:" + b.id, genre: "base", obj: b, cols: [b.nom, b.libelle_moteur, b.hote], pastille: b.moteur,
+                  grise: b.moteur === "inconnu", infobulles: [b.infobulle], enfants: []};
+      for (const c of b.comptes) {
+        nb.enfants.push({id: "c:" + b.id + ":" + c.k, genre: "compte", obj: c, base: b, cols: [c.libelle, c.type_court, ""],
+                         icone: [c.connectable ? "cle" : "compte", c.connectable ? "c-accent" : "c-texte3"],
+                         grise: !c.connectable, infobulles: [c.infobulle], feuille: true});
+      }
+      if (!nb.enfants.length) nb.feuille = true;
+      n.enfants.push(nb);
+    }
+  }
+  return racines;
+}
+
+function filtrerInventaire() {
+  const mots = Inv.recherche.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const moteur = Inv.moteur.value;
+  const visite = n => {
+    let visibleEnfant = false;
+    for (const e of n.enfants || []) if (visite(e)) visibleEnfant = true;
+    let visible;
+    if (n.genre === "base") {
+      const ok = (!moteur || n.obj.moteur === moteur) && mots.every(m => n.obj.recherche.includes(m));
+      if (ok && mots.length) for (const e of n.enfants) e.cache = false;
+      visible = ok || (visibleEnfant && (!moteur || n.obj.moteur === moteur));
+    } else if (n.genre === "compte") {
+      const cible = (n.obj.libelle + " " + n.obj.nom + " " + n.base.recherche).toLowerCase();
+      visible = (!moteur || n.base.moteur === moteur) && mots.every(m => cible.includes(m));
+    } else if (n.genre === "ns") {
+      const propre = mots.length > 0 && !moteur && mots.every(m => (n.obj || "(racine)").toLowerCase().includes(m));
+      visible = visibleEnfant || propre || (!mots.length && !moteur);
+    } else if (n.genre === "vault") {
+      visible = visibleEnfant || (!mots.length && !moteur);
+    } else visible = true;
+    n.cache = !visible;
+    if (mots.length && visible && (n.genre === "ns" || n.genre === "vault")) Inv.arbre.ouverts.set(n.id, true);
+    return visible;
+  };
+  for (const r of Inv.noeuds) visite(r);
+  Inv.arbre.definir(Inv.noeuds);
+}
+
+function selectionInventaire(n) {
+  if (n.genre === "base") {
+    if (!Fiche.base || Fiche.base.id !== n.obj.id) afficherFiche(n.obj.id);
+  } else if (n.genre === "compte") {
+    if (!Fiche.base || Fiche.base.id !== n.base.id) afficherFiche(n.base.id, n.obj.k);
+    else choisirCompte(n.obj.k);
+  } else if (n.genre === "ns") vueEnsemble(n.obj, n.vid);
+  else if (n.genre === "vault") vueEnsemble(null, n.vid);
+  activerOnglet("fiche");
+}
+
+function doubleInventaire(n) {
+  if (n.genre === "compte") { connecterCompte(n.base, n.obj); return; }
+  if (n.genre === "base") {
+    const ok = n.obj.comptes.filter(c => c.connectable);
+    if (ok.length === 1) connecterCompte(n.obj, ok[0]);
+  }
+  Inv.arbre.basculer(n);
+}
+
+function menuInventaire(n, ev) {
+  const items = [];
+  if (n.genre === "base") {
+    const b = n.obj;
+    items.push({libelle: "Se connecter avec", sous: b.comptes.length
+      ? b.comptes.map(c => ({libelle: (c.libelle || c.nom) + "  (" + c.libelle_origine + ")", actif: c.connectable,
+                             action: () => connecterCompte(b, c)}))
+      : [{libelle: "(aucun compte visible)", actif: false}]});
+    items.push({libelle: "Se connecter avec un autre compte…", actif: b.moteur !== "inconnu", action: () => dialogueIdentifiants(b)});
+    items.push({libelle: "Copier la chaîne de connexion (sans mot de passe)", action: () => copierTexte(b.chaine_copie)});
+    items.push({libelle: "Copier le chemin Vault", action: () => copierTexte(b.chemin_vault)});
+    items.push({libelle: "Ouvrir dans Vault", actif: !!b.url_vault, action: () => ouvrirVault(b.url_vault)});
+  } else if (n.genre === "compte") {
+    const c = n.obj, b = n.base;
+    items.push({libelle: "Se connecter", actif: c.connectable, action: () => connecterCompte(b, c)});
+    if (c.utilisateur) items.push({libelle: "Copier l'utilisateur", action: () => copierTexte(c.utilisateur)});
+    if (c.chemin) items.push({libelle: "Copier le chemin Vault", action: () => copierTexte(c.chemin)});
+    if (b.source === "database" || b.source === "kv") {
+      items.push({libelle: "Ouvrir dans Vault", actif: !!c.url_vault, action: () => ouvrirVault(c.url_vault)});
+    }
+  } else if (n.genre === "ns") {
+    items.push({libelle: "Copier le nom du namespace", action: () => copierTexte(n.obj || "")});
+  } else if (n.genre === "vault") {
+    items.push({libelle: "Copier l'adresse", action: () => copierTexte(n.obj)});
+    items.push({libelle: "Retirer ce Vault de l'inventaire", action: () => retirerVault(n.obj)});
+  }
+  if (items.length) menu(ev.clientX, ev.clientY, items);
+}
+
+async function rafraichirInventaire() {
+  const d = await api("/api/inventaire?depuis=" + E.versionInv);
+  if (d.erreur) { statut(d.erreur); return; }
+  if (d.inchange) return;
+  E.versionInv = d.version;
+  E.inv = d;
+  Inv.noeuds = noeudsInventaire(d);
+  filtrerInventaire();
+  Inv.avancement.textContent = d.avancement;
+  if (d.entete && E.lblVault) E.lblVault.textContent = d.entete;
+  if (!Fiche.base) vueEnsemble(Fiche.vue.ns, Fiche.vue.vid);
+  if (d.fini) {
+    if (E.finVu === false) statut("Analyse de Vault terminée", 5000);
+    E.finVu = true;
+  } else E.finVu = false;
+}
+
+function sonder() {
+  clearTimeout(E.sondage);
+  const tour = async () => {
+    try { await rafraichirInventaire(); } catch (e) { statut(e.message); }
+    if (!E.inv || !E.inv.fini) E.sondage = setTimeout(tour, 800);
+  };
+  tour();
+}
+
+async function lancerAnalyse() {
+  let d;
+  try { d = await api("/api/analyser", {}); } catch (e) { return avertir(e.message); }
+  if (d.erreur) return avertir(d.erreur);
+  E.finVu = false;
+  E.versionInv = -1;
+  vueEnsemble();
+  sonder();
+}
+
+async function retirerVault(url) {
+  let d;
+  try { d = await api("/api/vaults/retirer", {url}); } catch (e) { return avertir(e.message); }
+  if (d.info) return informer(d.info);
+  if (d.erreur) return avertir(d.erreur);
+  await rafraichirEtat();
+  vueEnsemble();
+  sonder();
+}
+
+async function rafraichirEtat() {
+  try {
+    const d = await api("/api/etat");
+    if (!d.erreur) {
+      E.etat = d;
+      if (E.lblVault) E.lblVault.textContent = d.entete || "";
+    }
+  } catch (e) { statut(e.message); }
+}
+
+function dialogueNamespace() {
+  const et = E.etat;
+  const dl = dialogue("DBaaS Explorer - ajouter un namespace", {classe: "moyen"});
+  const options = [[ACTUEL, "Vault de la connexion : " + et.vault.hote]];
+  const vus = new Set([et.vault.base]);
+  for (const u of et.autres_vaults || []) { options.push([u, u + " (jeton déjà saisi)"]); vus.add(u); }
+  for (const a of et.adresses) if (!vus.has(a.url)) { options.push([a.url, a.url]); vus.add(a.url); }
+  options.push(["__autre__", "Autre adresse…"]);
+  const choix = selection(options, ACTUEL);
+  const url = champ({placeholder: "https://autre-vault.exemple.fr:8200"});
+  const ns = champ({placeholder: "obligatoire : chemin complet, ex. equipe-a/projet"});
+  const jeton = champ({type: "password", placeholder: "jeton de cet autre Vault (en mémoire seulement)"});
+  const form = formulaire();
+  ligneForm(form, "Vault", el("div", {class: "pile-champs"}, choix, url));
+  ligneForm(form, "Namespace", ns);
+  const [lj, vj] = ligneForm(form, "Jeton", jeton);
+  const err = el("div", {class: "erreur"});
+  dl.corps.append(form, el("p", {class: "discret", text: "Un autre Vault garde son propre jeton, en mémoire seulement ; ses " +
+    "namespaces apparaissent sous son nom dans l'inventaire et ses comptes sont lus dans ce Vault-là."}), err);
+  let jetonDemande = false;
+  const maj = () => {
+    const v = choix.value;
+    url.hidden = v !== "__autre__";
+    const nouveau = v !== ACTUEL && !(et.autres_vaults || []).includes(v);
+    lj.hidden = vj.hidden = !(nouveau || jetonDemande);
+  };
+  choix.addEventListener("change", () => { jetonDemande = false; maj(); if (choix.value === "__autre__") url.focus(); });
+  maj();
+  const btnOk = bouton("Ajouter", {accent: true});
+  let enCours = false;
+  const valider = async () => {
+    if (enCours) return;
+    enCours = true;
+    btnOk.disabled = true;
+    err.className = "erreur info";
+    err.textContent = "Connexion…";
+    const vault = choix.value === "__autre__" ? url.value.trim() : choix.value;
+    let d;
+    try { d = await avecConfirmations("/api/namespaces", {vault, ns: ns.value, jeton: jeton.value}); }
+    catch (e) { d = {erreur: e.message}; }
+    enCours = false;
+    btnOk.disabled = false;
+    err.className = "erreur";
+    err.textContent = "";
+    if (d.abandon) return;
+    if (d.erreur) {
+      err.textContent = d.erreur;
+      if (d.champ === "jeton") { jetonDemande = true; maj(); jeton.focus(); }
+      else if (d.champ === "ns") ns.focus();
+      else if (d.champ === "vault") url.focus();
+      return;
+    }
+    jeton.value = "";
+    dl.fermer();
+    if (d.statut) statut(d.statut, 4000);
+    await rafraichirEtat();
+    sonder();
+  };
+  btnOk.addEventListener("click", valider);
+  for (const w of [url, ns, jeton]) w.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); valider(); } });
+  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), btnOk);
+  dl.d.addEventListener("close", () => { jeton.value = ""; });
+  dl.ouvrir();
+  ns.focus();
+}
+
+/* ======================================================================
+   Fiche (premier onglet) : vue d'ensemble, ou fiche de la base sélectionnée
+   ====================================================================== */
+
+const Fiche = {pane: null, base: null, compte: null, vue: {ns: null, vid: ""}, lblChaine: null, table: null,
+               btnCnx: null, btnVault: null};
+
+function vueEnsemble(ns, vid) {
+  ns = ns === undefined ? null : ns;
+  vid = vid || "";
+  Fiche.base = null;
+  Fiche.vue = {ns, vid};
+  const p = vider(Fiche.pane);
+  const resultats = (E.inv ? E.inv.namespaces : []).filter(r => r.etat !== "analyse");
+  const autre = vid ? " · Vault " + hoteUrl(vid) : "";
+  let titre, choisis;
+  if (ns !== null) {
+    titre = "Namespace " + (ns || "(racine)") + autre;
+    choisis = ns === "" ? resultats.filter(r => r.vid === vid && r.ns === "")
+                        : resultats.filter(r => r.vid === vid && (r.ns === ns || r.ns.startsWith(ns + "/")));
+  } else if (vid) {
+    titre = "Vault " + hoteUrl(vid);
+    choisis = resultats.filter(r => r.vid === vid);
+  } else {
+    titre = "Inventaire de Vault";
+    choisis = resultats;
+  }
+  const bases = choisis.flatMap(r => r.bases);
+  const comptes = bases.reduce((s, b) => s + b.comptes.length, 0);
+  p.append(el("div", {class: "titre-fiche", text: titre}),
+           el("div", {class: "sous-titre", text: bases.length + " base(s), " + comptes + " compte(s) visible(s), " +
+                                                  choisis.length + " namespace(s) analysé(s)."}));
+  const grille = el("div", {class: "carte grille-moteurs"});
+  for (const m of MOTEURS.concat(["inconnu"])) {
+    const n = bases.filter(b => b.moteur === m).length;
+    if (n) grille.append(el("div", {class: "moteur-compte"}, pastille(m, "grande"), el("span", {text: NOMS_MOTEURS[m] + " : " + n})));
+  }
+  if (grille.childNodes.length) p.append(grille);
+  const notes = choisis.flatMap(r => r.notes.map(n => [r.ns, n]));
+  if (notes.length) {
+    p.append(el("div", {class: "section", text: "Remarques de l'analyse"}));
+    for (const [n1, n] of notes.slice(0, 60)) p.append(el("div", {class: "discret note", text: "• " + (n1 || "(racine)") + " : " + n}));
+  }
+  p.append(el("p", {class: "discret aide", text: "Sélectionnez une base dans l'arbre pour voir sa chaîne de connexion et ses " +
+    "comptes. Double-cliquez sur un compte pour vous connecter. Les mots de passe sont lus dans Vault au moment de la connexion " +
+    "et restent en mémoire."}));
+}
+
+async function afficherFiche(id, k) {
+  let d;
+  try { d = await api("/api/bases/" + id); } catch (e) { return avertir(e.message); }
+  if (d.erreur) return avertir(d.erreur);
+  rendreFiche(d, k);
+}
+
+function rendreFiche(d, k) {
+  Fiche.base = d;
+  Fiche.compte = (k !== undefined && k !== null) ? k : d.compte_defaut;
+  const p = vider(Fiche.pane);
+  p.append(el("div", {class: "fiche-haut"}, pastille(d.moteur, "tres-grande"),
+              el("div", {class: "fiche-titres"}, el("div", {class: "titre-fiche", text: d.nom}),
+                 el("div", {class: "sous-titre", text: d.sous_titre}))));
+  const form = el("div", {class: "formulaire fiche-form"});
+  const ajouter = (libelle, valeur, copie) => {
+    form.append(el("div", {class: "form-libelle", text: libelle}),
+                el("div", {class: "form-valeur"}, el("div", {class: "valeur", text: valeur}),
+                   copie !== undefined && copie !== null ? boutonCopier(copie) : null));
+  };
+  for (const l of d.lignes) ajouter(l.libelle, l.valeur, l.copier);
+  Fiche.lblChaine = el("div", {class: "valeur"});
+  form.append(el("div", {class: "form-libelle", text: "Chaîne de connexion"}),
+              el("div", {class: "form-valeur"}, Fiche.lblChaine,
+                 boutonCopier(() => d.copies[String(Fiche.compte === null || Fiche.compte === undefined ? -1 : Fiche.compte)],
+                              "Copier sans mot de passe")));
+  if (d.jdbc) ajouter("JDBC", d.jdbc, d.jdbc);
+  for (const [cle, v] of d.details) ajouter(cle, v);
+  if (d.tls) {
+    const v = el("div", {class: "pile-champs"}, el("div", {class: "valeur", text: d.tls.texte}),
+                 d.tls.fichier ? el("div", {class: "discret", text: "Certificat de la base : " + d.tls.fichier + " — " + d.tls.detail})
+                               : null);
+    const choisir = bouton("Certificat de la base…", {plat: true, infobulle: d.tls.infobulle, onclick: () => dialogueCertificatBase(d)});
+    choisir.disabled = !d.tls.fichier;
+    const retirer = d.tls.present ? bouton("Retirer", {plat: true, infobulle: "Ne plus utiliser " + d.tls.fichier +
+                                                       " (gardé en .bak)", onclick: () => retirerCertificatBase(d)}) : null;
+    form.append(el("div", {class: "form-libelle", text: "TLS"}), el("div", {class: "form-valeur"}, v, choisir, retirer));
+  }
+  p.append(form);
+  for (const n of d.notes) p.append(el("div", {class: "bandeau", text: n}));
+
+  p.append(el("div", {class: "section", text: "Comptes visibles (" + d.comptes.length + ")"}));
+  const tbody = el("tbody");
+  Fiche.table = tbody;
+  for (const c of d.comptes) {
+    const tr = el("tr", {class: c.connectable ? "" : "grise"},
+      el("td", {}, el("span", {class: "cellule-ic"}, icone(c.connectable ? "cle" : "compte", c.connectable ? "c-accent" : "c-texte3"),
+                      el("span", {text: c.nom}))),
+      el("td", {text: c.utilisateur}), el("td", {text: c.type}), el("td", {text: c.details}), el("td", {text: c.mdp}));
+    tr._k = c.k;
+    tr.addEventListener("mousedown", () => choisirCompte(c.k));
+    tr.addEventListener("dblclick", () => connecterFiche());
+    tbody.append(tr);
+  }
+  p.append(el("div", {class: "tableau-cadre"}, el("table", {class: "tableau"},
+    el("thead", {}, el("tr", {}, ...["Compte", "Utilisateur", "Type", "Détails", "Mot de passe"].map(t => el("th", {text: t})))),
+    tbody)));
+  Fiche.btnCnx = bouton("Se connecter", {accent: true, onclick: () => connecterFiche()});
+  const autre = bouton("Autre compte…", {infobulle: "Se connecter avec un utilisateur et un mot de passe tapés à la main (rien n'est enregistré)",
+                                         onclick: () => dialogueIdentifiants(d)});
+  autre.disabled = !d.peut_autre;
+  Fiche.btnVault = bouton("Ouvrir dans Vault", {icone: ["cle", "c-texte2"], onclick: () => {
+    const c = d.comptes.find(x => x.k === Fiche.compte);
+    ouvrirVault(c ? c.url_vault : d.url_vault);
+  }});
+  p.append(el("div", {class: "rangee boutons-fiche"}, Fiche.btnCnx, autre, Fiche.btnVault));
+  p.append(el("p", {class: "discret aide", text: "Rôle statique : mot de passe lu dans Vault (static-creds). Rôle dynamique : " +
+    "Vault crée un compte temporaire à chaque connexion, révoqué à la fermeture de l'onglet. Compte racine : utilisé par Vault " +
+    "lui-même, son mot de passe n'est pas lisible."}));
+  choisirCompte(Fiche.compte);
+}
+
+function choisirCompte(k) {
+  const d = Fiche.base;
+  if (!d) return;
+  Fiche.compte = k;
+  for (const tr of Fiche.table.children) tr.classList.toggle("sel", tr._k === k);
+  Fiche.lblChaine.textContent = d.chaines[String(k === null || k === undefined ? -1 : k)];
+  const c = d.comptes.find(x => x.k === k);
+  Fiche.btnCnx.disabled = !(c && c.connectable && d.moteur !== "inconnu");
+  Fiche.btnVault.disabled = !(d.source === "database" || d.source === "kv");
+  Fiche.btnVault.title = c ? c.infobulle_vault : d.infobulle_vault;
+}
+
+function connecterFiche() {
+  const d = Fiche.base;
+  const c = d && d.comptes.find(x => x.k === Fiche.compte);
+  if (d && c && c.connectable) connecter({base: d.id, compte: c.k}, {libelle: d.nom, compte: c.nom});
+}
+
+function dialogueCertificatBase(d) {
+  const dl = dialogue("Certificat d'autorité de " + d.nom, {classe: "moyen"});
+  const fichier = champFichier();
+  const err = el("div", {class: "erreur"});
+  dl.corps.append(
+    el("p", {class: "discret", text: "Certificat d'autorité (public) fourni par le service DBaaS : PEM, CRT, CER, DER ou " +
+      "base64 (IBM Cloud Databases : « ca_certificate_base64 »). Il est rangé dans " + d.tls.fichier + ", à côté du " +
+      "script, et rechargé à chaque connexion à cette base. Seuls les certificats publics sont gardés ; le site ne le " +
+      "sert jamais."}),
+    d.tls.present ? el("p", {class: "discret", text: "Certificat actuel : " + d.tls.detail + ". Il sera gardé en .bak."}) : null,
+    el("div", {class: "zone-depot"}, fichier, el("span", {class: "discret", text: "ou glissez le fichier ici"})), err);
+  const deposer = bouton("Déposer", {accent: true});
+  deposer.disabled = true;
+  fichier.addEventListener("change", () => { deposer.disabled = !fichier.files.length; err.textContent = ""; });
+  dl.d.addEventListener("dragover", ev => ev.preventDefault());
+  dl.d.addEventListener("drop", ev => {
+    ev.preventDefault();
+    if (ev.dataTransfer && ev.dataTransfer.files.length) {
+      fichier.files = ev.dataTransfer.files;
+      fichier.dispatchEvent(new Event("change"));
+    }
+  });
+  deposer.addEventListener("click", async () => {
+    const f = fichier.files[0];
+    if (!f) return;
+    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = "Fichier trop gros (2 Mo au plus) : " + f.name; return; }
+    deposer.disabled = true;
+    let r;
+    try { r = await api("/api/bases/" + d.id + "/certificat", {nom: f.name, contenu: await lireBase64(f)}); }
+    catch (e) { r = {erreur: e.message}; }
+    deposer.disabled = false;
+    if (r.erreur) { err.textContent = r.erreur; return; }
+    dl.fermer();
+    statut(r.statut, 10000);
+    rendreFiche(r.fiche, Fiche.compte);
+  });
+  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), deposer);
+  dl.ouvrir();
+}
+
+async function retirerCertificatBase(d) {
+  if (!(await question("Ne plus utiliser " + d.tls.fichier + " pour " + d.nom + " ?\nLe fichier est gardé en .bak, " +
+                       "il n'est pas effacé.", false))) return;
+  let r;
+  try { r = await api("/api/bases/" + d.id + "/certificat/retirer", {}); } catch (e) { return avertir(e.message); }
+  if (r.erreur) return avertir(r.erreur);
+  statut(r.statut, 8000);
+  rendreFiche(r.fiche, Fiche.compte);
+}
+
+/* ======================================================================
+   Paramètres, aide
+   ====================================================================== */
+
+async function dialogueParametres() {
+  let p;
+  try { p = await api("/api/parametres"); } catch (e) { return avertir(e.message); }
+  if (p.erreur) return avertir(p.erreur);
+  const dl = dialogue("DBaaS Explorer - paramètres", {classe: "moyen"});
+  const kv = caseACocher("Lire les secrets KV pour y trouver des bases (sinon : moteurs « database » seulement)", p.lireKv);
+  const maxKv = el("input", {type: "number", class: "champ nombre", min: "10", max: "20000", value: String(p.maxSecretsKv)});
+  const filtre = champ({placeholder: "facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)", valeur: p.filtreKv});
+  const limite = el("input", {type: "number", class: "champ nombre", min: "10", max: "200000", value: String(p.limiteLignes)});
+  const tls = caseACocher("Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)", p.verifierTlsBases);
+  const revoquer = caseACocher("Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet", p.revoquerBaux);
+  const sys = caseACocher("Masquer les index système d'Elasticsearch (« .kibana », « .security »…)", p.masquerIndexSysteme);
+  const sep = selection([[";", "Point-virgule ( ; )"], [",", "Virgule ( , )"], ["tab", "Tabulation"]], p.separateur);
+  const f1 = formulaire();
+  ligneForm(f1, "", kv.l);
+  ligneForm(f1, "Au plus", maxKv, el("span", {class: "discret", text: "secrets par namespace"}));
+  ligneForm(f1, "Ne lire que", filtre);
+  const f2 = formulaire();
+  ligneForm(f2, "Résultats affichés", limite, el("span", {class: "discret", text: "lignes / documents"}));
+  ligneForm(f2, "Certificat des bases", el("div", {class: "valeur", text: p.certificat_commun}));
+  ligneForm(f2, "", el("div", {class: "discret", text: p.ca_info}));
+  ligneForm(f2, "", tls.l);
+  ligneForm(f2, "", revoquer.l);
+  ligneForm(f2, "", sys.l);
+  ligneForm(f2, "Séparateur CSV", sep);
+  const tb = el("tbody");
+  let manquants = false;
+  for (const pi of p.pilotes) {
+    manquants = manquants || !pi.present;
+    tb.append(el("tr", {}, el("td", {}, el("span", {class: "cellule-ic"}, pastille(pi.moteur), el("span", {text: pi.libelle}))),
+                 el("td", {text: pi.nom}),
+                 el("td", {text: pi.version}),
+                 el("td", {class: pi.present ? "c-ok" : "c-err", text: pi.present ? "présent" : "absent", title: pi.present ? null : pi.erreur})));
+  }
+  dl.corps.append(...[p.partage ? el("div", {class: "bandeau", text: "Serveur partagé : ces réglages valent pour votre " +
+                        "session seulement. Les valeurs de départ viennent de config.json, sur le serveur."}) : null,
+                      el("div", {class: "section", text: "Analyse de Vault"}), f1,
+                  el("div", {class: "section", text: "Bases de données"}), f2,
+                  el("div", {class: "section", text: "Pilotes"}),
+                  el("div", {class: "tableau-cadre"}, el("table", {class: "tableau"},
+                     el("thead", {}, el("tr", {}, ...["Moteur", "Pilote", "Version", "État"].map(t => el("th", {text: t})))), tb)),
+                  el("div", {class: "rangee"}, el("div", {class: "valeur mono", text: p.commande_pip}), boutonCopier(p.commande_pip)),
+                  manquants ? el("div", {class: "discret", text: "Installez les pilotes manquants avec cette commande (sans droits " +
+                                                                  "administrateur), puis relancez l'outil."}) : null]
+                    .filter(x => x !== null));      // append(null) écrirait « null » dans la fenêtre
+  const enregistrer = async () => {
+    let d;
+    try {
+      d = await api("/api/parametres", {lireKv: kv.c.checked, maxSecretsKv: maxKv.value, filtreKv: filtre.value,
+                                         limiteLignes: limite.value, verifierTlsBases: tls.c.checked,
+                                         revoquerBaux: revoquer.c.checked, masquerIndexSysteme: sys.c.checked, separateur: sep.value});
+    } catch (e) { d = {erreur: e.message}; }
+    if (d.erreur) return avertir(d.erreur);
+    E.etat.config = d.config;
+    dl.fermer();
+    if (d.relancer && await question("Relancer l'analyse de Vault avec ces réglages ?", true)) lancerAnalyse();
+  };
+  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), bouton("Enregistrer", {accent: true, onclick: enregistrer}));
+  dl.ouvrir();
+}
+
+async function afficherAide(quoi) {
+  let d;
+  try { d = await api("/api/aide"); } catch (e) { return avertir(e.message); }
+  if (d.erreur) return avertir(d.erreur);
+  if (quoi === "a_propos") return informer(d.a_propos);
+  const dl = dialogue("DBaaS Explorer - syntaxe des requêtes", {classe: "grand"});
+  dl.corps.append(zoneTexte(d.syntaxe, false, false));
+  dl.bas.append(bouton("Fermer", {accent: true, onclick: () => dl.fermer()}));
+  dl.ouvrir();
+}
+
+/* ======================================================================
+   Connexion à Vault (écran d'accueil, ou « Changer de jeton… »)
+   ====================================================================== */
+
+function formulaireVault(o) {
+  const et = E.etat;
+  const idListe = "adresses-vault-" + (++compteur);
+  const liste = el("datalist", {id: idListe});
+  const remplirListe = adresses => {
+    vider(liste);
+    for (const a of adresses) liste.append(el("option", {value: a.url, label: "Dernière connexion : " + (a.derniere || "?")}));
+  };
+  remplirListe(et.adresses);
+  const url = champ({placeholder: "https://vault.exemple.fr:8200"});
+  url.setAttribute("list", idListe);
+  if (et.adresses.length) url.value = (o.vault && o.vault.base) || et.adresses[0].url;
+  const ns = champ({placeholder: "obligatoire : chemin complet, par exemple equipe-a/projet", valeur: o.nsActuel || ""});
+  const jeton = champ({type: "password", placeholder: "hvs.…"});
+  jeton.setAttribute("autocomplete", "off");
+  const voir = bouton("Afficher", {onclick: () => {
+    const cache = jeton.type === "password";
+    jeton.type = cache ? "text" : "password";
+    texteBouton(voir, cache ? "Masquer" : "Afficher");
+  }});
+  const oublier = bouton("Oublier", {plat: true, infobulle: "Retirer cette adresse de la liste"});
+  oublier.hidden = !et.adresses.length;
+  oublier.addEventListener("click", async () => {
+    const u = url.value.trim().replace(/\/+$/, "");
+    if (!u || !et.adresses.some(a => a.url === u)) return;
+    if (!(await question("Retirer " + u + " de la liste des adresses retenues ?", false))) return;
+    let d;
+    try { d = await api("/api/vault/oublier", {url: u}); } catch (e) { return avertir(e.message); }
+    if (d.erreur) return avertir(d.erreur);
+    et.adresses = d.adresses;
+    remplirListe(d.adresses);
+    url.value = "";
+    ns.value = "";
+    oublier.hidden = !d.adresses.length;
+  });
+  const ca = champ({placeholder: "facultatif : chemin du certificat de l'autorité d'entreprise (.pem), ex. ~/certificats/entreprise.pem",
+                    valeur: et.config.caFile});
+  const proxyMode = selection([["auto", "Automatique (réglages du système)"], ["aucun", "Aucun"], ["manuel", "Adresse ci-dessous"]],
+                              et.config.proxyMode || "auto");
+  const proxy = champ({placeholder: "http://proxy.exemple.fr:8080", valeur: et.config.proxy});
+  const fa = formulaire();
+  ligneForm(fa, "Certificat", ca);
+  ligneForm(fa, "Proxy", proxyMode);
+  ligneForm(fa, "Adresse du proxy", proxy);
+  ligneForm(fa, "", el("div", {class: "discret", text: "Proxy détecté : " + (et.proxy_auto || "aucun")}));
+  const avance = el("div", {class: "carte avance"}, fa);
+  avance.hidden = true;
+  const btnAvance = bouton("Avancé ▸", {plat: true, onclick: () => {
+    avance.hidden = !avance.hidden;
+    texteBouton(btnAvance, avance.hidden ? "Avancé ▸" : "Avancé ▾");
+  }});
+  const erreur = el("div", {class: "erreur"});
+  const btnOk = bouton("Se connecter", {accent: true});
+  btnOk.type = "submit";
+  const btnAnnuler = bouton(o.dansDialogue ? "Annuler" : "Quitter", {onclick: () => o.surAnnuler()});
+  btnAnnuler.hidden = !o.dansDialogue && !!et.partage;          // serveur partagé : l'outil ne s'arrête pas d'ici
+  const form = formulaire();
+  ligneForm(form, "Adresse de Vault", el("div", {class: "rangee pleine"}, url, oublier));
+  ligneForm(form, "Namespace", ns);
+  ligneForm(form, "Jeton", el("div", {class: "rangee pleine"}, jeton, voir));
+  const haut = el("div", {class: "rangee haut-connexion"},
+                  et.icone ? el("img", {class: "logo grand", src: "icone.png", alt: ""}) : null,
+                  el("div", {}, el("div", {class: "titre", text: "DBaaS Explorer"}),
+                     el("div", {class: "sous-titre", text: "Bases de données rangées dans HashiCorp Vault - version " + et.app.version})));
+  const formEl = el("form", {class: "form-connexion", novalidate: true}, liste, haut,
+    o.message ? el("div", {class: "bandeau", text: o.message}) : null, form,
+    el("div", {class: "discret", text: "Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec " +
+      "« vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui ont fonctionné au moins une " +
+      "fois sont retenues dans la liste."}),
+    et.partage ? null : el("div", {}, btnAvance), et.partage ? null : avance, erreur,
+    el("div", {class: "dialogue-bas sans-marge"}, btnAnnuler, btnOk));
+  let enCours = false;
+  formEl.addEventListener("submit", async ev => {
+    ev.preventDefault();
+    if (enCours) return;
+    enCours = true;
+    btnOk.disabled = true;
+    erreur.className = "erreur info";
+    erreur.textContent = "Connexion à Vault…";
+    let d;
+    try {
+      d = await avecConfirmations("/api/vault/connexion", {url: url.value, ns: ns.value, jeton: jeton.value, ca: ca.value,
+                                                           proxy_mode: proxyMode.value, proxy: proxy.value});
+    } catch (e) { d = {erreur: e.message}; }
+    enCours = false;
+    btnOk.disabled = false;
+    erreur.className = "erreur";
+    erreur.textContent = "";
+    if (d.abandon) return;
+    if (d.erreur) {
+      erreur.textContent = d.erreur;
+      if (d.avance) { avance.hidden = false; texteBouton(btnAvance, "Avancé ▾"); }
+      const cible = {url, ns, jeton, ca}[d.champ];
+      if (cible) cible.focus();
+      return;
+    }
+    jeton.value = "";
+    o.surSucces();
+  });
+  const focus = () => (et.adresses.length ? (o.nsActuel ? jeton : ns) : url).focus();
+  return {noeud: formEl, focus, oublierJeton: () => { jeton.value = ""; }};
+}
+
+function afficherConnexion() {
+  clearTimeout(E.sondage);
+  const app = vider(document.getElementById("app"));
+  const f = formulaireVault({dansDialogue: false,
+    surSucces: async () => { await rafraichirEtat(); afficherPrincipal(); },
+    surAnnuler: () => quitter(false)});
+  app.append(el("div", {class: "ecran-connexion"}, el("div", {class: "carte connexion"}, f.noeud)));
+  setTimeout(f.focus, 0);
+}
+
+function changerJeton() {
+  const dl = dialogue("DBaaS Explorer - connexion à Vault", {classe: "moyen"});
+  const f = formulaireVault({dansDialogue: true, message: "Saisissez un nouveau jeton.", nsActuel: E.etat.vault.ns_depart,
+    vault: E.etat.vault, surAnnuler: () => dl.fermer(),
+    surSucces: async () => {
+      dl.fermer();
+      await rafraichirEtat();
+      E.finVu = false;
+      E.versionInv = -1;
+      vueEnsemble();
+      sonder();
+    }});
+  dl.corps.append(f.noeud);
+  dl.bas.remove();
+  dl.d.addEventListener("close", f.oublierJeton);
+  dl.ouvrir();
+  setTimeout(f.focus, 0);
+}
+
+/* ======================================================================
+   Écran principal
+   ====================================================================== */
+
+function menuPrincipal(b) {
+  const r = b.getBoundingClientRect();
+  menu(r.right - 240, r.bottom + 2, [
+    {libelle: "Changer de jeton…", action: changerJeton},
+    {libelle: "Ajouter un namespace…", action: dialogueNamespace},
+    "-",
+    {libelle: "Syntaxe des requêtes", action: () => afficherAide("syntaxe")},
+    {libelle: "Pilotes et paramètres…", action: dialogueParametres},
+    {libelle: "À propos de DBaaS Explorer", action: () => afficherAide("a_propos")},
+  ].concat(E.etat.partage ? [] : ["-", {libelle: "Quitter (arrêter l'outil)", action: () => quitter(true)}]));
+}
+
+function afficherPrincipal() {
+  const et = E.etat;
+  const app = vider(document.getElementById("app"));
+  E.lblVault = el("div", {class: "discret entete-vault", text: et.entete || ""});
+  const btnMenu = bouton("", {classe: "btn-icone", icone: ["menu", "c-texte2"], infobulle: "Menu"});
+  btnMenu.addEventListener("click", () => menuPrincipal(btnMenu));
+  const entete = el("header", {class: "entete"},
+    et.icone ? el("img", {class: "logo", src: "icone.png", alt: ""}) : null,
+    el("div", {class: "titres"}, el("div", {class: "section", text: "DBaaS Explorer"}), E.lblVault),
+    el("span", {class: "espaceur"}),
+    bouton("Connexion manuelle…", {infobulle: "Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré",
+                                    onclick: () => dialogueManuelle()}),
+    bouton("Analyser", {icone: ["actualiser", "c-texte2"], infobulle: "Relire Vault (F5)", onclick: () => lancerAnalyse()}),
+    bouton("Paramètres", {icone: ["parametres", "c-texte2"], onclick: () => dialogueParametres()}),
+    bouton("Déconnexion", {icone: ["deconnexion", "c-texte2"], onclick: () => deconnecter()}),
+    btnMenu);
+  const gauche = el("div", {class: "gauche"}, construireInventaire(),
+    el("div", {class: "rangee"}, bouton("Ajouter un namespace…", {plat: true,
+      infobulle: "Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)", onclick: () => dialogueNamespace()})));
+  Onglets.barre = el("div", {class: "onglets-barre", role: "tablist"});
+  Onglets.contenu = el("div", {class: "onglets-contenu"});
+  Fiche.pane = el("div", {class: "fiche"});
+  const droite = el("div", {class: "droite"}, Onglets.barre, Onglets.contenu);
+  const pied = el("footer", {class: "statut"}, el("span", {id: "statut-texte"}),
+                  el("span", {class: "discret", text: et.app.nom + " " + et.app.version + " · " + et.app.date}));
+  app.append(entete, el("main", {class: "pile-h corps"}, gauche, poignee("h", gauche, 260), droite), pied);
+  initialiserOnglets();
+  E.inv = null;
+  E.versionInv = -1;
+  E.finVu = null;
+  vueEnsemble();
+  for (const o of et.onglets || []) ajouterOnglet(o, false);
+  sonder();
+}
+
+async function deconnecter() {
+  if (!(await terminerTransactions())) return;
+  occupe(true);
+  try {
+    const d = await api("/api/deconnexion", {});
+    if (d.erreur) { occupe(false); return avertir(d.erreur); }
+  } catch (e) { occupe(false); return avertir(e.message); }
+  occupe(false);
+  E.manuelleRatee = null;
+  Onglets.ui.clear();
+  await rafraichirEtat();
+  afficherConnexion();
+}
+
+async function quitter(demander) {
+  if (demander && !(await question("Arrêter DBaaS Explorer ?\nLes connexions ouvertes sont fermées et les comptes temporaires " +
+                                   "révoqués.", true))) return;
+  if (!(await terminerTransactions())) return;
+  try { await api("/api/quitter", {}); } catch (e) { /* déjà arrêté */ }
+  clearTimeout(E.sondage);
+  vider(document.getElementById("app")).append(el("div", {class: "ecran-connexion"}, el("div", {class: "carte connexion"},
+    el("div", {class: "titre", text: "DBaaS Explorer est arrêté"}),
+    el("p", {class: "discret", text: "Les connexions sont fermées et les comptes temporaires révoqués. Vous pouvez fermer cet " +
+                                     "onglet ; relancez l'outil pour l'utiliser à nouveau."}))));
+}
+
+/* Raccourcis de la page */
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Escape") fermerMenu();
+  if (!document.querySelector("header.entete") || document.querySelector("dialog[open]")) return;
+  const mod = ev.metaKey || ev.ctrlKey;
+  const o = Onglets.ui.get(Onglets.courant);
+  if (ev.key === "F5") { ev.preventDefault(); lancerAnalyse(); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "f" || ev.key === "F")) {
+    ev.preventDefault();
+    Inv.recherche.focus();
+    Inv.recherche.select();
+  } else if (mod && ev.key === "Enter" && !ev.defaultPrevented && o) { ev.preventDefault(); o.executer(ev.shiftKey); }
+  else if (ev.altKey && ev.code === "KeyW" && o) { ev.preventDefault(); fermerOnglet(o.id); }
+});
+
+/* Durée restante des comptes temporaires */
+setInterval(() => { for (const o of Onglets.ui.values()) o.majInfo(); }, 30000);
+
+/* Signe de vie : sans nouvelles de la page, le serveur ferme la session (connexions, comptes temporaires). */
+setInterval(() => { if (!sessionFermee && E.etat) api("/api/vivant", {}).catch(() => null); }, 60000);
+
+async function demarrer() {
+  let d;
+  try { d = await api("/api/etat"); } catch (e) { d = {erreur: e.message}; }
+  if (d.erreur) {
+    vider(document.getElementById("app")).append(el("div", {class: "erreur-fatale", text: d.erreur}));
+    return;
+  }
+  E.etat = d;
+  if (d.connecte) afficherPrincipal(); else afficherConnexion();
+}
+
+demarrer();
+
+})();
+"""
+
+
+# ----------------------------------------------------------------------
+# Lancement
+# ----------------------------------------------------------------------
+
+def fichier_session():
+    return os.path.join(dossier_config(), "session-web.json")
+
+
+def ecrire_session(url):
+    """Adresse de l'instance en cours, dans un fichier privé (600) : relancé alors qu'il tourne déjà, l'outil
+    rouvre simplement le navigateur dessus."""
+    try:
+        os.makedirs(dossier_config(), mode=0o700, exist_ok=True)
+        tmp = fichier_session() + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"url": url, "pid": os.getpid()}, f)
+        os.replace(tmp, fichier_session())
+    except OSError as e:
+        sys.stderr.write("Adresse de session non enregistrée : %s\n" % e)
+
+
+def lire_session(port):
+    try:
+        if not fichier_ordinaire(fichier_session()):
+            return ""
+        with open(fichier_session(), "r", encoding="utf-8") as f:
+            url = str(json.load(f).get("url") or "")
+        if url.startswith("http://127.0.0.1:%d/" % port):
+            return url
+    except Exception:
+        pass
+    return ""
+
+
+def effacer_session():
+    try:
+        with open(fichier_session(), "r", encoding="utf-8") as f:
+            if json.load(f).get("pid") != os.getpid():
                 return
-        self.config.set("lireKv", self.kv.isChecked())
-        self.config.set("maxSecretsKv", self.max_kv.value())
-        self.config.set("filtreKv", filtre)
-        self.config.set("limiteLignes", self.limite.value())
-        self.config.set("verifierTlsBases", self.tls.isChecked())
-        self.config.set("revoquerBaux", self.revoquer.isChecked())
-        self.config.set("masquerIndexSysteme", self.sys.isChecked())
-        self.config.set("separateur", self.sep.currentData())
-        self.config.enregistrer()
-        self.accept()
+        os.remove(fichier_session())
+    except Exception:
+        pass
 
 
-# ======================================================================
-# Fenêtre principale
-# ======================================================================
+def port_occupe(port):
+    if not port:
+        return False
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+    except OSError:
+        return False
+    s.close()
+    return True
 
-ANALYSES_PARALLELES = 3
 
-
-class FenetrePrincipale(QMainWindow):
-    def __init__(self, config, net, vault):
-        QMainWindow.__init__(self)
-        self.config = config
-        self.net = net
-        self.vault = vault
-        self.autres_vaults = {}         # adresse -> VaultApi (jeton en mémoire) des namespaces d'autres Vault
-        self.ns_ajoutes = []            # namespaces ajoutés à la main, pour cette session seulement
-        self.manuelle_ratee = None      # champs de la dernière connexion manuelle ratée (mémoire seulement)
-        self.deconnexion_demandee = False
-        self._generation = 0
-        self._file = []
-        self._en_cours = 0
-        self._total = 0
-        self._faits = 0
-        self.inventaire = None
-        self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(icone_outil("dbaas"))
-        self.resize(1480, 920)
-        geo = config.get("geometrie")
-        if geo:
-            try:
-                self.restoreGeometry(base64.b64decode(geo))
-            except Exception:
-                pass
-
-        central = QWidget()
-        cl = QVBoxLayout(central)
-        cl.setContentsMargins(0, 0, 0, 0)
-        cl.setSpacing(0)
-        entete = QFrame()
-        entete.setObjectName("entete")
-        el = QHBoxLayout(entete)
-        el.setContentsMargins(14, 8, 14, 8)
-        el.setSpacing(8)
-        el.addWidget(logo_outil(28))
-        tl = QVBoxLayout()
-        tl.setSpacing(0)
-        tl.addWidget(etiquette(APP_NAME, "section"))
-        self.lbl_vault = etiquette("", "discret")
-        tl.addWidget(self.lbl_vault)
-        el.addLayout(tl)
-        el.addStretch(1)
-        b = bouton("Connexion manuelle…", infobulle="Base qui n'est pas dans l'inventaire : adresse et compte tapés "
-                                                   "à la main, rien n'est enregistré (Ctrl+Maj+N)")
-        b.clicked.connect(self.connexion_manuelle)
-        el.addWidget(b)
-        b = bouton("Analyser", infobulle="Relire Vault (F5)")
-        b.setIcon(icone("actualiser", C["texte2"], 16))
-        b.clicked.connect(self.analyser)
-        el.addWidget(b)
-        b = bouton("Paramètres")
-        b.setIcon(icone("parametres", C["texte2"], 16))
-        b.clicked.connect(self.parametres)
-        el.addWidget(b)
-        b = bouton("Déconnexion")
-        b.setIcon(icone("deconnexion", C["texte2"], 16))
-        b.clicked.connect(self.deconnecter)
-        el.addWidget(b)
-        cl.addWidget(entete)
-
-        sep = QSplitter(Qt.Orientation.Horizontal)
-        gauche = QWidget()
-        gl = QVBoxLayout(gauche)
-        gl.setContentsMargins(10, 10, 4, 8)
-        self.inventaire = PanneauInventaire(config)
-        self.inventaire.selection.connect(self._selection)
-        self.inventaire.connexionDemandee.connect(self.connecter)
-        self.inventaire.autreCompteDemande.connect(self.connecter_autre_compte)
-        self.inventaire.ouvertureVaultDemandee.connect(self.ouvrir_dans_vault)
-        self.inventaire.retraitVault.connect(self.retirer_vault)
-        gl.addWidget(self.inventaire, 1)
-        bas_g = QHBoxLayout()
-        b = bouton("Ajouter un namespace…", plat=True,
-                   infobulle="Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)")
-        b.clicked.connect(self.ajouter_namespace)
-        bas_g.addWidget(b)
-        bas_g.addStretch(1)
-        gl.addLayout(bas_g)
-        sep.addWidget(gauche)
-        droite = QWidget()
-        dl = QVBoxLayout(droite)
-        dl.setContentsMargins(4, 10, 10, 8)
-        self.onglets = QTabWidget()
-        self.onglets.setTabsClosable(True)
-        self.onglets.setMovable(True)
-        self.onglets.tabCloseRequested.connect(self.fermer_onglet)
-        self.fiche = FicheBase(self)
-        self.fiche.connexionDemandee.connect(self.connecter)
-        self.fiche.autreCompteDemande.connect(self.connecter_autre_compte)
-        self.onglets.addTab(self.fiche, icone("info", C["texte2"], 14), "Fiche")
-        self.onglets.tabBar().setTabButton(0, self.onglets.tabBar().ButtonPosition.RightSide, None)
-        self.onglets.tabBar().setTabButton(0, self.onglets.tabBar().ButtonPosition.LeftSide, None)
-        dl.addWidget(self.onglets, 1)
-        sep.addWidget(droite)
-        sep.setSizes([470, 1010])
-        sep.setStretchFactor(1, 1)
-        cl.addWidget(sep, 1)
-        self.setCentralWidget(central)
-        self._menus()
-        self.statusBar().addPermanentWidget(etiquette("%s %s · %s" % (APP_NAME, VERSION, VERSION_DATE), "discret"))
-        self._maj_entete()
-        QTimer.singleShot(50, self.analyser)
-
-    # --- menus et raccourcis ---
-    def _action(self, menu, texte, raccourci, fn):
-        a = QAction(texte, self)
-        if raccourci:
-            a.setShortcut(QKeySequence(raccourci))
-        a.setMenuRole(QAction.MenuRole.NoRole)
-        a.triggered.connect(fn)
-        menu.addAction(a)
-        return a
-
-    def _menus(self):
-        mb = self.menuBar()
-        m = mb.addMenu("Fichier")
-        self._action(m, "Connexion manuelle à une base…", "Ctrl+Shift+N", self.connexion_manuelle)
-        self._action(m, "Changer de jeton…", "", self.changer_jeton)
-        self._action(m, "Paramètres…", "Ctrl+,", self.parametres)
-        self._action(m, "Déconnexion", "", self.deconnecter)
-        m.addSeparator()
-        self._action(m, "Quitter", "Ctrl+Q", self.close)
-        m = mb.addMenu("Inventaire")
-        self._action(m, "Analyser Vault", "F5", self.analyser)
-        self._action(m, "Rechercher", "Ctrl+F", self._chercher)
-        self._action(m, "Ajouter un namespace…", "", self.ajouter_namespace)
-        m = mb.addMenu("Requête")
-        self._action(m, "Exécuter la sélection ou le bloc", "Ctrl+Return", lambda: self._sur_onglet("executer", False))
-        self._action(m, "Tout exécuter", "Ctrl+Shift+Return", lambda: self._sur_onglet("executer", True))
-        self._action(m, "Arrêter", "", lambda: self._sur_onglet("interrompre"))
-        m.addSeparator()
-        self._action(m, "Fermer l'onglet", "Ctrl+W", lambda: self.fermer_onglet(self.onglets.currentIndex()))
-        m = mb.addMenu("Aide")
-        self._action(m, "Pilotes et paramètres…", "", self.parametres)
-        self._action(m, "Syntaxe des requêtes", "", self._aide_syntaxe)
-        self._action(m, "À propos de %s" % APP_NAME, "", self._a_propos)
-
-    def _sur_onglet(self, methode, *args):
-        w = self.onglets.currentWidget()
-        if isinstance(w, OngletConnexion):
-            getattr(w, methode)(*args)
-
-    def _chercher(self):
-        self.inventaire.filtre.setFocus()
-        self.inventaire.filtre.selectAll()
-
-    def _maj_entete(self):
-        info = getattr(self.vault, "info_jeton", None) or {}
-        ttl = info.get("ttl")
-        jeton = ""
-        if ttl:
-            jeton = " · jeton valide encore %s" % duree_lisible(ttl)
-        ns = (" · namespace de départ %s" % self.vault.ns_depart) if self.vault.ns_depart else ""
-        autres = (" · + %d autre(s) Vault" % len(self.autres_vaults)) if self.autres_vaults else ""
-        self.lbl_vault.setText("Vault %s%s%s%s" % (self.vault.hote, ns, jeton, autres))
-
-    # --- analyse de Vault ---
-    def reglages_analyse(self):
-        return {"lireKv": self.config.get("lireKv"), "maxSecretsKv": self.config.get("maxSecretsKv"),
-                "filtreKv": self.config.get("filtreKv")}
-
-    def analyser(self):
-        self._generation += 1
-        gen = self._generation
-        self._file = []
-        self._en_cours = 0
-        self.inventaire.vider()
-        self.fiche.vue_ensemble()
-        vault = self.vault
-        # seulement les namespaces saisis : jamais de liste des namespaces de Vault
-        namespaces = [vault.ns_depart] + [n for n in self.ns_ajoutes if n != vault.ns_depart]
-        self._notes_ns = []
-        self.inventaire.preparer(namespaces)
-        self._file = [(vault, "", n) for n in namespaces]
-        for url, autre in self.autres_vaults.items():
-            self.inventaire.preparer(autre["namespaces"], url)
-            self._file += [(autre["vault"], url, n) for n in autre["namespaces"]]
-        self._total = len(self._file)
-        self._faits = 0
-        self.inventaire.avancement.setText("Analyse : 0/%d namespace(s)…" % self._total)
-        self._suivants(gen)
-
-    def _suivants(self, gen):
-        reglages = self.reglages_analyse()
-        while self._file and self._en_cours < ANALYSES_PARALLELES:
-            vault, vid, ns = self._file.pop(0)
-            self._en_cours += 1
-
-            def analyse(vault=vault, vid=vid, ns=ns):
-                r = analyser_namespace(vault, ns, reglages)
-                r.vault, r.vid = vault, vid
-                for b in r.bases:
-                    b.vault = vault
-                return r
-
-            def ok(res, gen=gen):
-                if gen != self._generation:
-                    return
-                self._en_cours -= 1
-                self._faits += 1
-                self.inventaire.remplir(res)
-                self._avancement()
-                self._suivants(gen)
-
-            def ko(e, ns=ns, gen=gen, vault=vault, vid=vid):
-                if gen != self._generation:
-                    return
-                self._en_cours -= 1
-                self._faits += 1
-                res = ResultatNs(ns)
-                res.vault, res.vid = vault, vid
-                res.refuse = isinstance(e, HttpError) and e.status == 403
-                res.notes.append(message_erreur(e).split("\n")[0])
-                self.inventaire.remplir(res)
-                self._avancement()
-                self._suivants(gen)
-            lancer(analyse, ok, ko)
-
-    def _avancement(self):
-        bases = self.inventaire.toutes_les_bases()
-        comptes = sum(len(b.comptes) for b in bases)
-        if self._faits < self._total:
-            self.inventaire.avancement.setText("Analyse : %d/%d namespaces · %d base(s) trouvée(s)…"
-                                               % (self._faits, self._total, len(bases)))
+def ouvrir_navigateur(url):
+    """Avant le verrou seulement : il interdit ensuite de lancer un programme."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/open", url], timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform == "win32":
+            os.startfile(url)
         else:
-            notes = getattr(self, "_notes_ns", [])
-            self.inventaire.avancement.setText("%d base(s), %d compte(s) dans %d namespace(s)%s"
-                                               % (len(bases), comptes, self._total,
-                                                  (" · " + notes[0]) if notes else ""))
-            self.statusBar().showMessage("Analyse de Vault terminée", 5000)
-        if self.fiche.base is None:
-            self.fiche.vue_ensemble()
+            prog = shutil.which("xdg-open")
+            if prog:
+                subprocess.Popen([prog, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        sys.stderr.write("Navigateur non ouvert (%s) : ouvrez l'adresse ci-dessus.\n" % e)
 
-    def ajouter_namespace(self):
-        d = DialogueNamespace(self)
-        if d.exec() != QDialog.DialogCode.Accepted:
-            return
-        vault, nom = d.vault_choisi or self.vault, d.nom
-        principal = vault is self.vault
-        url = getattr(vault, "base", "")
-        vid = "" if principal else url
-        if not principal:
-            autre = self.autres_vaults.setdefault(url, {"vault": vault, "namespaces": []})
-            autre["vault"] = vault
-            self._maj_entete()
-        elif nom not in self.ns_ajoutes:
-            self.ns_ajoutes.append(nom)
-        gen = self._generation
 
-        def ajouter(namespaces):
-            if gen != self._generation:
-                return
-            nouveaux = [n for n in namespaces if (vid, n) not in self.inventaire.resultats
-                        and (vault, vid, n) not in self._file]
-            if not principal:
-                autre = self.autres_vaults.get(url)
-                if autre is None:
-                    return
-                autre["namespaces"] += [n for n in nouveaux if n not in autre["namespaces"]]
-            if not nouveaux:
-                self.statusBar().showMessage("Namespace déjà dans l'inventaire.", 4000)
-                return
-            self.inventaire.preparer(nouveaux, vid)
-            self._file += [(vault, vid, n) for n in nouveaux]
-            self._total += len(nouveaux)
-            self._suivants(gen)
-        ajouter([nom])
+def lire_arguments(args):
+    """{port, navigateur, publiques, expiration}. Adresses publiques : --url-publique (répétable, ou séparées par des
+    virgules), et la variable d'environnement DBAAS_URL_PUBLIQUE. Expiration : minutes sans signe de vie."""
+    r = {"port": PORT_DEFAUT, "navigateur": True, "expiration": None,
+         "publiques": [x for x in (os.environ.get("DBAAS_URL_PUBLIQUE") or "").split(",") if x.strip()]}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--sans-navigateur", "--no-browser"):
+            r["navigateur"] = False
+            i += 1
+            continue
+        if "=" in a and a.startswith("--"):
+            option, valeur = a.split("=", 1)
+            i += 1
+        elif a in ("--port", "--url-publique", "--expiration") and i + 1 < len(args):
+            option, valeur = a, args[i + 1]
+            i += 2
+        else:
+            raise ValueError("Argument inconnu : %s (voir --help)" % a)
+        if option == "--url-publique":
+            r["publiques"] += [x for x in valeur.split(",") if x.strip()]
+        elif option == "--port":
+            if not valeur.isdigit() or int(valeur) > 65535:
+                raise ValueError("Port invalide : %s" % valeur)
+            r["port"] = int(valeur)
+        elif option == "--expiration":
+            if not valeur.isdigit() or not 1 <= int(valeur) <= 7 * 24 * 60:
+                raise ValueError("Expiration invalide (minutes, de 1 à 10080) : %s" % valeur)
+            r["expiration"] = int(valeur)
+        else:
+            raise ValueError("Argument inconnu : %s (voir --help)" % a)
+    r["publiques"] = [analyser_url_publique(x) for x in r["publiques"]]
+    return r
 
-    def retirer_vault(self, url):
-        if any((o.base.vault is not None and getattr(o.base.vault, "base", "") == url) for o in self.onglets_connexion()):
-            boite_info(self, APP_NAME, "Fermez d'abord les onglets ouverts sur les bases de ce Vault.")
-            return
-        self.autres_vaults.pop(url, None)
-        self._file = [t for t in self._file if t[1] != url]
-        self.inventaire.retirer_vault(url)
-        self.fiche.vue_ensemble()
-        self._maj_entete()
 
-    def vault_de(self, base):
-        return base.vault if base is not None and base.vault is not None else self.vault
-
-    # --- fiche ---
-    def _selection(self, objet):
-        if not objet:
-            return
-        genre, obj = objet[0], objet[1]
-        if genre == "base":
-            if self.fiche.base is not obj:
-                self.fiche.afficher(obj)
-        elif genre == "compte":
-            if self.fiche.base is not obj.base:
-                self.fiche.afficher(obj.base, obj)
-            else:
-                self.fiche.selectionner_compte(obj)
-        elif genre == "ns":
-            self.fiche.vue_ensemble(obj, objet[2] if len(objet) > 2 else "")
-        self.onglets.setCurrentIndex(0)
-
-    # --- connexions ---
-    def fabrique(self, base=None):
-        return connecteur_pour
-
-    def connecter(self, base, compte, base_courante=None, origine=None, identifiants=None, schema="", si_echec=None,
-                  si_succes=None):
-        """identifiants : (utilisateur, mot de passe) tapés à la main (compte saisi, connexion manuelle) ;
-        gardés en mémoire le temps de la connexion seulement, jamais enregistrés."""
-        if base.moteur == "inconnu":
-            boite_info(self, APP_NAME, "%s : moteur non pris en charge par l'outil." % base.libelle_moteur)
-            return
-        if not self.vault_de(base).demo and pilote(base.moteur) is None:
-            boite_avertir(self, APP_NAME, message_pilote_absent(base.moteur))
-            return
-        if not compte.connectable():
-            boite_info(self, APP_NAME, "Le mot de passe de %s n'est pas lisible : choisissez un autre "
-                                                    "compte." % compte.libelle())
-            return
-        reglages = dict(self.config.data)
-        if base.moteur == "elastic" and base.url_es.startswith("http://"):
-            rep = boite_question(self, APP_NAME, "%s est en http : le mot de passe circulera en clair. "
-                                                       "Continuer ?" % base.url_es,
-                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                       QMessageBox.StandardButton.No)
-            if rep != QMessageBox.StandardButton.Yes:
-                if si_echec:
-                    si_echec()
-                return
-            reglages["_http_ok"] = True
-        if identifiants is None and origine is not None:
-            identifiants = (origine.conn.utilisateur, origine.conn._mdp)
-        elif identifiants is None and compte.origine == "dynamique":
-            rep = boite_question(
-                self, APP_NAME, "Vault va créer un compte temporaire sur %s (rôle %s%s).\n%s\n\nContinuer ?"
-                % (base.nom, compte.nom, ", " + compte.details if compte.details else "",
-                   "Il sera révoqué à la fermeture de l'onglet." if self.config.get("revoquerBaux")
-                   else "Il expirera à la fin de sa durée de vie."),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
-            if rep != QMessageBox.StandardButton.Yes:
-                return
-        fabrique = self.fabrique(base)
-        vault = self.vault_de(base)
-        self.statusBar().showMessage("Connexion à %s avec %s…" % (base.nom, compte.libelle() or compte.nom))
-        QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-
-        def travail():
-            identite = identite_vault(vault)            # avant de lire le compte : sans identité, rien
-            if identifiants is not None:
-                util, mdp, bail, duree = identifiants[0], identifiants[1], "", 0
-            else:
-                util, mdp, bail, duree = obtenir_identifiants(vault, compte)
-            c = fabrique(base, util, mdp, reglages, self.net)
-            c.audit = {"namespace": compte.ns or base.ns, "vault": getattr(vault, "hote", ""),
-                       "compte": "" if compte.origine in ("saisi", "manuelle") else compte.nom,
-                       "origine": compte.origine}
-            c.identite_audit = identite
-            if schema:
-                c.schema_demande = schema
-            elif origine is not None:
-                c.schema_demande = origine.conn.schema_demande
-            if base_courante:
-                c.base_courante = base_courante
-            try:
-                c.ouvrir()
-                c.journal("connexion", version=c.version,    # journal impossible à écrire : pas d'onglet
-                          **({"schema": c.schema} if getattr(c, "schema", "") else {}))
-            except Exception:
-                try:
-                    c.fermer()
-                except Exception:
-                    pass
-                if bail:
-                    try:
-                        vault.revoquer(bail, compte.ns)
-                    except Exception:
-                        pass
-                raise
-            return c, bail, duree
-
-        def ok(r):
-            QApplication.restoreOverrideCursor()
-            c, bail, duree = r
-            onglet = OngletConnexion(self, base, compte, c, bail, duree)
-            onglet.titreChange.connect(lambda o=onglet: self._maj_titre(o))
-            k = self.onglets.addTab(onglet, icone_moteur(base.moteur, 14), onglet.titre())
-            self.onglets.setTabToolTip(k, "%s\n%s" % (chaine_connexion(base, c.utilisateur), c.version))
-            self.onglets.setCurrentIndex(k)
-            self.statusBar().showMessage("Connecté à %s (%s)" % (base.nom, c.version), 6000)
-            if si_succes:
-                si_succes()
-
-        def ko(e):
-            QApplication.restoreOverrideCursor()
-            self.statusBar().clearMessage()
-            if isinstance(e, RefusReseau):
-                rep = boite_question(
-                    self, APP_NAME, "Le serveur renvoie vers d'autres hôtes que %s (cluster, Oracle RAC…) :\n%s\n\n"
-                    "Les autoriser pour cette session ?" % (
-                        "celui saisi" if base.source == "manuel" else "ceux de l'inventaire",
-                        "\n".join("  %s:%s" % r for r in e.refus)),
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
-                if rep == QMessageBox.StandardButton.Yes:
-                    def autoriser():
-                        for h, p in e.refus:
-                            resoudre_autorise(h, p)
-                    lancer(autoriser, lambda _r: self.connecter(base, compte, base_courante, origine, identifiants,
-                                                                schema, si_echec, si_succes),
-                           lambda e2: (boite_avertir(self, APP_NAME, message_erreur(e2)), si_echec and si_echec()))
-                elif si_echec:
-                    si_echec()
-                return
-            if isinstance(e, HttpError) and e.status == 403:
-                boite_avertir(self, APP_NAME, "Vault refuse de donner les identifiants de %s :\n%s"
-                                    % (compte.libelle() or compte.nom, message_erreur(e)))
-                if si_echec:
-                    si_echec()
-                return
-            texte = message_erreur(e)
-            aide = aide_tls(base, texte, self.config.data)
-            message = "Connexion impossible à %s avec %s :\n\n%s%s%s" % (
-                base.nom, compte.libelle() or compte.nom, texte, aide, aide_connexion(base, texte))
-            boite_avertir(self, APP_NAME, message)
-            if si_echec:
-                si_echec()
-        lancer(travail, ok, ko)
-
-    def ouvrir_dans_vault(self, base, compte=None):
-        """Ouvre dans le navigateur la page de Vault de la base (ou du compte choisi). La version de Vault,
-        lue une fois, choisit le format de l'adresse ; le navigateur demande sa propre connexion à Vault."""
-        if base is None:
-            return
-        vault = self.vault_de(base)
-        racine = getattr(vault, "base", "")
-
-        def ouvrir(version):
-            url = url_vault_ui(racine, base, compte, version)
-            if not url:
-                boite_info(self, APP_NAME, "Pas de page Vault pour %s." % base.nom)
-                return
-            if not QDesktopServices.openUrl(QUrl.fromEncoded(url.encode("ascii"))):
-                boite_avertir(self, APP_NAME, "Le navigateur ne s'est pas ouvert. Adresse :\n%s" % url)
-                return
-            self.statusBar().showMessage("Ouvert dans le navigateur : %s" % url, 8000)
-        lancer(lambda: version_vault(vault), ouvrir, lambda _e: ouvrir(None))
-
-    def connecter_autre_compte(self, base):
-        """Base de l'inventaire, compte tapé à la main (mémoire seulement)."""
-        if base is None:
-            return
-        d = DialogueIdentifiants(self, base)
-        if d.exec() != QDialog.DialogCode.Accepted:
-            return
-        util, mdp = d.identifiants()
-        compte = Compte(util, util, "saisi", base.ns, details="saisi à la main")
-        self.connecter(base, compte, identifiants=(util, mdp), schema=d.schema_choisi())
-
-    def connexion_manuelle(self, precedent=None):
-        """Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main. Rien n'est enregistré sur le
-        disque ; la base n'est pas ajoutée à l'inventaire. Le journal d'audit inscrit la connexion.
-        Échec : la fenêtre se rouvre avec les mêmes champs (mot de passe compris) pour corriger une valeur ;
-        fermée sans réessayer, elle garde les champs pour la session, sans le mot de passe."""
-        d = DialogueConnexionManuelle(self, precedent if precedent is not None else self.manuelle_ratee)
-        if d.exec() != QDialog.DialogCode.Accepted:
-            if self.manuelle_ratee:
-                self.manuelle_ratee = dict(d.valeurs(), mdp="")
-            return
-        valeurs = d.valeurs()
-        base, util, mdp = d.base, *d.identifiants()
-
-        def echec():
-            self.manuelle_ratee = dict(valeurs, mdp="")
-            QTimer.singleShot(0, lambda: self.connexion_manuelle(valeurs))
-
-        def succes():
-            self.manuelle_ratee = None
-        self.connecter(base, Compte(util, util, "manuelle", "", details="connexion manuelle"), identifiants=(util, mdp),
-                       schema=d.schema_choisi(), si_echec=echec, si_succes=succes)
-
-    def ouvrir_autre_base(self, onglet, nom_base):
-        self.connecter(onglet.base, onglet.compte, base_courante=nom_base, origine=onglet)
-
-    def _maj_titre(self, onglet):
-        k = self.onglets.indexOf(onglet)
-        if k >= 0:
-            self.onglets.setTabText(k, onglet.titre())
-
-    def fermer_onglet(self, k):
-        w = self.onglets.widget(k)
-        if not isinstance(w, OngletConnexion):
-            return
-        if not w.peut_fermer():
-            return
-        self.onglets.removeTab(k)
-        w.fermer(self.vault_de(w.base), bool(self.config.get("revoquerBaux")))
-        w.hide()
-        w.deleteLater()
-
-    def onglets_connexion(self):
-        return [self.onglets.widget(k) for k in range(self.onglets.count())
-                if isinstance(self.onglets.widget(k), OngletConnexion)]
-
-    # --- divers ---
-    def parametres(self):
-        avant = (self.config.get("lireKv"), self.config.get("maxSecretsKv"), self.config.get("filtreKv"))
-        if DialogueParametres(self.config, self).exec() == QDialog.DialogCode.Accepted:
-            apres = (self.config.get("lireKv"), self.config.get("maxSecretsKv"), self.config.get("filtreKv"))
-            if avant != apres:
-                rep = boite_question(self, APP_NAME, "Relancer l'analyse de Vault avec ces réglages ?",
-                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-                if rep == QMessageBox.StandardButton.Yes:
-                    self.analyser()
-
-    def changer_jeton(self, message=""):
-        d = DialogueConnexion(self.config, self.net, self, message or "Saisissez un nouveau jeton.",
-                              ns_actuel=self.vault.ns_depart)
-        if d.exec() == QDialog.DialogCode.Accepted and d.vault is not None:
-            self.vault = d.vault
-            self._maj_entete()
-            self.analyser()
-
-    def _aide_syntaxe(self):
-        texte = ("SQL (PostgreSQL, Oracle, SQL Server)\n"
-                 "  Ctrl+Entrée exécute la sélection, sinon le bloc sous le curseur (lignes séparées par une ligne\n"
-                 "  vide) ; Ctrl+Maj+Entrée exécute tout l'éditeur (instructions séparées par « ; », « GO »).\n"
-                 "  Lecture seule : seules les requêtes SELECT / WITH / SHOW / EXPLAIN / VALUES passent, la\n"
-                 "  session est en lecture seule quand la base le permet, et chaque requête finit par un ROLLBACK.\n\n"
-                 "MongoDB (façon mongosh)\n"
-                 "  show dbs · show collections · use crm\n"
-                 "  db.getCollection(\"clients\").find({ville: \"Lyon\", ca: {$gt: 1000}}, {nom: 1}).sort({nom: 1}).limit(20)\n"
-                 "  db.clients.aggregate([{$match: {actif: true}}, {$group: {_id: \"$ville\", n: {$sum: 1}}}])\n"
-                 "  db.clients.countDocuments({}) · db.clients.distinct(\"ville\") · db.runCommand({ping: 1})\n"
-                 "  Valeurs : ObjectId(\"…\"), ISODate(\"2026-01-01\"), /regex/i, clés sans guillemets.\n\n"
-                 "Elasticsearch (façon Kibana Dev Tools)\n"
-                 "  GET index/_search\n  {\"query\": {\"match\": {\"message\": \"erreur\"}}, \"size\": 20}\n\n"
-                 "  GET _cat/indices · GET _cluster/health · POST _sql {\"query\": \"SELECT …\"}\n"
-                 "  Lecture seule : GET, et POST vers _search, _count, _msearch, _sql, _mget…")
-        d = QDialog(self)
-        d.setWindowTitle("%s - syntaxe des requêtes" % APP_NAME)
-        d.resize(860, 520)
-        l = QVBoxLayout(d)
-        l.addWidget(zone_texte(texte, False, False))
-        b = bouton("Fermer", accent=True)
-        b.clicked.connect(d.accept)
-        l.addWidget(b, 0, Qt.AlignmentFlag.AlignRight)
-        d.exec()
-
-    def _a_propos(self):
-        pilotes = "\n".join("%s : %s %s" % (NOMS_MOTEURS[m], (PILOTES.get(m) or {}).get("nom", "?"),
-                                            (PILOTES.get(m) or {}).get("version", "") if (PILOTES.get(m) or {}).get("module")
-                                            else "(absent)") for m in MOTEURS)
-        boite_info(self, APP_NAME, "%s\n\nPilotes :\n%s\n\nInventaire des bases rangées dans Vault, "
-                                          "connexion et requêtes.\nJeton et mots de passe en mémoire seulement ; "
-                                          "lecture seule par défaut."
-                          % (version_details(), pilotes))
-
-    def deconnecter(self):
-        self.deconnexion_demandee = True
-        self.close()
-
-    def closeEvent(self, ev):
-        for o in self.onglets_connexion():
-            if not o.peut_fermer():
-                self.deconnexion_demandee = False
-                ev.ignore()
-                return
-        revoquer = bool(self.config.get("revoquerBaux"))
-        for o in self.onglets_connexion():
-            o.fermer(self.vault_de(o.base), revoquer, synchrone=True)
-        try:
-            self.config.set("geometrie", base64.b64encode(bytes(self.saveGeometry())).decode("ascii"))
-            self.config.enregistrer()
-        except Exception:
-            pass
-        QMainWindow.closeEvent(self, ev)
+def arret_demande(_signal, _cadre):
+    raise KeyboardInterrupt                                  # SIGTERM (arrêt du service) : même fin que Ctrl+C
 
 
 def main():
-    # Avant le verrou : certificats du trousseau Mac, proxy du système, pilotes des bases.
+    try:
+        args = lire_arguments(sys.argv[1:])
+    except ValueError as e:
+        sys.stderr.write("%s\n" % e)
+        return 2
+    URLS_PUBLIQUES[:] = args["publiques"]
+    partage = bool(URLS_PUBLIQUES)                          # derrière un proxy : serveur partagé, multi-utilisateur
+    port = args["port"]
+    SERVEUR["partage"] = partage
+    SERVEUR["expiration"] = 60 * (args["expiration"] or (30 if partage else 8 * 60))
+    # Avant le verrou : certificats du trousseau Mac, proxy du système, pilotes des bases, port d'écoute.
     exporter_certificats_mac()
     detecter_proxy()
     charger_pilotes()
-    installer_verrou()
-
-    app = QApplication(sys.argv[:1])
-    app.setApplicationName(APP_NAME)
-    app.setOrganizationName(ORG_NAME)
-    apply_theme(app)
-    app.setWindowIcon(icone_outil("dbaas"))
-    config = Config()
-    net = Network(config)
-    while True:
-        vault = None
-        if vault is None:
-            d = DialogueConnexion(config, net)
-            if d.exec() != QDialog.DialogCode.Accepted or d.vault is None:
-                return 0
-            vault = d.vault
-        fen = FenetrePrincipale(config, net, vault)
-        fen.show()
-        app.exec()
-        if not fen.deconnexion_demandee:
+    version_details()                                       # versions lues maintenant, pas après le verrou
+    try:
+        os.makedirs(dossier_certificats(), mode=0o700, exist_ok=True)   # cert/global.pem s'y dépose à la main
+    except OSError as e:
+        sys.stderr.write("Dossier %s non créé : %s\n" % (chemin_court(dossier_certificats()), e))
+    SERVEUR["config"] = Config()
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)  # pas de journal des requêtes dans le terminal
+    if port_occupe(port):
+        url = lire_session(port)
+        if url and not partage:
+            print("%s tourne déjà : %s (navigateur rouvert dessus)" % (APP_NAME, url))
+            if args["navigateur"]:
+                ouvrir_navigateur(url)
             return 0
-        fen.deleteLater()
+        sys.stderr.write("Le port %d est déjà pris%s : relancez avec --port N.\n"
+                         % (port, " (une instance tourne déjà ?)" if url else " par un autre programme"))
+        return 1
+    try:
+        srv = make_server("127.0.0.1", port, app, threaded=True)
+    except (OSError, SystemExit) as e:
+        sys.stderr.write("Impossible d'écouter sur 127.0.0.1:%d (%s) : relancez avec --port N.\n" % (port, e))
+        return 1
+    SERVEUR["srv"], SERVEUR["port"] = srv, srv.server_port
+    url = "http://127.0.0.1:%d/" % srv.server_port
+    ecrire_session(url)
+    if not fichier_ordinaire(chemin_css()):
+        sys.stderr.write("Attention : %s introuvable à côté du script, la page sera sans mise en forme.\n" % FICHIER_CSS)
+    if partage:
+        print("%s %s, serveur partagé (une session par navigateur, fermée après %d min sans nouvelles) :"
+              % (APP_NAME, VERSION, SERVEUR["expiration"] // 60))
+        for u in URLS_PUBLIQUES:
+            print("  %s" % u["base"])
+        print("Écoute locale pour le proxy : %s (Ctrl+C ou arrêt du service pour arrêter)" % url)
+    else:
+        print("%s %s, local : %s\n(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)"
+              % (APP_NAME, VERSION, url))
+    sys.stdout.flush()
+    if args["navigateur"] and not partage:
+        ouvrir_navigateur(url)
+    try:
+        signal.signal(signal.SIGTERM, arret_demande)
+    except (ValueError, OSError):
+        pass
+    threading.Thread(target=nettoyer_sessions, daemon=True).start()
+    installer_verrou()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        fermer_toutes_sessions()                            # connexions fermées, comptes temporaires révoqués
+        effacer_session()
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+    return 0
 
 
 if __name__ == "__main__":

@@ -15,9 +15,11 @@ Ce que fait l'outil :
   3. Fiche de chaque base : chaîne de connexion (mot de passe masqué), hôtes, comptes visibles. Les mots de
      passe des secrets KV ne sont pas gardés pendant l'analyse : ils sont relus dans Vault à l'usage.
   4. Connexion aux bases PostgreSQL, MongoDB, Elasticsearch, Oracle et SQL Server avec les comptes
-     lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Certificat d'autorité commun à
-     toutes les bases : Paramètres › « Certificat des bases » (à défaut, dbaasexplorer.pem à côté du script) ;
-     un certificat propre à une base se choisit dans sa fiche (chemin du fichier).
+     lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Certificats d'autorité, à côté du script,
+     jamais servis par le site :
+       cert/global.pem                  commun à toutes les bases, déposé à la main (pas modifiable dans la page) ;
+       cert/<namespace>/<base>.pem      propre à une base, déposé depuis sa fiche (« Certificat de la base… »),
+                                        rechargé automatiquement à chaque connexion ; l'ancien est gardé en .bak.
   5. Explorateur d'objets (bases, schémas, tables, vues, colonnes, collections, index) et éditeur
      de requêtes (SQL, commandes façon mongosh, requêtes façon Kibana Dev Tools).
      Lecture seule par défaut ; « Autoriser l'écriture » se coche onglet par onglet, avec confirmation.
@@ -53,7 +55,7 @@ Python 3.9+, Flask 2.2+, bibliothèque standard et les pilotes ci-dessus.
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.0"           # à augmenter à chaque modification
+VERSION = "2.2"           # à augmenter à chaque modification
 VERSION_DATE = "07/12/2026"
 
 import base64
@@ -1519,17 +1521,12 @@ def appliquer_certificats(base, data, origine):
         base.ca_source = "%s, champ%s « %s »" % (origine, "s" if len(champs) > 1 else "", " », « ".join(champs))
 
 
-def lire_certificats_fichier(chemin):
-    """Certificats publics d'un fichier .pem / .crt / .cer (PEM, DER, ou base64 d'un PEM).
-    ValueError si le fichier n'en contient aucun."""
-    chemin = os.path.expanduser(chemin)
-    if not fichier_ordinaire(chemin):
-        raise ValueError("Fichier de certificat introuvable, ou pas un fichier ordinaire : %s" % chemin_court(chemin))
-    try:
-        with open(chemin, "rb") as f:
-            brut = f.read(2000000)
-    except OSError as e:
-        raise ValueError("Fichier de certificat illisible (%s) : %s" % (chemin_court(chemin), e.strerror or e))
+TAILLE_CERTIFICAT_MAX = 2000000
+
+
+def certificats_depuis_octets(brut, libelle):
+    """Certificats publics (PEM) d'un contenu PEM, DER ou base64 d'un PEM. Une clé privée éventuelle n'est
+    jamais retenue. ValueError s'il n'y a aucun certificat."""
     texte = brut.decode("ascii", "ignore")
     pems = extraire_certificats(texte)
     if not pems and brut[:1] == b"\x30":
@@ -1540,43 +1537,80 @@ def lire_certificats_fichier(chemin):
         except Exception:
             pems = []
     if not pems:
-        raise ValueError("Aucun certificat dans %s (formats acceptés : PEM, DER, base64)." % chemin_court(chemin))
+        raise ValueError("Aucun certificat dans %s (formats acceptés : PEM, DER, base64)." % libelle)
     return "\n".join(pems) + "\n"
 
 
-FICHIER_CERTIFICAT_COMMUN = "dbaasexplorer.pem"
+def lire_certificats_fichier(chemin):
+    """Certificats publics d'un fichier .pem / .crt / .cer (PEM, DER, ou base64 d'un PEM).
+    ValueError si le fichier n'en contient aucun."""
+    chemin = os.path.expanduser(chemin)
+    if not fichier_ordinaire(chemin):
+        raise ValueError("Fichier de certificat introuvable, ou pas un fichier ordinaire : %s" % chemin_court(chemin))
+    try:
+        with open(chemin, "rb") as f:
+            brut = f.read(TAILLE_CERTIFICAT_MAX)
+    except OSError as e:
+        raise ValueError("Fichier de certificat illisible (%s) : %s" % (chemin_court(chemin), e.strerror or e))
+    return certificats_depuis_octets(brut, chemin_court(chemin))
+
+
+# Certificats rangés à côté du script, jamais servis par le site web :
+#   cert/global.pem                    commun à toutes les bases (déposé à la main, pas modifiable dans la page)
+#   cert/<namespace>/<base>.pem        propre à une base, déposé depuis sa fiche, rechargé à chaque connexion
+DOSSIER_CERTIFICATS = "cert"
+FICHIER_CERTIFICAT_COMMUN = "global.pem"
+
+
+def dossier_certificats():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), DOSSIER_CERTIFICATS)
 
 
 def chemin_certificat_commun():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), FICHIER_CERTIFICAT_COMMUN)
+    return os.path.join(dossier_certificats(), FICHIER_CERTIFICAT_COMMUN)
 
 
 def certificat_bases_utilise(reglages=None):
-    """(chemin, origine) du certificat d'autorité commun à toutes les bases : celui choisi dans les
-    Paramètres (« parametres »), sinon dbaasexplorer.pem à côté du script (« script »), sinon ("", "")."""
-    choisi = str((reglages or {}).get("certificatBases") or "").strip()
-    if choisi:
-        return os.path.expanduser(choisi), "parametres"
+    """(chemin, origine) du certificat d'autorité commun à toutes les bases : cert/global.pem à côté du script
+    (« global »), sinon ("", "")."""
     chemin = chemin_certificat_commun()
     if os.path.lexists(chemin):
-        return chemin, "script"
+        return chemin, "global"
     return "", ""
 
 
 def certificat_commun(reglages=None):
     """Certificat(s) d'autorité commun(s) à toutes les bases (le même partout chez IBM Cloud Databases).
-    "" s'il n'y en a pas ; ErreurOutil s'il est introuvable ou illisible."""
-    chemin, origine = certificat_bases_utilise(reglages)
+    "" s'il n'y en a pas ; ErreurOutil s'il est illisible."""
+    chemin, _origine = certificat_bases_utilise(reglages)
     if not chemin:
         return ""
     try:
         return lire_certificats_fichier(chemin)
     except ValueError as e:
-        if origine == "parametres":
-            raise ErreurOutil("%s\nParamètres › « Certificat des bases » : choisissez le certificat d'autorité des "
-                              "bases (PEM), ou videz le champ." % e)
-        raise ErreurOutil("%s\nRemplacez %s (à côté du script) par le certificat d'autorité des bases au format "
-                          "PEM." % (e, FICHIER_CERTIFICAT_COMMUN))
+        raise ErreurOutil("%s\nRemplacez %s/%s (à côté du script) par le certificat d'autorité des bases au format "
+                          "PEM, ou retirez-le." % (e, DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
+
+
+def _segment_certificat(texte):
+    """Morceau de chemin sûr : lettres, chiffres, . _ - (ni « .. », ni chemin caché)."""
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(texte or "")).strip("._")
+    return s[:120] or "_"
+
+
+def certificat_de_la_base(base):
+    """(chemin, chemin affiché) de cert/<namespace>/<base>.pem ; ("", "") pour une connexion manuelle.
+    ErreurOutil si un lien symbolique ferait sortir le chemin du dossier cert/."""
+    if base is None or base.source == "manuel" or not base.nom:
+        return "", ""
+    morceaux = [_segment_certificat(m) for m in norm_ns(base.ns).split("/") if m] or ["_racine"]
+    morceaux.append(_segment_certificat(base.nom) + ".pem")
+    racine = os.path.realpath(dossier_certificats())
+    chemin = os.path.join(racine, *morceaux)
+    if not os.path.realpath(os.path.dirname(chemin)).startswith(racine + os.sep):
+        raise ErreurOutil("Dossier de certificats refusé (lien symbolique hors de %s/) : %s"
+                          % (DOSSIER_CERTIFICATS, "/".join(morceaux[:-1])))
+    return chemin, "%s/%s" % (DOSSIER_CERTIFICATS, "/".join(morceaux))
 
 
 # ----------------------------------------------------------------------
@@ -3308,16 +3342,16 @@ class Connecteur:
         return ""
 
     def certificats_base(self):
-        """Certificats des bases : dbaasexplorer.pem à côté du script (commun à toutes), ceux trouvés dans
-        Vault, plus le fichier choisi dans la fiche."""
+        """Certificats des bases : cert/global.pem (commun à toutes), ceux trouvés dans Vault, plus
+        cert/<namespace>/<base>.pem s'il a été déposé depuis la fiche (rechargé à chaque connexion)."""
         morceaux = [p for p in (certificat_commun(self.reglages), self.base.ca_pem) if p]
-        manuel = (self.reglages.get("certificatsBases") or {}).get(self.base.cle_certificat()) or ""
-        if manuel:
+        chemin, affiche = certificat_de_la_base(self.base)
+        if chemin and os.path.lexists(chemin):
             try:
-                morceaux.append(lire_certificats_fichier(manuel))
+                morceaux.append(lire_certificats_fichier(chemin))
             except ValueError as e:
-                raise ErreurOutil("%s\nChoisissez un autre fichier dans la fiche de la base "
-                                  "(« Certificat de la base… »)." % e)
+                raise ErreurOutil("%s\nDéposez un autre fichier dans la fiche de la base (« Certificat de la "
+                                  "base… ») : il remplacera %s." % (e, affiche))
         return "\n".join(morceaux)
 
     def autorites(self):
@@ -3363,27 +3397,30 @@ def aide_tls(base, texte, reglages):
     else:
         lignes.append("le certificat de %s est signé par une autorité que l'outil ne connaît pas (autorité propre "
                       "au service DBaaS, autorité interne, ou certificat autosigné)." % hote)
-    chemin_commun, origine = certificat_bases_utilise(reglages)
+    chemin_commun, _origine = certificat_bases_utilise(reglages)
     commun = bool(chemin_commun) and fichier_ordinaire(chemin_commun)
     if commun:
-        lignes.append("Certificat des bases (%s), utilisé mais insuffisant." % (
-            "Paramètres : " + chemin_court(chemin_commun) if origine == "parametres"
-            else FICHIER_CERTIFICAT_COMMUN + " à côté du script"))
+        lignes.append("Certificat des bases (%s/%s), utilisé mais insuffisant."
+                      % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
     if base.ca_pem:
         lignes.append("Autorité trouvée dans Vault (%s), utilisée mais insuffisante." % base.ca_source)
-    if (reglages.get("certificatsBases") or {}).get(base.cle_certificat()):
-        lignes.append("Certificat choisi pour cette base : %s, utilisé mais insuffisant."
-                      % chemin_court(reglages["certificatsBases"][base.cle_certificat()]))
+    try:
+        chemin_base, affiche_base = certificat_de_la_base(base)
+    except ErreurOutil:
+        chemin_base, affiche_base = "", ""
+    if chemin_base and fichier_ordinaire(chemin_base):
+        lignes.append("Certificat déposé pour cette base (%s), utilisé mais insuffisant." % affiche_base)
     lignes.append("")
     lignes.append("Que faire :")
     if not commun:
-        lignes.append("  • Paramètres › « Certificat des bases » : choisissez le certificat d'autorité commun à "
-                      "toutes les bases (PEM, celui d'IBM Cloud Databases) ;")
+        lignes.append("  • déposez le certificat d'autorité commun à toutes les bases (PEM, celui d'IBM Cloud "
+                      "Databases) dans %s/%s, à côté du script ;" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
     if base.source == "manuel":
-        lignes.append("  • fenêtre « Connexion manuelle » › Certificat : choisir l'autorité de cette base (.pem, .crt) ;")
+        lignes.append("  • fenêtre « Connexion manuelle » › Certificat : joindre l'autorité de cette base (.pem, .crt) ;")
     else:
-        lignes.append("  • fiche de la base › « Certificat de la base… » : choisir le certificat d'autorité fourni par "
-                      "le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ;")
+        lignes.append("  • fiche de la base › « Certificat de la base… » : déposer le certificat d'autorité fourni par "
+                      "le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ; il est "
+                      "rangé dans %s et rechargé à chaque connexion ;" % (affiche_base or "cert/<namespace>/<base>.pem"))
     lignes.append("  • ou, pour une autorité d'entreprise : fenêtre de connexion à Vault › Avancé › certificat ;")
     if base.moteur == "postgres":
         demande = sslmode_demande(base.options)
@@ -4828,11 +4865,38 @@ def infobulle_vault(base, c):
         else ("configuration de la connexion" if base.source == "database" else "secret KV"))
 
 
+def etat_certificat_commun():
+    """État de cert/global.pem (affichage seulement : jamais son contenu)."""
+    chemin = chemin_certificat_commun()
+    if not os.path.lexists(chemin):
+        return "absent"
+    try:
+        return "%d certificat(s)" % lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
+    except ValueError as e:
+        return "illisible (%s)" % e
+
+
+def etat_certificat_base(base):
+    """cert/<namespace>/<base>.pem : chemin affiché, présence, détail (jamais son contenu)."""
+    try:
+        chemin, affiche = certificat_de_la_base(base)
+    except ErreurOutil as e:
+        return {"fichier": "", "present": False, "detail": str(e)}
+    if not chemin:
+        return {"fichier": "", "present": False, "detail": ""}
+    if not os.path.lexists(chemin):
+        return {"fichier": affiche, "present": False, "detail": "aucun certificat déposé"}
+    try:
+        n = lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
+        date = datetime.datetime.fromtimestamp(os.stat(chemin).st_mtime).strftime("%d/%m/%Y %H:%M")
+        return {"fichier": affiche, "present": True, "detail": "%d certificat(s), déposé le %s" % (n, date)}
+    except (ValueError, OSError) as e:
+        return {"fichier": affiche, "present": True, "detail": "illisible : %s" % e}
+
+
 def ligne_tls(base):
-    """Autorités utilisées pour vérifier le certificat de la base + certificat choisi pour elle."""
+    """Autorités utilisées pour vérifier le certificat de la base, et certificat déposé pour elle."""
     config = ETAT.config
-    cle = base.cle_certificat()
-    manuel = (config.get("certificatsBases") or {}).get(cle) or ""
     morceaux = []
     if base.moteur == "postgres":
         demande = sslmode_demande(base.options)
@@ -4848,26 +4912,27 @@ def ligne_tls(base):
         morceaux.append(("chiffrement exigé (encrypt)" if mssql_chiffre(base.options)
                          else "chiffrement par défaut de pymssql") + " · pymssql ne vérifie pas le certificat du serveur")
     sources = ["trousseau du Mac"]
-    chemin_commun, origine = certificat_bases_utilise(config.data)
-    if chemin_commun and fichier_ordinaire(chemin_commun):
-        sources.append("certificat des bases (Paramètres)" if origine == "parametres"
-                       else "%s (à côté du script)" % FICHIER_CERTIFICAT_COMMUN)
-    elif chemin_commun:
-        sources.append("certificat des bases INTROUVABLE (%s)" % chemin_court(chemin_commun))
+    commun = etat_certificat_commun()
+    if commun != "absent":
+        sources.append("%s/%s%s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN,
+                                    "" if commun.endswith("certificat(s)") else " ILLISIBLE"))
     if config.get("caFile"):
         sources.append("certificat d'entreprise")
     if base.ca_pem:
         sources.append(base.ca_source)
-    if manuel:
-        sources.append("fichier %s" % os.path.basename(manuel))
+    etat = etat_certificat_base(base)
+    if etat["present"]:
+        sources.append(etat["fichier"])
     if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)):
         morceaux.append("autorités : " + " + ".join(sources))
-    nom = (config.get("nomsTlsBases") or {}).get(cle) or ""
+    nom = (config.get("nomsTlsBases") or {}).get(base.cle_certificat()) or ""
     if nom:
         morceaux.append("nom vérifié : %s" % nom)
-    return {"texte": " · ".join(morceaux), "manuel": chemin_court(manuel), "cle": cle,
-            "infobulle": "Certificat d'autorité (public) fourni par le service DBaaS pour %s.\nRetenu pour cette adresse ; "
-                         "seul le chemin du fichier est enregistré." % (cle or base.nom)}
+    return {"texte": " · ".join(morceaux), "fichier": etat["fichier"], "present": etat["present"],
+            "detail": etat["detail"],
+            "infobulle": "Certificat d'autorité (public) fourni par le service DBaaS pour cette base.\nRangé dans %s "
+                         "à côté du script, rechargé à chaque connexion ; le site ne le sert jamais."
+                         % (etat["fichier"] or "cert/<namespace>/<base>.pem")}
 
 
 def fiche_json(base):
@@ -4912,6 +4977,31 @@ def fiche_json(base):
 
 _RE_HOTE_SAISI = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)$")
 _RE_NOM_SAISI = re.compile(r"^[A-Za-z0-9_.$#\-]+$")
+
+
+def _decoder_fichier(contenu_b64, nom):
+    """Contenu d'un fichier envoyé par la page (base64). ValueError s'il est illisible, vide ou trop gros."""
+    try:
+        brut = base64.b64decode(str(contenu_b64 or ""), validate=True)
+    except ValueError:
+        raise ValueError("Fichier illisible : %s" % nom)
+    if not brut:
+        raise ValueError("Fichier vide : %s" % nom)
+    if len(brut) > TAILLE_CERTIFICAT_MAX:
+        raise ValueError("Fichier trop gros (2 Mo au plus) : %s" % nom)
+    return brut
+
+
+def ranger_certificat(chemin, pems):
+    """Écrit cert/<namespace>/<base>.pem (certificats publics, en PEM). L'ancien fichier est gardé en .bak."""
+    os.makedirs(os.path.dirname(chemin), mode=0o700, exist_ok=True)
+    if os.path.lexists(chemin):
+        os.replace(chemin, chemin + ".bak")
+    tmp = "%s.%s.tmp" % (chemin, secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(pems)
+    os.replace(tmp, chemin)
 
 
 def base_manuelle(v):
@@ -4991,10 +5081,12 @@ def base_manuelle(v):
             b.base = texte("nom_base")
             if v.get("tls"):
                 b.options["encrypt"] = "true"
-    ca = texte("ca")
-    if ca and m != "mssql":
-        b.ca_pem = lire_certificats_fichier(ca)             # ValueError : message dans la fenêtre
-        b.ca_source = "fichier choisi pour cette connexion"
+    ca = str(v.get("ca_contenu") or "")
+    if ca and m != "mssql":                              # joint à cette connexion, en mémoire, jamais rangé
+        nom = os.path.basename(str(v.get("ca_nom") or "le fichier joint"))[:200]
+        brut = _decoder_fichier(ca, nom)                 # ValueError : message dans la fenêtre
+        b.ca_pem = certificats_depuis_octets(brut, nom)
+        b.ca_source = "fichier joint à cette connexion (%s)" % nom
     b.nom = "%s (manuelle)" % (b.hote_principal() or b.url_es)
     b.vault = None
     return b
@@ -5462,31 +5554,36 @@ def r_base(bid):
 
 @api("/api/bases/<int:bid>/certificat", ("POST",))
 def r_base_certificat(bid):
+    """Dépôt du certificat d'autorité d'une base : rangé dans cert/<namespace>/<base>.pem (certificats publics
+    seulement, en PEM), rechargé à chaque connexion. Aucune route ne sert ce dossier."""
     base = base_ou_erreur(bid)
-    chemin = os.path.abspath(os.path.expanduser(str(corps().get("chemin") or "").strip()))
+    d = corps()
+    nom = os.path.basename(str(d.get("nom") or "fichier"))[:200]
+    chemin, affiche = certificat_de_la_base(base)
+    if not chemin:
+        return {"erreur": "Une connexion manuelle ne range pas de certificat : joignez-le dans sa fenêtre."}
     try:
-        pems = lire_certificats_fichier(chemin)
+        pems = certificats_depuis_octets(_decoder_fichier(d.get("contenu"), nom), nom)
     except ValueError as e:
         return {"erreur": str(e)}
-    config = ETAT.config
-    certs = dict(config.get("certificatsBases") or {})
-    certs[base.cle_certificat()] = chemin
-    config.set("certificatsBases", certs)
-    config.enregistrer()
-    return {"statut": "%d certificat(s) retenu(s) pour %s. Relancez la connexion."
-                      % (pems.count("BEGIN CERTIFICATE"), base.cle_certificat()), "fiche": fiche_json(base)}
+    remplace = os.path.lexists(chemin)
+    ranger_certificat(chemin, pems)
+    return {"statut": "%d certificat(s) rangé(s) dans %s%s ; rechargé(s) à chaque connexion à cette base."
+                      % (pems.count("BEGIN CERTIFICATE"), affiche, " (l'ancien est gardé en .bak)" if remplace else ""),
+            "fiche": fiche_json(base)}
 
 
 @api("/api/bases/<int:bid>/certificat/retirer", ("POST",))
 def r_base_certificat_retirer(bid):
+    """Le certificat déposé n'est plus utilisé : renommé en .bak (pas effacé)."""
     base = base_ou_erreur(bid)
-    config = ETAT.config
-    for cle in ("certificatsBases", "nomsTlsBases"):
-        valeurs = dict(config.get(cle) or {})
-        valeurs.pop(base.cle_certificat(), None)
-        config.set(cle, valeurs)
-    config.enregistrer()
-    return {"fiche": fiche_json(base)}
+    chemin, affiche = certificat_de_la_base(base)
+    if chemin and os.path.lexists(chemin):
+        os.replace(chemin, chemin + ".bak")
+        statut = "%s retiré : gardé en %s.bak." % (affiche, affiche)
+    else:
+        statut = "Aucun certificat déposé pour cette base."
+    return {"statut": statut, "fiche": fiche_json(base)}
 
 
 # ----------------------------------------------------------------------
@@ -5724,15 +5821,6 @@ def r_parametres():
     c = ETAT.config
     if request.method == "POST":
         d = corps()
-        ca = os.path.expanduser(str(d.get("certificatBases") or "").strip())
-        if ca:
-            ca = os.path.abspath(ca)
-            try:
-                n = lire_certificats_fichier(ca).count("BEGIN CERTIFICATE")
-            except ValueError as e:
-                return {"erreur": "Certificat des bases : %s" % e}
-            if not n:
-                return {"erreur": "Certificat des bases : aucun certificat dans %s." % chemin_court(ca)}
         filtre = str(d.get("filtreKv") or "").strip()
         if filtre:
             try:
@@ -5740,7 +5828,6 @@ def r_parametres():
             except re.error as e:
                 return {"erreur": "Expression régulière invalide : %s" % e}
         avant = (c.get("lireKv"), c.get("maxSecretsKv"), c.get("filtreKv"))
-        c.set("certificatBases", ca)
         c.set("lireKv", bool(d.get("lireKv")))
         c.set("maxSecretsKv", _entier(d.get("maxSecretsKv"), 10, 20000, 300))
         c.set("filtreKv", filtre)
@@ -5759,14 +5846,12 @@ def r_parametres():
         pilotes.append({"moteur": m, "libelle": NOMS_MOTEURS[m], "nom": info.get("nom", ""),
                         "version": info.get("version", ""), "present": bool(info.get("module")),
                         "erreur": info.get("erreur", "")})
-    defaut = chemin_certificat_commun()
     return {"lireKv": bool(c.get("lireKv")), "maxSecretsKv": int(c.get("maxSecretsKv") or 300),
             "filtreKv": c.get("filtreKv") or "", "limiteLignes": int(c.get("limiteLignes") or 1000),
-            "certificatBases": chemin_court(c.get("certificatBases") or ""),
-            "ca_info": "Sert à vérifier le certificat de toutes les bases, en plus du trousseau du Mac. Un certificat "
-                       "propre à une base se choisit toujours dans sa fiche."
-                       + (" Champ vide : %s, à côté du script, est utilisé." % FICHIER_CERTIFICAT_COMMUN
-                          if os.path.lexists(defaut) else ""),
+            "certificat_commun": "%s/%s : %s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN, etat_certificat_commun()),
+            "ca_info": "Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le "
+                       "fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose "
+                       "dans sa fiche." % chemin_court(chemin_certificat_commun()),
             "verifierTlsBases": bool(c.get("verifierTlsBases")), "revoquerBaux": bool(c.get("revoquerBaux")),
             "masquerIndexSysteme": bool(c.get("masquerIndexSysteme")), "separateur": c.get("separateur") or ";",
             "pilotes": pilotes, "commande_pip": COMMANDE_PIP}
@@ -6039,6 +6124,22 @@ function bouton(t, o) {
 }
 
 function texteBouton(b, t) { const s = b.querySelector(".btn-texte"); if (s) s.textContent = t; }
+
+const TAILLE_CERTIFICAT_MAX = 2000000;
+
+function lireBase64(fichier) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => { const u = String(r.result || ""); resolve(u.includes(",") ? u.slice(u.indexOf(",") + 1) : ""); };
+    r.onerror = () => reject(new Error("Fichier illisible : " + fichier.name));
+    r.readAsDataURL(fichier);
+  });
+}
+
+function champFichier() {
+  return el("input", {type: "file", class: "champ-fichier",
+                      accept: ".pem,.crt,.cer,.der,.txt,.b64,application/x-x509-ca-cert,application/x-pem-file"});
+}
 
 function boutonCopier(valeur, infobulle) {
   return bouton("", {plat: true, classe: "btn-icone", icone: ["copier", "c-texte2"], infobulle: infobulle || "Copier",
@@ -7367,8 +7468,23 @@ function dialogueManuelle() {
     sslmode: selection([["verify-full", "verify-full"], ["require", "require"], ["prefer", "prefer"], ["disable", "disable"]], "require"),
     util: champ(),
     mdp: champ({type: "password", placeholder: "tapé ici, gardé en mémoire le temps de la connexion seulement"}),
-    ca: champ({placeholder: "facultatif : chemin de l'autorité de cette base (en plus du certificat des bases)"}),
   };
+  const caFichier = champFichier();
+  const caNom = el("span", {class: "discret"});
+  const caRetirer = bouton("Retirer", {plat: true});
+  let caJoint = null, caLecture = null;
+  const majCa = () => {
+    caNom.textContent = caJoint ? "joint : " + caJoint.nom : "facultatif : autorité de cette base, en plus de cert/global.pem (rien n'est rangé)";
+    caRetirer.hidden = !caJoint;
+  };
+  caFichier.addEventListener("change", () => {
+    const f = caFichier.files[0];
+    if (!f) return;
+    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = "Fichier trop gros (2 Mo au plus) : " + f.name; caFichier.value = ""; return; }
+    caLecture = lireBase64(f).then(b64 => { caJoint = {nom: f.name, contenu: b64}; majCa(); })
+                             .catch(e => { err.textContent = e.message; });
+  });
+  caRetirer.addEventListener("click", () => { caJoint = null; caFichier.value = ""; majCa(); });
   const tls = caseACocher("TLS", true);
   const form = formulaire();
   const lignes = {};
@@ -7389,7 +7505,7 @@ function dialogueManuelle() {
   ajouter("tls", "", tls.l);
   ajouter("util", "Utilisateur", c.util);
   ajouter("mdp", "Mot de passe", c.mdp);
-  ajouter("ca", "Certificat", c.ca);
+  ajouter("ca", "Certificat", el("div", {class: "pile-champs"}, caFichier, el("div", {class: "rangee"}, caNom, caRetirer)));
   const err = el("div", {class: "erreur"});
   dl.corps.append(el("p", {class: "discret", text: "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien " +
     "n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les " +
@@ -7416,15 +7532,19 @@ function dialogueManuelle() {
     const v = {};
     for (const [k, w] of Object.entries(c)) v[k] = w.value;
     v.tls = tls.c.checked;
+    v.ca_nom = caJoint ? caJoint.nom : "";
+    v.ca_contenu = caJoint ? caJoint.contenu : "";
     return v;
   };
   const remplir = v => {
     for (const [k, w] of Object.entries(c)) if (v[k] !== undefined && v[k] !== null) w.value = v[k];
     tls.c.checked = v.tls !== false;
+    caJoint = v.ca_contenu ? {nom: v.ca_nom, contenu: v.ca_contenu} : null;
   };
   let ratee = false, enCours = false, reussie = false;
   if (E.manuelleRatee) { remplir(E.manuelleRatee); ratee = true; }
   moteurChange();
+  majCa();
   if (ratee) err.textContent = "La connexion précédente n'a pas abouti : corrigez puis relancez.";
   const btnOk = bouton("Se connecter", {accent: true});
   const valider = async () => {
@@ -7432,6 +7552,7 @@ function dialogueManuelle() {
     enCours = true;
     btnOk.disabled = true;
     err.textContent = "";
+    if (caLecture) await caLecture;
     const v = valeurs();
     await connecter({manuelle: v}, {libelle: (v.hote || v.hotes || v.url || "la base").trim(), compte: v.util.trim()}, {
       saisie: m => { err.textContent = m; },
@@ -7792,11 +7913,13 @@ function rendreFiche(d, k) {
   if (d.jdbc) ajouter("JDBC", d.jdbc, d.jdbc);
   for (const [cle, v] of d.details) ajouter(cle, v);
   if (d.tls) {
-    const v = el("div", {class: "valeur", text: d.tls.texte, title: d.tls.manuel || null});
+    const v = el("div", {class: "pile-champs"}, el("div", {class: "valeur", text: d.tls.texte}),
+                 d.tls.fichier ? el("div", {class: "discret", text: "Certificat de la base : " + d.tls.fichier + " — " + d.tls.detail})
+                               : null);
     const choisir = bouton("Certificat de la base…", {plat: true, infobulle: d.tls.infobulle, onclick: () => dialogueCertificatBase(d)});
-    choisir.disabled = !d.tls.cle;
-    const retirer = d.tls.manuel ? bouton("Retirer", {plat: true, infobulle: "Ne plus utiliser " + d.tls.manuel + " pour cette base",
-                                                   onclick: () => retirerCertificatBase(d)}) : null;
+    choisir.disabled = !d.tls.fichier;
+    const retirer = d.tls.present ? bouton("Retirer", {plat: true, infobulle: "Ne plus utiliser " + d.tls.fichier +
+                                                       " (gardé en .bak)", onclick: () => retirerCertificatBase(d)}) : null;
     form.append(el("div", {class: "form-libelle", text: "TLS"}), el("div", {class: "form-valeur"}, v, choisir, retirer));
   }
   p.append(form);
@@ -7853,28 +7976,51 @@ function connecterFiche() {
 
 function dialogueCertificatBase(d) {
   const dl = dialogue("Certificat d'autorité de " + d.nom, {classe: "moyen"});
-  const chemin = champ({placeholder: "chemin du fichier, ex. ~/certificats/ca-base.pem (.pem, .crt, .cer, .der)"});
-  chemin.value = d.tls.manuel || "";
+  const fichier = champFichier();
   const err = el("div", {class: "erreur"});
-  dl.corps.append(el("p", {class: "discret", text: d.tls.infobulle}), chemin, err);
-  const valider = async () => {
+  dl.corps.append(
+    el("p", {class: "discret", text: "Certificat d'autorité (public) fourni par le service DBaaS : PEM, CRT, CER, DER ou " +
+      "base64 (IBM Cloud Databases : « ca_certificate_base64 »). Il est rangé dans " + d.tls.fichier + ", à côté du " +
+      "script, et rechargé à chaque connexion à cette base. Seuls les certificats publics sont gardés ; le site ne le " +
+      "sert jamais."}),
+    d.tls.present ? el("p", {class: "discret", text: "Certificat actuel : " + d.tls.detail + ". Il sera gardé en .bak."}) : null,
+    el("div", {class: "zone-depot"}, fichier, el("span", {class: "discret", text: "ou glissez le fichier ici"})), err);
+  const deposer = bouton("Déposer", {accent: true});
+  deposer.disabled = true;
+  fichier.addEventListener("change", () => { deposer.disabled = !fichier.files.length; err.textContent = ""; });
+  dl.d.addEventListener("dragover", ev => ev.preventDefault());
+  dl.d.addEventListener("drop", ev => {
+    ev.preventDefault();
+    if (ev.dataTransfer && ev.dataTransfer.files.length) {
+      fichier.files = ev.dataTransfer.files;
+      fichier.dispatchEvent(new Event("change"));
+    }
+  });
+  deposer.addEventListener("click", async () => {
+    const f = fichier.files[0];
+    if (!f) return;
+    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = "Fichier trop gros (2 Mo au plus) : " + f.name; return; }
+    deposer.disabled = true;
     let r;
-    try { r = await api("/api/bases/" + d.id + "/certificat", {chemin: chemin.value}); } catch (e) { r = {erreur: e.message}; }
+    try { r = await api("/api/bases/" + d.id + "/certificat", {nom: f.name, contenu: await lireBase64(f)}); }
+    catch (e) { r = {erreur: e.message}; }
+    deposer.disabled = false;
     if (r.erreur) { err.textContent = r.erreur; return; }
     dl.fermer();
-    statut(r.statut, 8000);
+    statut(r.statut, 10000);
     rendreFiche(r.fiche, Fiche.compte);
-  };
-  chemin.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); valider(); } });
-  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), bouton("Retenir", {accent: true, onclick: valider}));
+  });
+  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), deposer);
   dl.ouvrir();
-  chemin.focus();
 }
 
 async function retirerCertificatBase(d) {
+  if (!(await question("Ne plus utiliser " + d.tls.fichier + " pour " + d.nom + " ?\nLe fichier est gardé en .bak, " +
+                       "il n'est pas effacé.", false))) return;
   let r;
   try { r = await api("/api/bases/" + d.id + "/certificat/retirer", {}); } catch (e) { return avertir(e.message); }
   if (r.erreur) return avertir(r.erreur);
+  statut(r.statut, 8000);
   rendreFiche(r.fiche, Fiche.compte);
 }
 
@@ -7891,8 +8037,6 @@ async function dialogueParametres() {
   const maxKv = el("input", {type: "number", class: "champ nombre", min: "10", max: "20000", value: String(p.maxSecretsKv)});
   const filtre = champ({placeholder: "facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)", valeur: p.filtreKv});
   const limite = el("input", {type: "number", class: "champ nombre", min: "10", max: "200000", value: String(p.limiteLignes)});
-  const caBases = champ({placeholder: "chemin du certificat d'autorité commun à toutes les bases (PEM, IBM Cloud Databases)",
-                         valeur: p.certificatBases});
   const tls = caseACocher("Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)", p.verifierTlsBases);
   const revoquer = caseACocher("Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet", p.revoquerBaux);
   const sys = caseACocher("Masquer les index système d'Elasticsearch (« .kibana », « .security »…)", p.masquerIndexSysteme);
@@ -7903,7 +8047,7 @@ async function dialogueParametres() {
   ligneForm(f1, "Ne lire que", filtre);
   const f2 = formulaire();
   ligneForm(f2, "Résultats affichés", limite, el("span", {class: "discret", text: "lignes / documents"}));
-  ligneForm(f2, "Certificat des bases", caBases);
+  ligneForm(f2, "Certificat des bases", el("div", {class: "valeur", text: p.certificat_commun}));
   ligneForm(f2, "", el("div", {class: "discret", text: p.ca_info}));
   ligneForm(f2, "", tls.l);
   ligneForm(f2, "", revoquer.l);
@@ -7918,19 +8062,20 @@ async function dialogueParametres() {
                  el("td", {text: pi.version}),
                  el("td", {class: pi.present ? "c-ok" : "c-err", text: pi.present ? "présent" : "absent", title: pi.present ? null : pi.erreur})));
   }
-  dl.corps.append(el("div", {class: "section", text: "Analyse de Vault"}), f1,
+  dl.corps.append(...[el("div", {class: "section", text: "Analyse de Vault"}), f1,
                   el("div", {class: "section", text: "Bases de données"}), f2,
                   el("div", {class: "section", text: "Pilotes"}),
                   el("div", {class: "tableau-cadre"}, el("table", {class: "tableau"},
                      el("thead", {}, el("tr", {}, ...["Moteur", "Pilote", "Version", "État"].map(t => el("th", {text: t})))), tb)),
                   el("div", {class: "rangee"}, el("div", {class: "valeur mono", text: p.commande_pip}), boutonCopier(p.commande_pip)),
                   manquants ? el("div", {class: "discret", text: "Installez les pilotes manquants avec cette commande (sans droits " +
-                                                                  "administrateur), puis relancez l'outil."}) : null);
+                                                                  "administrateur), puis relancez l'outil."}) : null]
+                    .filter(x => x !== null));      // append(null) écrirait « null » dans la fenêtre
   const enregistrer = async () => {
     let d;
     try {
       d = await api("/api/parametres", {lireKv: kv.c.checked, maxSecretsKv: maxKv.value, filtreKv: filtre.value,
-                                         limiteLignes: limite.value, certificatBases: caBases.value, verifierTlsBases: tls.c.checked,
+                                         limiteLignes: limite.value, verifierTlsBases: tls.c.checked,
                                          revoquerBaux: revoquer.c.checked, masquerIndexSysteme: sys.c.checked, separateur: sep.value});
     } catch (e) { d = {erreur: e.message}; }
     if (d.erreur) return avertir(d.erreur);
@@ -8308,6 +8453,10 @@ def main():
     detecter_proxy()
     charger_pilotes()
     version_details()                                       # versions lues maintenant, pas après le verrou
+    try:
+        os.makedirs(dossier_certificats(), mode=0o700, exist_ok=True)   # cert/global.pem s'y dépose à la main
+    except OSError as e:
+        sys.stderr.write("Dossier %s non créé : %s\n" % (chemin_court(dossier_certificats()), e))
     config = Config()
     ETAT = EtatServeur(config, Network(config))
     logging.getLogger("werkzeug").setLevel(logging.WARNING)  # pas de journal des requêtes dans le terminal

@@ -253,6 +253,32 @@ footer.statut {
 .champ.nombre, .form-valeur > .champ.nombre { flex: 0 0 110px; width: 110px; }
 select.champ { padding-right: 4px; }
 
+.champ-fichier { max-width: 100%; color: var(--texte2); }
+.champ-fichier::file-selector-button {
+  margin-right: 10px;
+  padding: 4px 12px;
+  min-height: 28px;
+  background: var(--surface);
+  color: var(--texte);
+  border: 1px solid var(--bordfort);
+  border-bottom-color: #c4c4c4;
+  border-radius: 4px;
+  font: inherit;
+  cursor: pointer;
+}
+.champ-fichier::file-selector-button:hover { background: var(--surface2); }
+
+.zone-depot {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px;
+  border: 1px dashed var(--bordfort);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
 .case { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .case input { margin: 0; accent-color: var(--accent); }
 .case.ecriture { white-space: nowrap; }

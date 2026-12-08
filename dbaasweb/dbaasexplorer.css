@@ -1,4 +1,4 @@
-/* DBaaS Explorer - feuille de style (thème clair façon Windows 11, repris de la version Qt) */
+/* DBaaS Explorer 3.1 - feuille de style (thème clair façon Windows 11, repris de la version Qt) */
 
 :root {
   --fond: #f3f3f3;
@@ -32,6 +32,7 @@
   --elastic: #00838f;
   --oracle: #c74634;
   --mssql: #6a3fa0;
+  --redis: #c2185b;
   --inconnu: #8a8a8a;
 
   --police: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -155,6 +156,7 @@ footer.statut {
 .mc-elastic { color: var(--elastic); }
 .mc-oracle { color: var(--oracle); }
 .mc-mssql { color: var(--mssql); }
+.mc-redis { color: var(--redis); }
 .mc-inconnu { color: var(--inconnu); }
 
 .hors-ecran { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; }
@@ -196,6 +198,7 @@ footer.statut {
 .m-elastic { background: var(--elastic); }
 .m-oracle { background: var(--oracle); }
 .m-mssql { background: var(--mssql); }
+.m-redis { background: var(--redis); }
 .m-inconnu { background: var(--inconnu); }
 
 /* ---------- Boutons ---------- */
@@ -340,6 +343,10 @@ select.champ { padding-right: 4px; }
 
 .panneau-inventaire { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 0; }
 .panneau-inventaire > .rangee > .recherche { flex: 1 1 auto; }
+.panneau-inventaire.sans-vault { gap: 10px; padding: 4px 2px; }
+.panneau-inventaire.sans-vault p { margin: 0; }
+.form-connexion > .rangee.sans-vault { justify-content: space-between; flex-wrap: wrap; margin-top: 4px; padding-top: 12px;
+  border-top: 1px solid var(--bord); }
 
 .arbre {
   flex: 1 1 auto;

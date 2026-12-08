@@ -2,8 +2,17 @@
 # -*- coding: utf-8 -*-
 """DBaaS Explorer - inventaire des bases de données rangées dans HashiCorp Vault, connexion et requêtes.
 
-Version Flask : l'outil est un petit serveur web local (127.0.0.1 seulement) ; l'interface s'ouvre dans le
-navigateur. Tout le code Python est dans ce fichier ; la feuille de style est dbaasexplorer.css, à côté.
+Version Flask : l'outil est un serveur web qui écoute sur 127.0.0.1 ; l'interface s'ouvre dans le navigateur.
+Tout le code Python est dans ce fichier ; la feuille de style est dbaasexplorer.css, à côté.
+
+Deux modes, sessions indépendantes dans les deux (une par navigateur : son jeton Vault, son inventaire, ses onglets) :
+  - local (non prod, par défaut) : http://127.0.0.1:8765/, navigateur ouvert au lancement, « Quitter » arrête l'outil,
+    réglages enregistrés dans config.json, session fermée après 8 h sans nouvelles du navigateur ;
+  - serveur partagé (prod), dès qu'une --url-publique est donnée : derrière nginx, multi-utilisateur, « Quitter »
+    absent (« Déconnexion » ne ferme que sa session), réglages valables pour la session seulement (valeurs par
+    défaut, certificat d'entreprise et proxy dans config.json du serveur), session fermée après 30 min sans
+    nouvelles du navigateur (la page envoie un signe de vie par minute) : connexions fermées, transactions
+    annulées, comptes temporaires révoqués. Le journal d'audit inscrit l'adresse IP du poste (X-Real-IP).
 
 Ce que fait l'outil :
   1. Connexion à Vault : adresse + namespace (obligatoire) + jeton (jeton en mémoire uniquement). Les
@@ -14,14 +23,17 @@ Ce que fait l'outil :
      - moteurs KV (v1 et v2) : secrets qui décrivent une base (URL, JDBC, hôte/port, comptes).
   3. Fiche de chaque base : chaîne de connexion (mot de passe masqué), hôtes, comptes visibles. Les mots de
      passe des secrets KV ne sont pas gardés pendant l'analyse : ils sont relus dans Vault à l'usage.
-  4. Connexion aux bases PostgreSQL, MongoDB, Elasticsearch, Oracle et SQL Server avec les comptes
-     lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Certificats d'autorité, à côté du script,
+  4. Connexion aux bases PostgreSQL, MongoDB, Elasticsearch, Oracle, SQL Server et Redis avec les comptes
+     lus dans Vault (aucun mot de passe n'est demandé ni enregistré). Connexion manuelle possible dès la page
+     d'accueil, sans Vault (adresse, compte et mot de passe tapés, rien d'enregistré ; le journal d'audit retient
+     alors le compte de la base et le poste ; « connexionManuelleSansVault »: false dans config.json la retire).
+     Certificats d'autorité, à côté du script,
      jamais servis par le site :
        cert/global.pem                  commun à toutes les bases, déposé à la main (pas modifiable dans la page) ;
        cert/<namespace>/<base>.pem      propre à une base, déposé depuis sa fiche (« Certificat de la base… »),
                                         rechargé automatiquement à chaque connexion ; l'ancien est gardé en .bak.
-  5. Explorateur d'objets (bases, schémas, tables, vues, colonnes, collections, index) et éditeur
-     de requêtes (SQL, commandes façon mongosh, requêtes façon Kibana Dev Tools).
+  5. Explorateur d'objets (bases, schémas, tables, vues, colonnes, collections, index, clés Redis par préfixe) et
+     éditeur de requêtes (SQL, commandes façon mongosh, requêtes façon Kibana Dev Tools, commandes façon redis-cli).
      Lecture seule par défaut ; « Autoriser l'écriture » se coche onglet par onglet, avec confirmation.
      En écriture (SQL), chaque exécution est « tout ou rien » : en cas d'erreur, retour au point d'avant
      l'exécution, la transaction continue ; COMMIT par « Valider (COMMIT) » ou en tapant COMMIT seul.
@@ -30,27 +42,29 @@ Ce que fait l'outil :
      comprise) et son issue, refus de la lecture seule, déverrouillage de l'écriture, COMMIT, ROLLBACK.
      Journal impossible à écrire : ni connexion, ni requête, ni déverrouillage.
 
-Sécurité du serveur web : écoute sur 127.0.0.1 seulement ; adresse d'accès à clé aléatoire (renouvelée à
-chaque lancement), cookie HttpOnly SameSite=Strict, jeton anti-CSRF sur chaque appel, contrôle de l'en-tête
-Host (contre le « DNS rebinding ») et de l'origine, politique CSP stricte (aucun script en ligne).
+Sécurité du serveur web : écoute sur 127.0.0.1 seulement ; cookie de session aléatoire HttpOnly SameSite=Strict ;
+jeton anti-CSRF propre à chaque session sur chaque appel ; contrôle de l'en-tête Host (contre le « DNS rebinding »)
+et de l'origine ; politique CSP stricte (aucun script en ligne). Pas de clé d'accès : une session ne permet rien
+sans jeton Vault valide ou, en connexion manuelle, sans compte de base valide, et ne voit jamais celle d'un autre.
 
 Pilotes et Flask (dans le venv, sans droits administrateur) :
   ~/mac/explorer/venv/bin/pip install flask "psycopg[binary]" pymongo oracledb pymssql
-Elasticsearch passe par http.client (bibliothèque standard), sans pilote.
+Elasticsearch passe par http.client et Redis par un client RESP intégré (bibliothèque standard), sans pilote.
 
-Lancement (le navigateur s'ouvre tout seul sur l'adresse à clé, affichée aussi dans le terminal) :
+Lancement local (le navigateur s'ouvre tout seul sur http://127.0.0.1:8765/) :
   ~/mac/explorer/venv/bin/python ~/mac/explorer/dbaasexplorer.py
   python dbaasexplorer.py --port 8765           port d'écoute (8765 par défaut, 0 = au hasard)
   python dbaasexplorer.py --sans-navigateur     n'ouvre pas le navigateur
   python dbaasexplorer.py --url-publique https://serveur.intra
-                                                adresse par laquelle on passe (proxy nginx devant l'outil) ;
+                                                serveur partagé derrière nginx (adresse par laquelle on passe) ;
                                                 répétable, ou variable d'environnement DBAAS_URL_PUBLIQUE
+  python dbaasexplorer.py --expiration 60       minutes sans nouvelles du navigateur avant de fermer sa session
 Derrière nginx (sur la même machine) : proxy_pass http://127.0.0.1:8765; proxy_set_header Host $http_host;
-proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 3600s; client_max_body_size 20m;
-puis ouvrir l'adresse « Par le proxy : …?cle=… » affichée au lancement.
+proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 3600s;
+client_max_body_size 20m. Arrêt du service (SIGTERM) : toutes les sessions sont fermées proprement.
   python dbaasexplorer.py --version             version
-Relancé alors qu'il tourne déjà sur ce port : l'outil rouvre simplement le navigateur sur l'instance en cours.
-Arrêt : bouton « Quitter » (menu ☰) ou Ctrl+C dans le terminal ; les comptes temporaires sont révoqués.
+Relancé en local alors qu'il tourne déjà sur ce port : l'outil rouvre simplement le navigateur sur l'instance en cours.
+Arrêt : bouton « Quitter » (menu ☰, local seulement), Ctrl+C ou SIGTERM ; les comptes temporaires sont révoqués.
 
 Raccourcis (dans la page) : F5 relance l'analyse de Vault, ⌘F / Ctrl+F cherche dans l'inventaire,
 ⌘Entrée / Ctrl+Entrée exécute la sélection (ou le bloc sous le curseur), avec Maj : exécute tout,
@@ -61,8 +75,8 @@ Python 3.9+, Flask 2.2+, bibliothèque standard et les pilotes ci-dessus.
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.3"           # à augmenter à chaque modification
-VERSION_DATE = "07/12/2026"
+VERSION = "3.1"           # à augmenter à chaque modification
+VERSION_DATE = "08/12/2026"
 
 import base64
 import datetime
@@ -77,6 +91,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import shutil
 import socket
 import ssl
@@ -133,8 +148,10 @@ def ligne_de_commande_sans_flask():
     if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
         print("%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n"
               "  --sans-navigateur   n'ouvre pas le navigateur\n"
-              "  --url-publique URL  adresse par laquelle on passe (proxy nginx), ex. https://serveur.intra ;\n"
-              "                      répétable, ou variable d'environnement DBAAS_URL_PUBLIQUE\n"
+              "  --url-publique URL  serveur partagé derrière nginx : adresse par laquelle on passe,\n"
+              "                      ex. https://serveur.intra ; répétable, ou variable DBAAS_URL_PUBLIQUE\n"
+              "  --expiration MIN    minutes sans nouvelles du navigateur avant de fermer sa session\n"
+              "                      (30 en serveur partagé, 480 en local)\n"
               "  --version           version" % (APP_NAME, VERSION))
         return 0
     return None
@@ -146,7 +163,8 @@ def ligne_de_commande_sans_flask():
 # ======================================================================
 # Les pilotes sont importés AVANT la pose du verrou : un module déjà chargé ne déclenche plus
 # l'événement « import ». Aucune bibliothèque C ne peut plus être chargée ensuite (ctypes), ce que les
-# pilotes ne font pas en se connectant (vérifié). Les connexions faites en Python (Vault, Elasticsearch, MongoDB, Oracle)
+# pilotes ne font pas en se connectant (vérifié). Les connexions faites en Python (Vault, Elasticsearch, MongoDB, Oracle,
+# Redis)
 # ne vont que vers des hôtes autorisés à l'avance ; libpq (PostgreSQL) et FreeTDS (SQL Server)
 # sont du code C que le verrou ne voit pas : ils ne reçoivent que l'hôte choisi dans l'inventaire (FreeTDS
 # interroge aussi SQL Browser, UDP 1434, de ce même hôte pour une instance nommée donnée sans port).
@@ -238,11 +256,12 @@ def refus_recents():
 # Pilotes des bases de données (importés avant le verrou)
 # ======================================================================
 
-MOTEURS = ("postgres", "mongo", "elastic", "oracle", "mssql")
+MOTEURS = ("postgres", "mongo", "elastic", "oracle", "mssql", "redis")
 NOMS_MOTEURS = {"postgres": "PostgreSQL", "mongo": "MongoDB", "elastic": "Elasticsearch",
-                "oracle": "Oracle", "mssql": "SQL Server", "inconnu": "Inconnu"}
-SIGLES = {"postgres": "PG", "mongo": "MG", "elastic": "ES", "oracle": "OR", "mssql": "MS", "inconnu": "?"}
-PORTS_DEFAUT = {"postgres": 5432, "mongo": 27017, "elastic": 9200, "oracle": 1521, "mssql": 1433}
+                "oracle": "Oracle", "mssql": "SQL Server", "redis": "Redis", "inconnu": "Inconnu"}
+SIGLES = {"postgres": "PG", "mongo": "MG", "elastic": "ES", "oracle": "OR", "mssql": "MS", "redis": "RD",
+          "inconnu": "?"}
+PORTS_DEFAUT = {"postgres": 5432, "mongo": 27017, "elastic": 9200, "oracle": 1521, "mssql": 1433, "redis": 6379}
 PAQUETS_PIP = {"postgres": "\"psycopg[binary]\"", "mongo": "pymongo", "oracle": "oracledb", "mssql": "pymssql"}
 COMMANDE_PIP = ("~/mac/explorer/venv/bin/pip install %s"
                 % " ".join(PAQUETS_PIP[m] for m in ("postgres", "mongo", "oracle", "mssql")))
@@ -282,6 +301,8 @@ def charger_pilotes():
     essai("mssql", (("pymssql", ("pymssql._mssql", "pymssql.exceptions")),))
     PILOTES["elastic"] = {"module": True, "nom": "http.client (intégré)", "version": sys.version.split()[0],
                           "erreur": ""}
+    PILOTES["redis"] = {"module": True, "nom": "client RESP (intégré)", "version": sys.version.split()[0],
+                        "erreur": ""}
 
 
 def pilote(moteur):
@@ -411,7 +432,7 @@ class Config:
               "limiteLignes": 1000, "lireKv": True, "maxSecretsKv": 300, "filtreKv": "",
               "verifierTlsBases": True, "revoquerBaux": True, "masquerIndexSysteme": True,
               "retourLigne": False, "separateur": "", "certificatsBases": {},
-              "nomsTlsBases": {}, "certificatBases": ""}
+              "nomsTlsBases": {}, "certificatBases": "", "connexionManuelleSansVault": True}
 
     def __init__(self):
         self.dossier = dossier_config()
@@ -1000,7 +1021,8 @@ _SCHEMAS = {"postgres": "postgres", "postgresql": "postgres", "pgsql": "postgres
             "sqlserver": "mssql", "mssql": "mssql", "mssql+pymssql": "mssql",
             "oracle": "oracle", "oracle+oracledb": "oracle", "oracle+cx_oracle": "oracle",
             "elasticsearch": "elastic", "opensearch": "elastic", "es": "elastic",
-            "postgresql+psycopg": "postgres", "postgresql+psycopg2": "postgres"}
+            "postgresql+psycopg": "postgres", "postgresql+psycopg2": "postgres",
+            "redis": "redis", "rediss": "redis", "valkey": "redis", "valkeys": "redis"}
 
 _RE_SCHEMA = re.compile(r"^\s*(?:jdbc:)?([a-z][a-z0-9+_]*)(?::thin)?(?::@|://|:)", re.I)
 _RE_GABARIT = re.compile(r"\{\{\s*[^}]*\}\}")
@@ -1024,6 +1046,8 @@ def devine_moteur(texte):
         return "oracle"
     if re.search(r" (mssql|sqlserver|sql server|sqlsrv|tsql)", t):
         return "mssql"
+    if re.search(r" (redis|rediss|valkey|keydb)", t):
+        return "redis"
     return ""
 
 
@@ -1031,7 +1055,8 @@ def moteur_du_plugin(plugin):
     p = (plugin or "").lower()
     if "mongodbatlas" in p:
         return "inconnu", "MongoDB Atlas (non pris en charge)"
-    for cle, moteur in (("postgres", "postgres"), ("redshift", "postgres"), ("mongo", "mongo"),
+    for cle, moteur in (("redis", "redis"), ("valkey", "redis"), ("postgres", "postgres"), ("redshift", "postgres"),
+                        ("mongo", "mongo"),
                         ("elastic", "elastic"), ("opensearch", "elastic"), ("oracle", "oracle"),
                         ("mssql", "mssql"), ("sqlserver", "mssql")):
         if cle in p:
@@ -1395,6 +1420,16 @@ def _analyser_chaine(texte, indice=""):
             o["protocol"] = "tcps"
     elif moteur == "mssql":
         res["base"] = chemin or res["options"].get("database") or res["options"].get("databasename") or ""
+    elif moteur == "redis":
+        # redis://[utilisateur:mot de passe@]hote:6379/2 ; rediss:// (TLS) ; ?db=2
+        o = res["options"]
+        numero = chemin or o.pop("db", "") or ""
+        res["base"] = numero if numero.isdigit() else ""
+        if schema in ("rediss", "valkeys") or _vrai(o.get("ssl")) or _vrai(o.get("tls")):
+            o["tls"] = "true"
+        o.pop("ssl", None)
+        if res["mdp"] and not res["utilisateur"]:
+            res["utilisateur"] = "default"          # « redis://:motdepasse@hote » : compte par défaut de Redis
     else:
         res["base"] = chemin
     if schema == "mongodb+srv":
@@ -2090,12 +2125,20 @@ def bases_depuis_secret(ns, montage, chemin, data, v2=False):
                     sch = ("http" if str(plat_bas.get("scheme") or plat_bas.get("protocol") or "").lower() == "http"
                            else "https")
                     a["url_es"] = "%s://%s:%d" % (sch, hote, p)
+                if moteur == "redis" and not str(a["base"]).isdigit():
+                    a["base"] = ""
                 if tls:
                     a["options"]["tls"] = "true"
                 analyses.append(a)
     if not analyses:
         return []
     comptes = comptes_du_secret(plat, ns, chemin)
+    if not comptes and any(a["moteur"] == "redis" for a in analyses):
+        champs = [k for k, v in plat.items() if _RE_MDP.match(k.split(".")[-1]) and v is not None
+                  and not isinstance(v, (dict, list)) and not ressemble_connexion(v)]
+        if len(champs) == 1:                        # Redis protégé par un mot de passe seul : compte « default »
+            comptes = [Compte("default", "default", "kv", ns, chemin, "champ « %s » (compte par défaut de Redis)"
+                              % champs[0], cle_mdp=champs[0])]
     feuille = chemin.rstrip("/").split("/")[-1]
     bases, vues = [], set()
     for a in analyses:
@@ -2138,6 +2181,8 @@ def base_depuis_config(ns, montage, nom, cfg):
         b.options, b.descripteur, b.url_es, b.srv = a["options"], a["descripteur"], a["url_es"], a["srv"]
     elif moteur == "elastic" and url:
         b.url_es = url
+    elif moteur == "redis":
+        base_redis_depuis(details, b)
     if b.moteur == "elastic" and not b.url_es and url:
         b.url_es = url
     if b.moteur == "elastic" and b.url_es and not b.hotes:
@@ -2379,6 +2424,11 @@ def chaine_connexion(base, utilisateur="", mdp=None, jdbc=False):
         if jdbc:
             return "jdbc:sqlserver://%s;databaseName=%s;encrypt=true" % (h.replace(",", ";"), base.base or "master")
         return "sqlserver://%s%s" % (auth, h) + ("?database=%s" % _q(base.base) if base.base else "")
+    if base.moteur == "redis":
+        if jdbc:
+            return ""
+        schema = "rediss" if _vrai(base.options.get("tls")) else "redis"
+        return "%s://%s%s/%s" % (schema, auth, hotes, base.base or "0")
     return hotes
 
 
@@ -3244,6 +3294,7 @@ class Connecteur:
         ligne.update({"vault": self.audit.get("vault", ""), "vault_display_name": ident.get("display_name", ""),
                       "vault_entity_id": ident.get("entity_id", ""), "vault_auth": ident.get("auth", ""),
                       "compte_vault": self.audit.get("compte", ""), "origine_compte": self.audit.get("origine", ""),
+                      "poste": self.audit.get("poste", ""),
                       "base": self.base.nom, "moteur": self.base.moteur,
                       "hote": self.base.hote_principal() or urllib.parse.urlsplit(self.base.url_es or "").netloc,
                       "base_courante": self.base_courante, "session": self.session_audit})
@@ -3259,7 +3310,8 @@ class Connecteur:
         if oui == self.ecriture:
             return
         if oui:
-            self.identite_audit = identite_vault(vault)
+            if vault is not None or self.base.source != "manuel" or not self.identite_audit:
+                self.identite_audit = identite_vault(vault)     # connexion manuelle sans Vault : identité de la connexion
             self.journal("ecriture_autorisee")
             try:
                 self.definir_ecriture(True)
@@ -3466,6 +3518,16 @@ def aide_connexion(base, texte):
         if mssql_chiffre(base.options) and re.search(r"20002|20017|connection failed", t, re.I):
             lignes.append("Le chiffrement est exigé (encrypt) : le serveur ne le propose peut-être pas, ou "
                           "n'accepte pas la version de TLS de pymssql.")
+    elif base.moteur == "redis":
+        tls = _vrai(base.options.get("tls"))
+        if tls and re.search(r"handshake|timed out|WRONG_VERSION|wrong version|record layer|EOF occurred", t, re.I):
+            lignes.append("Le serveur ne répond pas en TLS : ce Redis n'est peut-être pas chiffré (connexion manuelle : "
+                          "décochez TLS ; Vault : « tls » de la configuration).")
+        elif not tls and re.search(r"connexion Redis coupée|reset|Connection aborted|closed", t, re.I):
+            lignes.append("Le serveur a coupé la connexion : ce port attend peut-être TLS (connexion manuelle : cochez TLS).")
+        if "WRONGPASS" in t or "NOAUTH" in t:
+            lignes.append("Mot de passe ou compte refusé. Redis sans ACL (version 5 ou compte « default ») : laissez "
+                          "l'utilisateur vide.")
     return ("\n\n" + "\n".join(lignes)) if lignes else ""
 
 
@@ -4503,9 +4565,1130 @@ class ConnecteurElastic(ConnecteurEsBase):
         return rep
 
 
+# ======================================================================
+# Redis : client RESP intégré (module socket, aucun pilote à installer), commandes, lecture seule
+# ======================================================================
+
+DELAI_REDIS = 600                       # secondes sans réponse avant d'abandonner une commande (BLPOP…)
+TAILLE_VALEUR_REDIS_MAX = 16 * 1024 * 1024
+MAX_CLES_ARBRE_REDIS = 5000             # clés parcourues (SCAN) pour un niveau de l'arbre
+SEPARATEUR_REDIS = b":"
+NOM_CLIENT_REDIS = b"dbaas-explorer"
+
+
+class SimpleRedis(str):
+    """Réponse « +OK », « +PONG »… (chaîne simple)."""
+
+
+class ErreurReponseRedis(str):
+    """Réponse d'erreur « -ERR … », « -WRONGTYPE … », « -MOVED … » (renvoyée, pas levée)."""
+
+
+class OctetsTronques(bytes):
+    """Valeur plus grosse que TAILLE_VALEUR_REDIS_MAX : début seulement (le reste est lu puis jeté)."""
+    taille = 0
+
+
+class ClientRedis:
+    """Une connexion RESP2 à un nœud Redis. Les erreurs du serveur sont renvoyées (ErreurReponseRedis) ;
+    une erreur de connexion lève une exception, et la connexion ne doit plus servir."""
+
+    def __init__(self, hote, port, contexte=None, delai=15):
+        self.hote, self.port = hote, port
+        sock = socket.create_connection((hote, port), timeout=delai)
+        try:
+            if contexte is not None:
+                sock = contexte.wrap_socket(sock, server_hostname=hote.strip("[]"))
+            sock.settimeout(DELAI_REDIS)
+            self.lecteur = sock.makefile("rb")
+        except Exception:
+            sock.close()
+            raise
+        self.sock = sock
+
+    def couper(self):
+        """Interruption depuis un autre fil : la lecture en cours échoue."""
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+
+    def fermer(self):
+        for f in (self.lecteur.close, self.sock.close):
+            try:
+                f()
+            except Exception:
+                pass
+
+    def envoyer(self, *commandes):
+        morceaux = []
+        for args in commandes:
+            morceaux.append(b"*%d\r\n" % len(args))
+            for a in args:
+                a = a if isinstance(a, bytes) else str(a).encode("utf-8")
+                morceaux.append(b"$%d\r\n%s\r\n" % (len(a), a))
+        self.sock.sendall(b"".join(morceaux))
+
+    def _ligne(self):
+        ligne = self.lecteur.readline(1024 * 1024)
+        if not ligne.endswith(b"\r\n"):
+            raise ConnectionError("connexion Redis coupée")
+        return ligne[:1], ligne[1:-2]
+
+    def _octets(self, n):
+        if n <= TAILLE_VALEUR_REDIS_MAX:
+            data = self.lecteur.read(n + 2)
+            if len(data) != n + 2:
+                raise ConnectionError("connexion Redis coupée")
+            return data[:-2]
+        debut = self.lecteur.read(TAILLE_VALEUR_REDIS_MAX)
+        reste = n + 2 - len(debut)
+        while reste > 0:
+            bloc = self.lecteur.read(min(reste, 1024 * 1024))
+            if not bloc:
+                raise ConnectionError("connexion Redis coupée")
+            reste -= len(bloc)
+        v = OctetsTronques(debut)
+        v.taille = n
+        return v
+
+    def lire(self):
+        t, reste = self._ligne()
+        if t == b"+":
+            return SimpleRedis(reste.decode("utf-8", "replace"))
+        if t == b"-":
+            return ErreurReponseRedis(reste.decode("utf-8", "replace"))
+        if t in (b":", b"("):
+            return int(reste)
+        if t in (b"$", b"=", b"!"):
+            n = int(reste)
+            if n < 0:
+                return None
+            data = self._octets(n)
+            if t == b"=":
+                return bytes(data[4:])                       # « txt: » ou « mkd: »
+            if t == b"!":
+                return ErreurReponseRedis(data.decode("utf-8", "replace"))
+            return data
+        if t in (b"*", b"~", b">"):
+            n = int(reste)
+            return None if n < 0 else [self.lire() for _ in range(n)]
+        if t == b"%":
+            n = int(reste)
+            plat = []
+            for _ in range(n):
+                plat += [self.lire(), self.lire()]
+            return plat
+        if t == b"|":                                         # attributs (RESP3) : ignorés
+            for _ in range(int(reste) * 2):
+                self.lire()
+            return self.lire()
+        if t == b"_":
+            return None
+        if t == b",":
+            return float(reste)
+        if t == b"#":
+            return reste == b"t"
+        raise ConnectionError("réponse Redis illisible : %r" % (t + reste)[:40])
+
+
+_ECHAPPEMENTS_REDIS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "a": "\a", "\\": "\\", '"': '"'}
+_HEXA = "0123456789abcdefABCDEF"
+
+
+def decouper_ligne_redis(ligne):
+    """Arguments d'une commande Redis tapée comme dans redis-cli : séparés par des espaces ; "…" avec \\n \\t
+    \\" \\\\ \\xHH ; '…' avec \\' seulement. Renvoie des octets."""
+    args, i, n = [], 0, len(ligne)
+    while True:
+        while i < n and ligne[i].isspace():
+            i += 1
+        if i >= n:
+            return args
+        arg, entre = bytearray(), ""
+        while True:
+            if i >= n:
+                if entre:
+                    raise ErreurOutil("Guillemet non fermé : %s" % ligne.strip()[:200])
+                break
+            c = ligne[i]
+            if entre:
+                if entre == '"' and c == "\\" and i + 1 < n:
+                    s, hexa = ligne[i + 1], ligne[i + 2:i + 4]
+                    if s == "x" and len(hexa) == 2 and all(h in _HEXA for h in hexa):
+                        arg.append(int(hexa, 16))
+                        i += 4
+                    else:
+                        arg += _ECHAPPEMENTS_REDIS.get(s, s).encode("utf-8")
+                        i += 2
+                    continue
+                if entre == "'" and c == "\\" and ligne[i + 1:i + 2] == "'":
+                    arg += b"'"
+                    i += 2
+                    continue
+                if c == entre:
+                    i += 1
+                    if i < n and not ligne[i].isspace():
+                        raise ErreurOutil("Après un guillemet fermant, il faut un espace : %s" % ligne.strip()[:200])
+                    break
+                arg += c.encode("utf-8")
+                i += 1
+            else:
+                if c.isspace():
+                    break
+                if c in "\"'":
+                    entre = c
+                else:
+                    arg += c.encode("utf-8")
+                i += 1
+        args.append(bytes(arg))
+
+
+def analyser_commandes_redis(texte):
+    """Une commande par ligne ; lignes vides et commentaires (# ou //) ignorés."""
+    commandes = []
+    for ligne in str(texte or "").split("\n"):
+        t = ligne.strip()
+        if not t or t.startswith("#") or t.startswith("//"):
+            continue
+        args = decouper_ligne_redis(t)
+        if args:
+            commandes.append(args)
+    if len(commandes) > 500:
+        raise ErreurOutil("Plus de 500 commandes à la fois : exécutez-les en plusieurs fois.")
+    return commandes
+
+
+def texte_arg(a):
+    return a.decode("utf-8", "replace") if isinstance(a, (bytes, bytearray)) else str(a)
+
+
+_REDIS_CONTENEURS = {"CONFIG", "CLIENT", "OBJECT", "MEMORY", "XINFO", "ACL", "CLUSTER", "COMMAND", "SLOWLOG",
+                     "LATENCY", "SCRIPT", "FUNCTION", "MODULE", "PUBSUB", "XGROUP", "DEBUG"}
+
+
+def nom_commande_redis(args):
+    nom = texte_arg(args[0]).upper() if args else ""
+    if nom in _REDIS_CONTENEURS and len(args) > 1:
+        return nom, texte_arg(args[1]).upper()
+    return nom, ""
+
+
+def type_commande_redis(args):
+    nom, sous = nom_commande_redis(args)
+    return ("%s %s" % (nom, sous)).strip()[:60]
+
+
+_REDIS_LECTURE = set("""
+GET MGET GETRANGE SUBSTR STRLEN LCS GETBIT BITCOUNT BITPOS BITFIELD_RO
+EXISTS TYPE TTL PTTL EXPIRETIME PEXPIRETIME SCAN KEYS RANDOMKEY DBSIZE DUMP SORT_RO
+HGET HMGET HGETALL HKEYS HVALS HLEN HEXISTS HSTRLEN HSCAN HRANDFIELD HTTL HPTTL HEXPIRETIME HPEXPIRETIME
+LRANGE LLEN LINDEX LPOS
+SMEMBERS SCARD SISMEMBER SMISMEMBER SRANDMEMBER SSCAN SINTER SUNION SDIFF SINTERCARD
+ZRANGE ZRANGEBYSCORE ZREVRANGE ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZSCORE ZMSCORE ZCARD ZCOUNT
+ZLEXCOUNT ZRANK ZREVRANK ZSCAN ZRANDMEMBER ZINTER ZUNION ZDIFF ZINTERCARD
+XRANGE XREVRANGE XLEN XPENDING XREAD
+PFCOUNT GEOPOS GEODIST GEOHASH GEOSEARCH GEORADIUS_RO GEORADIUSBYMEMBER_RO
+EVAL_RO EVALSHA_RO FCALL_RO
+INFO PING ECHO TIME LASTSAVE ROLE SELECT MULTI EXEC DISCARD
+JSON.GET JSON.MGET JSON.TYPE JSON.STRLEN JSON.ARRLEN JSON.ARRINDEX JSON.OBJKEYS JSON.OBJLEN JSON.RESP JSON.DEBUG
+FT._LIST FT.INFO FT.SEARCH FT.AGGREGATE FT.EXPLAIN FT.TAGVALS FT.SYNDUMP FT.DICTDUMP
+TS.GET TS.MGET TS.RANGE TS.REVRANGE TS.MRANGE TS.MREVRANGE TS.INFO TS.QUERYINDEX
+BF.EXISTS BF.MEXISTS BF.INFO BF.CARD CF.EXISTS CF.MEXISTS CF.COUNT CF.INFO
+""".split())
+
+_REDIS_LECTURE_SOUS = {
+    "CONFIG": {"GET", "HELP"},
+    "CLIENT": {"LIST", "INFO", "GETNAME", "ID", "TRACKINGINFO", "GETREDIR", "HELP"},
+    "OBJECT": {"ENCODING", "FREQ", "IDLETIME", "REFCOUNT", "HELP"},
+    "MEMORY": {"USAGE", "STATS", "DOCTOR", "MALLOC-STATS", "HELP"},
+    "XINFO": {"STREAM", "GROUPS", "CONSUMERS", "HELP"},
+    "ACL": {"WHOAMI", "CAT", "USERS", "HELP"},
+    "CLUSTER": {"INFO", "NODES", "SLOTS", "SHARDS", "KEYSLOT", "COUNTKEYSINSLOT", "GETKEYSINSLOT", "MYID",
+                "MYSHARDID", "LINKS", "REPLICAS", "SLAVES", "HELP"},
+    "COMMAND": {"COUNT", "INFO", "DOCS", "LIST", "GETKEYS", "GETKEYSANDFLAGS", "HELP"},
+    "SLOWLOG": {"GET", "LEN", "HELP"},
+    "LATENCY": {"LATEST", "HISTORY", "DOCTOR", "GRAPH", "HISTOGRAM", "HELP"},
+    "SCRIPT": {"EXISTS", "HELP"},
+    "FUNCTION": {"LIST", "STATS", "DUMP", "HELP"},
+    "MODULE": {"LIST", "HELP"},
+    "PUBSUB": {"CHANNELS", "NUMSUB", "NUMPAT", "SHARDCHANNELS", "SHARDNUMSUB", "HELP"},
+}
+
+_REDIS_INTERDITES = {
+    "SUBSCRIBE": "la connexion resterait à écouter le canal (utilisez redis-cli)",
+    "PSUBSCRIBE": "la connexion resterait à écouter le canal (utilisez redis-cli)",
+    "SSUBSCRIBE": "la connexion resterait à écouter le canal (utilisez redis-cli)",
+    "UNSUBSCRIBE": "pas d'abonnement dans l'outil", "PUNSUBSCRIBE": "pas d'abonnement dans l'outil",
+    "SUNSUBSCRIBE": "pas d'abonnement dans l'outil",
+    "MONITOR": "la connexion resterait à recopier tout le trafic du serveur (utilisez redis-cli)",
+    "SYNC": "commande de réplication", "PSYNC": "commande de réplication", "REPLCONF": "commande de réplication",
+    "AUTH": "l'identité est celle du compte choisi à la connexion (journal d'audit)",
+    "HELLO": "l'outil parle le protocole RESP2, avec le compte choisi à la connexion",
+    "RESET": "l'outil gère l'état de la connexion (base courante, compte)",
+    "QUIT": "fermez l'onglet",
+    "WATCH": "une surveillance de clé ne peut pas durer d'une exécution à l'autre : MULTI … EXEC dans la même "
+             "exécution suffit",
+    "UNWATCH": "pas de WATCH dans l'outil",
+}
+_REDIS_INTERDITES_SOUS = {("CLIENT", "REPLY"): "la connexion ne répondrait plus",
+                          ("CLIENT", "TRACKING"): "messages poussés que l'outil n'attend pas",
+                          ("CLIENT", "CACHING"): "messages poussés que l'outil n'attend pas"}
+
+_REDIS_DANGER = {"FLUSHDB", "FLUSHALL", "SWAPDB", "SHUTDOWN", "DEBUG", "REPLICAOF", "SLAVEOF", "FAILOVER",
+                 "CONFIG SET", "CONFIG RESETSTAT", "CONFIG REWRITE", "SCRIPT FLUSH", "FUNCTION FLUSH",
+                 "FUNCTION DELETE", "CLUSTER RESET", "CLUSTER FAILOVER", "CLUSTER FORGET", "CLIENT KILL",
+                 "ACL SETUSER", "ACL DELUSER", "ACL LOAD", "MODULE LOAD", "MODULE UNLOAD", "MODULE LOADEX"}
+
+# Commandes dont le résultat entier dit combien d'éléments ont été touchés (journal : lignes_concernees)
+_REDIS_COMPTE_TOUCHES = {"DEL", "UNLINK", "HDEL", "SREM", "ZREM", "LREM", "SADD", "ZADD", "HSET", "XDEL", "XTRIM",
+                         "ZREMRANGEBYSCORE", "ZREMRANGEBYRANK", "ZREMRANGEBYLEX", "MSETNX", "PERSIST", "EXPIRE",
+                         "PEXPIRE", "EXPIREAT", "PEXPIREAT", "SMOVE", "COPY", "RENAMENX", "JSON.DEL", "JSON.FORGET"}
+
+_REDIS_SANS_CLE = set("""
+INFO PING ECHO TIME DBSIZE LASTSAVE ROLE SELECT SCAN KEYS RANDOMKEY FLUSHDB FLUSHALL SWAPDB SAVE BGSAVE BGREWRITEAOF
+SHUTDOWN CONFIG CLIENT ACL CLUSTER COMMAND SLOWLOG LATENCY SCRIPT FUNCTION MODULE PUBSUB PUBLISH SPUBLISH WAIT
+WAITAOF DEBUG REPLICAOF SLAVEOF FAILOVER MULTI EXEC DISCARD READONLY READWRITE ASKING LOLWUT MEMORY
+""".split())
+_REDIS_TOUTES_CLES = {"MGET", "DEL", "UNLINK", "EXISTS", "TOUCH", "SINTER", "SUNION", "SDIFF", "PFCOUNT",
+                      "SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE", "RENAME", "RENAMENX", "COPY", "SMOVE", "LMOVE",
+                      "RPOPLPUSH", "JSON.MGET"}
+
+
+def cle_principale_redis(args):
+    """Première clé de la commande (routage dans un cluster), ou None."""
+    nom, sous = nom_commande_redis(args)
+    if nom in ("OBJECT", "XINFO") or (nom, sous) == ("MEMORY", "USAGE"):
+        return args[2] if len(args) > 2 else None
+    if nom in _REDIS_SANS_CLE or nom.startswith("FT.") or nom in ("TS.MGET", "TS.MRANGE", "TS.MREVRANGE",
+                                                                   "TS.QUERYINDEX"):
+        return None
+    if nom in ("EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO"):
+        if len(args) > 3 and args[2].isdigit() and int(args[2]) > 0:
+            return args[3]
+        return None
+    if nom in ("XREAD", "XREADGROUP"):
+        for k, a in enumerate(args):
+            if a.upper() == b"STREAMS" and k + 1 < len(args):
+                return args[k + 1]
+        return None
+    return args[1] if len(args) > 1 else None
+
+
+def famille_cle_redis(cle):
+    """Ce que le journal d'audit retient d'une clé : sa famille (« session:* »), jamais la clé entière, qui
+    peut contenir un identifiant de personne ou un jeton de session."""
+    i = cle.find(SEPARATEUR_REDIS)
+    if i <= 0:
+        return "*"
+    return texte_arg(cle[:i])[:80] + ":*"
+
+
+def cles_redis(args):
+    """Familles de clés touchées par une commande (journal d'audit)."""
+    nom, _sous = nom_commande_redis(args)
+    if nom == "MSET" or nom == "MSETNX":
+        cles = args[1::2]
+    elif nom in _REDIS_TOUTES_CLES:
+        cles = args[1:-1] if nom == "JSON.MGET" else args[1:]
+    else:
+        c = cle_principale_redis(args)
+        cles = [c] if c is not None else []
+    return sorted({famille_cle_redis(c) for c in cles[:200]})
+
+
+def verifier_redis_permise(commandes):
+    """Commandes que l'outil refuse toujours (elles casseraient la connexion ou son identité)."""
+    ouvert = False
+    for args in commandes:
+        nom, sous = nom_commande_redis(args)
+        raison = _REDIS_INTERDITES.get(nom) or _REDIS_INTERDITES_SOUS.get((nom, sous))
+        if raison:
+            raise ErreurOutil("%s n'est pas possible dans l'outil : %s." % (type_commande_redis(args), raison))
+        if nom == "MULTI":
+            ouvert = True
+        elif nom in ("EXEC", "DISCARD"):
+            ouvert = False
+    if ouvert:
+        raise ErreurOutil("MULTI sans EXEC (ni DISCARD) dans la même exécution : la connexion resterait en "
+                          "transaction. Sélectionnez tout le bloc MULTI … EXEC.")
+
+
+def verifier_redis_lecture(commandes):
+    for args in commandes:
+        nom, sous = nom_commande_redis(args)
+        if nom in _REDIS_LECTURE or sous in _REDIS_LECTURE_SOUS.get(nom, ()):
+            continue
+        raise RefusLectureSeule("Lecture seule : %s refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous "
+                                "devez vraiment modifier la base." % type_commande_redis(args))
+
+
+def slot_redis(cle):
+    """Slot d'une clé dans un Redis Cluster (CRC16 XMODEM modulo 16384, étiquettes {…} comprises)."""
+    debut = cle.find(b"{")
+    if debut >= 0:
+        fin = cle.find(b"}", debut + 1)
+        if fin > debut + 1:
+            cle = cle[debut + 1:fin]
+    crc = 0
+    for octet in cle:
+        crc ^= octet << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc % 16384
+
+
+def echapper_motif_redis(octets):
+    """Préfixe littéral dans un motif MATCH (* ? [ ] \\ échappés)."""
+    sortie = bytearray()
+    for o in octets:
+        if o in b"*?[]\\":
+            sortie.append(0x5C)
+        sortie.append(o)
+    return bytes(sortie)
+
+
+def citer_redis(octets):
+    """Argument écrit pour redis-cli : tel quel s'il est simple, sinon entre guillemets avec échappements."""
+    if isinstance(octets, str):
+        octets = octets.encode("utf-8")
+    try:
+        t = octets.decode("utf-8")
+        if t and re.match(r"^[^\s\"'\\]+$", t) and t.isprintable():
+            return t
+    except UnicodeDecodeError:
+        t = None
+    sortie = []
+    if t is not None:
+        for c in t:
+            if c in '"\\':
+                sortie.append("\\" + c)
+            elif c == "\n":
+                sortie.append("\\n")
+            elif c == "\r":
+                sortie.append("\\r")
+            elif c == "\t":
+                sortie.append("\\t")
+            elif not c.isprintable():
+                sortie.append("".join("\\x%02x" % o for o in c.encode("utf-8")))
+            else:
+                sortie.append(c)
+    else:
+        for o in octets:
+            if 32 <= o < 127 and o not in (0x22, 0x5C):
+                sortie.append(chr(o))
+            else:
+                sortie.append("\\x%02x" % o)
+    return '"%s"' % "".join(sortie)
+
+
+def texte_redis(v):
+    """Octets d'une réponse -> texte (UTF-8), sinon façon redis-cli : \\xHH."""
+    if isinstance(v, (bytes, bytearray)):
+        b = bytes(v)
+        try:
+            t = b.decode("utf-8")
+        except UnicodeDecodeError:
+            t = "".join(chr(o) if 32 <= o < 127 and o != 0x5C else "\\x%02x" % o for o in b)
+        if isinstance(v, OctetsTronques):
+            t += "… (tronqué : %d octets en tout)" % v.taille
+        return t
+    return v
+
+
+def cle_vers_chemin(cle):
+    """Clé (octets) -> texte réversible pour l'arbre de la page."""
+    try:
+        return "t:" + cle.decode("utf-8")
+    except UnicodeDecodeError:
+        return "x:" + cle.hex()
+
+
+def chemin_vers_cle(t):
+    t = str(t or "")
+    if t.startswith("x:"):
+        try:
+            return bytes.fromhex(t[2:])
+        except ValueError:
+            raise ErreurOutil("Clé illisible.")
+    return t[2:].encode("utf-8") if t.startswith("t:") else t.encode("utf-8")
+
+
+def vers_json_redis(v):
+    if isinstance(v, (bytes, bytearray)):
+        return texte_redis(v)
+    if isinstance(v, list):
+        return [vers_json_redis(x) for x in v]
+    if isinstance(v, ErreurReponseRedis):
+        return "(error) " + v
+    if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+        return str(v)
+    return v
+
+
+def cellule_redis(v):
+    if isinstance(v, ErreurReponseRedis):
+        return "(error) " + v
+    if isinstance(v, (bytes, bytearray)):
+        return texte_redis(v)
+    if isinstance(v, list):
+        return json.dumps(vers_json_redis(v), ensure_ascii=False)
+    return v
+
+
+def analyser_info_redis(texte):
+    """Réponse de INFO -> [(section, clé, valeur)]."""
+    lignes, section = [], ""
+    for ligne in texte_redis(texte or b"").splitlines():
+        ligne = ligne.strip()
+        if ligne.startswith("#"):
+            section = ligne.lstrip("# ").strip()
+        elif ":" in ligne:
+            k, v = ligne.split(":", 1)
+            lignes.append((section, k, v))
+    return lignes
+
+
+_PARAMETRES_SECRETS_REDIS = {"requirepass", "masterauth", "masteruser", "tls-key-file-pass",
+                             "tls-client-key-file-pass"}
+
+
+def _paires(plat):
+    return [(plat[i], plat[i + 1] if i + 1 < len(plat) else None) for i in range(0, len(plat), 2)]
+
+
+def _tableau_documents(docs, premieres):
+    colonnes = list(premieres)
+    for d in docs[:2000]:
+        for k in d:
+            if k not in colonnes:
+                colonnes.append(k)
+    return colonnes, [[d.get(c) for c in colonnes] for d in docs]
+
+
+def resultat_redis(args, rep, limite, duree=0.0, tronque=False, note=""):
+    """Mise en forme d'une réponse Redis : valeur seule, liste, paires (HGETALL, WITHSCORES…), flux, INFO…"""
+    nom, sous = nom_commande_redis(args)
+    cmd = ("%s %s" % (nom, sous)).strip()
+    maj = [texte_arg(a).upper() for a in args]
+    titre = " ".join(texte_redis(a) for a in args)[:60]
+    colonnes, lignes, message, json_texte = [], [], "", ""
+
+    def fin(r):
+        if note:
+            r.message = ("%s · %s" % (r.message, note)) if r.message else note
+        r.titre = titre
+        return r
+
+    if rep is None:
+        return fin(Resultat(message="(nil)", duree=duree))
+    if isinstance(rep, SimpleRedis):
+        return fin(Resultat(message=str(rep), duree=duree))
+    if isinstance(rep, bool):
+        rep = int(rep)
+    if isinstance(rep, (int, float)):
+        texte = "(integer) %s" % rep if isinstance(rep, int) else str(rep)
+        if nom in _REDIS_LECTURE or sous in _REDIS_LECTURE_SOUS.get(nom, ()):
+            return fin(Resultat(["valeur"], [[rep]], texte, duree=duree))
+        r = Resultat(message=texte, duree=duree)        # écriture : compte rendu, pas une lecture (journal)
+        if isinstance(rep, int) and nom in _REDIS_COMPTE_TOUCHES:
+            r.lignes_concernees = rep
+        return fin(r)
+    if isinstance(rep, (bytes, bytearray)):
+        texte = texte_redis(rep)
+        if nom == "INFO":
+            lignes = [list(x) for x in analyser_info_redis(rep)]
+            return fin(Resultat(["section", "clé", "valeur"], lignes, "%d valeur(s)" % len(lignes), False, "", duree))
+        if cmd in ("CLIENT LIST", "CLIENT INFO"):
+            docs = [dict(m.split("=", 1) for m in l.split() if "=" in m) for l in texte.splitlines() if l.strip()]
+            colonnes, lignes = _tableau_documents(docs, [])
+            return fin(Resultat(colonnes, lignes, "%d client(s)" % len(lignes), False, "", duree))
+        if cmd == "CLUSTER NODES":
+            noms = ["id", "adresse", "rôles", "maître", "ping_envoyé", "pong_reçu", "époque", "lien", "slots"]
+            for l in texte.splitlines():
+                m = l.split()
+                if m:
+                    lignes.append(m[:8] + [" ".join(m[8:])])
+            return fin(Resultat(noms, lignes, "%d nœud(s)" % len(lignes), False, "", duree))
+        if nom in ("MEMORY", "LATENCY", "CLUSTER") and "\n" in texte:
+            lignes = [[l] for l in texte.splitlines()]
+            return fin(Resultat(["ligne"], lignes, "", False, "", duree))
+        t = texte.strip()
+        if t[:1] in "{[":
+            try:
+                json_texte = json.dumps(json.loads(t), indent=2, ensure_ascii=False)
+            except ValueError:
+                json_texte = ""
+        message = "%d octet(s)" % (rep.taille if isinstance(rep, OctetsTronques) else len(rep))
+        return fin(Resultat(["valeur"], [[texte]], message, False, json_texte, duree))
+    if not isinstance(rep, list):
+        return fin(Resultat(["valeur"], [[cellule_redis(rep)]], "", False, "", duree))
+
+    json_texte = json.dumps(vers_json_redis(rep), indent=2, ensure_ascii=False)
+    paires = None
+    if nom in ("SCAN", "SSCAN", "HSCAN", "ZSCAN") and len(rep) == 2 and isinstance(rep[1], list):
+        curseur = texte_redis(rep[0])
+        message = "curseur suivant : %s%s" % (curseur, " (parcours terminé)" if curseur == "0"
+                                              else " (relancez avec ce curseur pour la suite)")
+        rep = rep[1]
+        if nom == "HSCAN":
+            paires = ("champ", "valeur")
+        elif nom == "ZSCAN":
+            paires = ("membre", "score")
+        else:
+            colonnes = ["clé" if nom == "SCAN" else "membre"]
+            lignes = [[cellule_redis(x)] for x in rep]
+    elif nom == "HGETALL" or cmd == "MEMORY STATS" or (nom == "HRANDFIELD" and "WITHVALUES" in maj):
+        paires = ("champ", "valeur")
+    elif cmd == "CONFIG GET":
+        paires = ("paramètre", "valeur")
+    elif "WITHSCORES" in maj or nom in ("ZPOPMIN", "ZPOPMAX"):
+        paires = ("membre", "score")
+    elif cmd == "XINFO STREAM" and "FULL" not in maj:
+        paires = ("champ", "valeur")
+    elif nom in ("KEYS", "SMEMBERS", "SINTER", "SUNION", "SDIFF", "SRANDMEMBER", "HKEYS"):
+        colonnes = ["champ" if nom == "HKEYS" else "clé" if nom == "KEYS" else "membre"]
+        lignes = [[cellule_redis(x)] for x in rep]
+    elif nom in ("MGET", "JSON.MGET", "HMGET", "SMISMEMBER", "ZMSCORE"):
+        noms = {"MGET": args[1:], "JSON.MGET": args[1:-1], "HMGET": args[2:], "SMISMEMBER": args[2:],
+                "ZMSCORE": args[2:]}.get(nom, args[1:])
+        entete = {"HMGET": "champ", "SMISMEMBER": "membre", "ZMSCORE": "membre"}.get(nom, "clé")
+        colonnes = [entete, "valeur"]
+        lignes = [[texte_redis(n), cellule_redis(v)] for n, v in zip(noms, rep)]
+    elif nom in ("XRANGE", "XREVRANGE"):
+        docs = []
+        for e in rep:
+            if isinstance(e, list) and len(e) == 2:
+                d = {"id": texte_redis(e[0])}
+                for k, v in _paires(e[1] or []):
+                    d[texte_redis(k)] = cellule_redis(v)
+                docs.append(d)
+        colonnes, lignes = _tableau_documents(docs, ["id"])
+        message = "%d entrée(s)" % len(lignes)
+    elif nom in ("XREAD", "XREADGROUP"):
+        docs = []
+        for flux in rep:
+            if isinstance(flux, list) and len(flux) == 2:
+                for e in flux[1] or []:
+                    if isinstance(e, list) and len(e) == 2:
+                        d = {"flux": texte_redis(flux[0]), "id": texte_redis(e[0])}
+                        for k, v in _paires(e[1] or []):
+                            d[texte_redis(k)] = cellule_redis(v)
+                        docs.append(d)
+        colonnes, lignes = _tableau_documents(docs, ["flux", "id"])
+        message = "%d entrée(s)" % len(lignes)
+    elif cmd in ("XINFO GROUPS", "XINFO CONSUMERS") and all(isinstance(x, list) for x in rep):
+        docs = [{texte_redis(k): cellule_redis(v) for k, v in _paires(x)} for x in rep]
+        colonnes, lignes = _tableau_documents(docs, [])
+    else:
+        colonnes = ["#", "valeur"]
+        lignes = [[k + 1, cellule_redis(x)] for k, x in enumerate(rep)]
+    if paires:
+        colonnes = list(paires)
+        for k, v in _paires(rep):
+            v = cellule_redis(v)
+            if cmd == "CONFIG GET" and texte_redis(k).lower() in _PARAMETRES_SECRETS_REDIS and v:
+                v = MASQUE
+            lignes.append([cellule_redis(k), v])
+        if cmd == "CONFIG GET":
+            json_texte = ""
+    if len(lignes) > limite:
+        lignes, tronque = lignes[:limite], True
+    message = message or "%d élément(s)" % len(lignes)
+    return fin(Resultat(colonnes, lignes, message, tronque, json_texte, duree))
+
+
+def _entier_redis(a):
+    try:
+        return int(texte_arg(a))
+    except ValueError:
+        return None
+
+
+class ConnecteurRedis(Connecteur):
+    """Redis (et Valkey) : client RESP intégré, cluster compris (routage par slot, MOVED / ASK)."""
+    langage = "redis"
+    dialecte = "redis"
+
+    def __init__(self, base, utilisateur, mdp, reglages, net=None):
+        Connecteur.__init__(self, base, utilisateur, mdp, reglages, net)
+        self.base_courante = base.base if str(base.base or "").isdigit() else "0"
+        self.clients = {}                 # (hôte, port) -> ClientRedis
+        self.principal = None
+        self.cluster = False
+        self.slots = []                   # [(début, fin, (hôte, port))] : maîtres du cluster
+        self.actif = None
+        self.coupe = False
+        self._ctx = None
+
+    # --- connexions ---
+    def ouvrir(self):
+        b = self.base
+        if not b.hotes:
+            raise ErreurOutil("Adresse Redis inconnue pour cette base.")
+        h, p = b.hotes[0]
+        self.principal = (h, int(p or 6379))
+        self.autoriser_hotes()
+        self._ctx = self.contexte_ssl() if _vrai(b.options.get("tls")) else None
+        with self.verrou:
+            client = self._client(self.principal, choisir_base=False)
+            rep = self._appel(client, [b"INFO", b"server"])
+            if isinstance(rep, ErreurReponseRedis):             # INFO refusé par les ACL : HELLO 2 donne l'essentiel
+                rep = self._appel(client, [b"HELLO", b"2"])
+                plat = rep if isinstance(rep, list) else []
+                info = {texte_redis(k): texte_redis(v) for k, v in _paires(plat) if not isinstance(v, list)}
+                info = {"redis_mode": info.get("mode", "standalone"), "redis_version": info.get("version", "?"),
+                        "server_name": info.get("server", "")}
+            else:
+                info = {k: v for _s, k, v in analyser_info_redis(rep)}
+            mode = info.get("redis_mode", "standalone")
+            if mode == "sentinel":
+                raise ErreurOutil("%s:%s est un Sentinel Redis, pas un serveur de données : connectez-vous au maître "
+                                  "(son adresse : SENTINEL GET-MASTER-ADDR-BY-NAME dans redis-cli)." % self.principal)
+            self.cluster = mode == "cluster"
+            nom = "Valkey" if (info.get("server_name") == "valkey" or "valkey_version" in info) else "Redis"
+            self.version = "%s %s%s" % (nom, info.get("valkey_version") or info.get("redis_version") or "?",
+                                        " (cluster)" if self.cluster else "")
+            if self.cluster:
+                self.base_courante = "0"
+                self._lire_slots(client)
+            elif self.base_courante != "0":
+                self._ok(self._appel(client, [b"SELECT", self.base_courante.encode()]))
+
+    def _authentifier(self, client):
+        util, mdp = self.utilisateur or "", self._mdp or ""
+        if mdp or util not in ("", "default"):
+            nomme = util and util != "default"
+            r = self._brut(client, [b"AUTH", util, mdp] if nomme else [b"AUTH", mdp])
+            if isinstance(r, ErreurReponseRedis) and nomme and "wrong number of arguments" in r.lower():
+                r = self._brut(client, [b"AUTH", mdp])            # Redis 5 : mot de passe seul, sans ACL
+            if isinstance(r, ErreurReponseRedis):
+                raise ErreurOutil("Redis refuse les identifiants de %s : %s" % (util or "default", r))
+        self._brut(client, [b"CLIENT", b"SETNAME", NOM_CLIENT_REDIS])   # visible dans CLIENT LIST ; refus sans gravité
+
+    def _brut(self, client, args):
+        client.envoyer(args)
+        return client.lire()
+
+    def _client(self, adresse, choisir_base=True):
+        c = self.clients.get(adresse)
+        if c is None:
+            c = ClientRedis(adresse[0], adresse[1], self._ctx)
+            try:
+                self._authentifier(c)
+                if choisir_base and not self.cluster and self.base_courante != "0":
+                    r = self._brut(c, [b"SELECT", self.base_courante.encode()])
+                    if isinstance(r, ErreurReponseRedis):
+                        self.base_courante = "0"
+            except Exception:
+                c.fermer()
+                raise
+            self.clients[adresse] = c
+        return c
+
+    def _oublier(self, client):
+        for k, v in list(self.clients.items()):
+            if v is client:
+                del self.clients[k]
+        client.fermer()
+
+    def _appel(self, client, args):
+        return self._pipeline(client, [args])[0]
+
+    def _pipeline(self, client, commandes):
+        self.actif = client
+        try:
+            client.envoyer(*commandes)
+            return [client.lire() for _ in commandes]
+        except Exception as e:
+            self._oublier(client)
+            if self.coupe:
+                raise ErreurOutil("Commande interrompue. La connexion est rouverte à la commande suivante.")
+            if isinstance(e, (OSError, ConnectionError, ValueError)):
+                raise ErreurOutil("Connexion Redis perdue (%s) : elle est rouverte à la commande suivante."
+                                  % message_erreur(e))
+            raise
+        finally:
+            self.actif = None
+
+    @staticmethod
+    def _ok(r):
+        if isinstance(r, ErreurReponseRedis):
+            raise ErreurOutil("(error) %s" % r)
+        return r
+
+    def interrompre(self):
+        self.coupe = True
+        c = self.actif
+        if c is None:
+            raise ErreurOutil("Aucune commande en cours.")
+        c.couper()
+
+    def fermer(self):
+        for c in list(self.clients.values()):
+            try:
+                c.envoyer([b"QUIT"])
+            except Exception:
+                pass
+            c.fermer()
+        self.clients = {}
+
+    # --- cluster ---
+    @staticmethod
+    def _autorise(adresse):
+        cle = (_cle_hote(adresse[0]), int(adresse[1]))
+        return cle in _RESEAU["hotes"] or cle in _RESEAU["ips"]
+
+    def _hote_annonce(self, h):
+        h = texte_redis(h) if h is not None else ""
+        return h if h and h != "?" else self.principal[0]
+
+    def _lire_slots(self, client=None):
+        rep = self._appel(client or self._client(self.principal), [b"CLUSTER", b"SLOTS"])
+        if isinstance(rep, ErreurReponseRedis):
+            raise ErreurOutil("Redis Cluster : CLUSTER SLOTS refusé (%s)." % rep)
+        slots, refus = [], []
+        for plage in rep or []:
+            if not isinstance(plage, list) or len(plage) < 3 or not isinstance(plage[2], list):
+                continue
+            adresse = (self._hote_annonce(plage[2][0]), int(plage[2][1]))
+            if not self._autorise(adresse) and adresse not in refus:
+                refus.append(adresse)
+            slots.append((int(plage[0]), int(plage[1]), adresse))
+        if refus:
+            raise RefusReseau(refus, "nœuds annoncés par Redis Cluster")
+        self.slots = sorted(slots)
+
+    def _maitres(self):
+        if not self.cluster:
+            return [self.principal]
+        vus = []
+        for _d, _f, a in self.slots:
+            if a not in vus:
+                vus.append(a)
+        return vus or [self.principal]
+
+    def _adresse_pour(self, args):
+        if not self.cluster:
+            return self.principal
+        cle = cle_principale_redis(args)
+        if cle is None:
+            return self.principal
+        s = slot_redis(cle)
+        for debut, fin, adresse in self.slots:
+            if debut <= s <= fin:
+                return adresse
+        return self.principal
+
+    def _commande(self, args, adresse=None):
+        """Une commande, routée vers le bon nœud du cluster ; suit MOVED et ASK (hôtes autorisés seulement)."""
+        adresse = adresse or self._adresse_pour(args)
+        demander = False
+        r = None
+        for _essai in range(4):
+            client = self._client(adresse)
+            if demander:
+                r = self._pipeline(client, [[b"ASKING"], args])[1]
+            else:
+                r = self._appel(client, args)
+            m = re.match(r"^(MOVED|ASK) \d+ (\S*):(\d+)$", r) if (self.cluster and isinstance(r, ErreurReponseRedis)) else None
+            if not m:
+                return r
+            cible = (self._hote_annonce(m.group(2).encode()), int(m.group(3)))
+            if not self._autorise(cible):
+                raise ErreurOutil("Redis Cluster renvoie vers %s:%s, hôte que l'inventaire ne donne pas. Fermez l'onglet "
+                                  "et reconnectez-vous : l'outil proposera de l'autoriser." % cible)
+            demander = m.group(1) == "ASK"
+            if not demander:
+                try:
+                    self._lire_slots()
+                except ErreurOutil:
+                    pass
+            adresse = cible
+        return r
+
+    # --- base courante (SELECT) ---
+    def _choisir_base(self, db):
+        db = str(db or "0")
+        if self.cluster or db == self.base_courante:
+            return
+        self._ok(self._commande([b"SELECT", db.encode()]))
+        self.base_courante = db
+
+    # --- parcours des clés ---
+    def _scan(self, motif, maximum, type_=None):
+        """Clés de la base courante (tous les maîtres d'un cluster) qui suivent le motif : (clés, complet)."""
+        cles, vues = [], set()
+        for adresse in self._maitres():
+            curseur = b"0"
+            while True:
+                args = [b"SCAN", curseur, b"MATCH", motif, b"COUNT", b"1000"]
+                if type_:
+                    args += [b"TYPE", type_]
+                rep = self._ok(self._commande(args, adresse))
+                curseur = rep[0]
+                for k in rep[1] or []:
+                    if k not in vues:
+                        vues.add(k)
+                        cles.append(k)
+                if len(cles) > maximum:
+                    return cles[:maximum], False
+                if curseur == b"0":
+                    break
+        return cles, True
+
+    def _parcourir(self, nom, cle, maximum):
+        """SMEMBERS / HGETALL lus par SSCAN / HSCAN : le serveur n'est pas bloqué sur une grosse clé."""
+        sous = b"HSCAN" if nom == "HGETALL" else b"SSCAN"
+        curseur, plat, vus = b"0", [], set()
+        tronque = False
+        while True:
+            rep = self._commande([sous, cle, curseur, b"COUNT", b"1000"])
+            if isinstance(rep, ErreurReponseRedis):
+                return rep, False
+            curseur = rep[0]
+            elements = rep[1] or []
+            pas = 2 if sous == b"HSCAN" else 1
+            for i in range(0, len(elements), pas):
+                if elements[i] in vus:
+                    continue
+                vus.add(elements[i])
+                plat += elements[i:i + pas]
+            if len(vus) > maximum:
+                plat, tronque = plat[:maximum * pas], True
+                break
+            if curseur == b"0":
+                break
+        return plat, tronque
+
+    def _types(self, cles):
+        """TYPE de chaque clé, en lots (pipeline), nœud par nœud dans un cluster."""
+        types = {}
+        groupes = {}
+        for k in cles:
+            groupes.setdefault(self._adresse_pour([b"TYPE", k]), []).append(k)
+        for adresse, liste in groupes.items():
+            client = self._client(adresse)
+            for i in range(0, len(liste), 500):
+                lot = liste[i:i + 500]
+                for k, t in zip(lot, self._pipeline(client, [[b"TYPE", k] for k in lot])):
+                    types[k] = texte_redis(t) if not isinstance(t, ErreurReponseRedis) else "?"
+        return types
+
+    def racines(self):
+        with self.verrou:
+            if self.cluster:
+                total = 0
+                for a in self._maitres():
+                    n = self._commande([b"DBSIZE"], a)
+                    total += n if isinstance(n, int) else 0
+                return [Noeud("db0", "base", ("0",), "%d clé(s) · %d maître(s) · base courante"
+                              % (total, len(self._maitres())))]
+            rep = self._commande([b"INFO", b"keyspace"])
+            comptes = {}
+            if not isinstance(rep, ErreurReponseRedis):
+                for _s, k, v in analyser_info_redis(rep):
+                    m = re.search(r"keys=(\d+)", v)
+                    if k.startswith("db") and k[2:].isdigit() and m:
+                        comptes[int(k[2:])] = int(m.group(1))
+            indices = sorted(set(comptes) | {int(self.base_courante)})
+        return [Noeud("db%d" % i, "base", (str(i),), "%d clé(s)%s" % (comptes.get(i, 0),
+                      " · base courante" if str(i) == self.base_courante else "")) for i in indices]
+
+    def enfants(self, noeud):
+        if noeud.genre not in ("base", "prefixe") or not noeud.chemin:
+            return []
+        db = noeud.chemin[0]
+        prefixe = chemin_vers_cle(noeud.chemin[1]) if noeud.genre == "prefixe" and len(noeud.chemin) > 1 else b""
+        with self.verrou:
+            courante = self.base_courante
+            if db != courante:
+                self._choisir_base(db)
+            try:
+                cles, complet = self._scan(echapper_motif_redis(prefixe) + b"*", MAX_CLES_ARBRE_REDIS)
+                groupes, feuilles = {}, []
+                for k in cles:
+                    reste = k[len(prefixe):]
+                    i = reste.find(SEPARATEUR_REDIS)
+                    if i >= 0:
+                        seg = reste[:i + 1]
+                        groupes[seg] = groupes.get(seg, 0) + 1
+                    else:
+                        feuilles.append(k)
+                feuilles.sort()
+                types = self._types(feuilles[:2000])
+            finally:
+                if db != courante:
+                    self._choisir_base(courante)
+        noeuds = [Noeud(texte_redis(seg), "prefixe", (db, cle_vers_chemin(prefixe + seg)),
+                        ("%d clé(s)" % n) if complet else ("%d+ clé(s)" % n))
+                  for seg, n in sorted(groupes.items())]
+        for k in feuilles:
+            noeuds.append(Noeud(texte_redis(k[len(prefixe):]) or texte_redis(k), "cle", (db, cle_vers_chemin(k)),
+                                types.get(k, ""), True))
+        if not complet:
+            noeuds.append(Noeud("… parcours limité à %d clés" % MAX_CLES_ARBRE_REDIS, "info", (),
+                                "KEYS motif* pour chercher plus loin", True))
+        return noeuds
+
+    def requete_pour(self, noeud, genre="select"):
+        db = noeud.chemin[0] if noeud.chemin else self.base_courante
+        with self.verrou:
+            self._choisir_base(db)
+        if noeud.genre == "base":
+            return "DBSIZE" if genre == "count" else "SCAN 0 COUNT 100"
+        cle = chemin_vers_cle(noeud.chemin[1]) if len(noeud.chemin) > 1 else b""
+        if noeud.genre == "prefixe":
+            return "KEYS %s" % citer_redis(echapper_motif_redis(cle) + b"*")
+        type_ = noeud.info
+        if not type_:
+            with self.verrou:
+                type_ = texte_redis(self._ok(self._commande([b"TYPE", cle])))
+        c = citer_redis(cle)
+        if genre == "count":
+            modele = {"string": "STRLEN %s", "hash": "HLEN %s", "list": "LLEN %s", "set": "SCARD %s",
+                      "zset": "ZCARD %s", "stream": "XLEN %s", "ReJSON-RL": "JSON.TYPE %s"}.get(type_, "MEMORY USAGE %s")
+        else:
+            modele = {"string": "GET %s", "hash": "HGETALL %s", "list": "LRANGE %s 0 99", "set": "SMEMBERS %s",
+                      "zset": "ZRANGE %s 0 99 WITHSCORES", "stream": "XRANGE %s - + COUNT 100",
+                      "ReJSON-RL": "JSON.GET %s"}.get(type_, "TYPE %s")
+        return (modele % c) + ("\nTTL %s" % c if genre != "count" else "")
+
+    def exemple(self):
+        return ("# %s · lecture seule · base %s\n# Une commande par ligne : Entrée (⌘ ou Ctrl) exécute la ligne sous le "
+                "curseur ou la sélection ;\n# avec Maj, tout l'éditeur. KEYS est exécuté par SCAN (le serveur n'est "
+                "pas bloqué).\nINFO keyspace\nSCAN 0 COUNT 100\n" % (self.version, self.base_courante))
+
+    def avertissement(self, texte):
+        if not self.ecriture:
+            return ""
+        try:
+            commandes = analyser_commandes_redis(texte)
+        except ErreurOutil:
+            return ""
+        graves = [type_commande_redis(a) for a in commandes
+                  if type_commande_redis(a) in _REDIS_DANGER or nom_commande_redis(a)[0] in _REDIS_DANGER]
+        if not graves:
+            return ""
+        return ("Commande qui touche toute la base ou le serveur Redis (%s) :\n  %s\n\nElle est immédiate, sans retour "
+                "possible. Continuer ?" % (self.base.nom, "\n  ".join(sorted(set(graves)))))
+
+    # --- exécution ---
+    def executer(self, texte, limite):
+        commandes = analyser_commandes_redis(texte)
+        if not commandes:
+            raise ErreurOutil("Aucune commande à exécuter.")
+        verifier_redis_permise(commandes)
+        if self.cluster and any(nom_commande_redis(a)[0] == "MULTI" for a in commandes):
+            raise ErreurOutil("MULTI … EXEC n'est pas pris en charge par l'outil sur un Redis Cluster.")
+        types = [type_commande_redis(a) for a in commandes]
+        tables = sorted({f for a in commandes for f in cles_redis(a)})[:50]
+        self.controler_lecture(types, lambda: verifier_redis_lecture(commandes), tables)
+        return self.executer_journalise(types, lambda: self._executer_redis(commandes, limite), tables)
+
+    def _executer_redis(self, commandes, limite):
+        self.coupe = False
+        resultats, simples, touchees = [], [], []
+        en_multi = False
+        for n, args in enumerate(commandes):
+            t0 = time.time()
+            with self.verrou:
+                try:
+                    r = self._une_commande(args, limite, t0, en_multi)
+                except ErreurOutil as e:
+                    if en_multi:
+                        try:
+                            self._commande([b"DISCARD"])
+                        except Exception:
+                            pass
+                    raise ErreurOutil("%s%s" % (e, "\n\n(%d commande(s) exécutée(s) avant celle-ci)" % n if n else ""))
+            nom = nom_commande_redis(args)[0]
+            en_multi = (en_multi or nom == "MULTI") and nom not in ("EXEC", "DISCARD")
+            if len(commandes) > 1 and (not r.colonnes or (len(r.colonnes) == 1 and len(r.lignes) == 1
+                                                          and not r.json_texte)):
+                simples.append([n + 1, r.titre, r.lignes[0][0] if r.colonnes else r.message])
+                if r.lignes_concernees is not None:
+                    touchees.append(r.lignes_concernees)
+            else:
+                resultats.append(r)
+        if simples:
+            r = Resultat(["#", "commande", "réponse"], simples, "%d commande(s)" % len(commandes))
+            r.titre = "Réponses"
+            if touchees:
+                r.lignes_concernees = sum(touchees)
+            resultats.insert(0, r)
+        return resultats
+
+    def _une_commande(self, args, limite, t0, en_multi=False):
+        nom, _sous = nom_commande_redis(args)
+        maj = [texte_arg(a).upper() for a in args]
+        if en_multi:                                     # dans MULTI : le serveur répond QUEUED, rien à adapter
+            rep = self._commande(args)
+            if isinstance(rep, ErreurReponseRedis):
+                raise ErreurOutil("(error) %s%s" % (rep, aide_erreur_redis(rep)))
+            return resultat_redis(args, rep, limite, time.time() - t0)
+        if nom == "KEYS" and len(args) == 2:
+            cles, complet = self._scan(args[1], limite)
+            return resultat_redis(args, cles, limite, time.time() - t0, not complet,
+                                  "KEYS exécuté par SCAN (le serveur n'est pas bloqué)")
+        if nom in ("SMEMBERS", "HGETALL") and len(args) == 2:
+            plat, tronque = self._parcourir(nom, args[1], limite)
+            if isinstance(plat, ErreurReponseRedis):
+                raise ErreurOutil("(error) %s" % plat)
+            return resultat_redis(args, plat, limite, time.time() - t0, tronque,
+                                  "lu par %s" % ("HSCAN" if nom == "HGETALL" else "SSCAN"))
+        envoi = list(args)
+        if nom in ("LRANGE", "ZRANGE", "ZREVRANGE") and len(args) >= 4 and not ({"BYSCORE", "BYLEX", "LIMIT"} & set(maj)):
+            debut, fin = _entier_redis(args[2]), _entier_redis(args[3])
+            if debut is not None and fin is not None and debut >= 0 and (fin < 0 or fin - debut + 1 > limite):
+                envoi[3] = str(debut + limite).encode()
+        elif nom in ("XRANGE", "XREVRANGE") and "COUNT" not in maj:
+            envoi += [b"COUNT", str(limite + 1).encode()]
+        elif nom in ("ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX") and "LIMIT" not in maj:
+            envoi += [b"LIMIT", b"0", str(limite + 1).encode()]
+        rep = self._commande(envoi)
+        if isinstance(rep, ErreurReponseRedis):
+            raise ErreurOutil("(error) %s%s" % (rep, aide_erreur_redis(rep)))
+        tronque = False
+        if envoi != list(args) and isinstance(rep, list):
+            pas = 2 if "WITHSCORES" in maj else 1
+            if len(rep) > limite * pas:
+                rep, tronque = rep[:limite * pas], True
+        if nom == "SELECT" and isinstance(rep, SimpleRedis):
+            self.base_courante = texte_arg(args[1]) if len(args) > 1 else self.base_courante
+        return resultat_redis(args, rep, limite, time.time() - t0, tronque)
+
+
+def aide_erreur_redis(texte):
+    t = str(texte or "")
+    if t.startswith("NOPERM"):
+        return "\nLe compte n'a pas le droit d'exécuter cette commande (ACL Redis)."
+    if t.startswith("CROSSSLOT"):
+        return "\nRedis Cluster : toutes les clés d'une même commande doivent être dans le même slot (étiquette {…})."
+    if t.startswith("WRONGTYPE"):
+        return "\nTYPE clé donne le type de la valeur, et donc les commandes qui s'y appliquent."
+    return ""
+
+
+def base_redis_depuis(details, base):
+    """Base Redis décrite par la configuration du plugin Redis de Vault (host, port, tls, ca_cert)."""
+    hote = str(details.get("host") or "").strip()
+    port = str(details.get("port") or "").strip()
+    if not hote:
+        url = str(details.get("url") or details.get("connection_url") or "").strip()
+        if url and "://" not in url:
+            base.hotes = _hotes(url, 6379)[:1]
+        return
+    base.hotes = [(hote, int(port) if port.isdigit() else 6379)]
+    if _vrai(details.get("tls")):
+        base.options["tls"] = "true"
+    if _vrai(details.get("insecure_tls")):
+        base.notes.append("Vault ne vérifie pas le certificat (insecure_tls) ; l'outil le vérifie toujours.")
+
+
 def connecteur_pour(base, utilisateur, mdp, reglages, net):
     classes = {"postgres": ConnecteurPostgres, "oracle": ConnecteurOracle, "mssql": ConnecteurMssql,
-               "mongo": ConnecteurMongo, "elastic": ConnecteurElastic}
+               "mongo": ConnecteurMongo, "elastic": ConnecteurElastic, "redis": ConnecteurRedis}
     cls = classes.get(base.moteur)
     if cls is None:
         raise ErreurOutil("Moteur non pris en charge : %s" % base.libelle_moteur)
@@ -4586,11 +5769,12 @@ def resultat_json(r):
     if len(texte) >= TAILLE_JSON_MAX:
         texte = texte[:TAILLE_JSON_MAX] + "\n…"
     return {"colonnes": [str(c) for c in r.colonnes], "lignes": [[cellule_json(v) for v in l] for l in r.lignes],
-            "message": r.message or "", "tronque": bool(r.tronque), "json": texte, "duree": float(r.duree or 0)}
+            "message": r.message or "", "tronque": bool(r.tronque), "json": texte, "duree": float(r.duree or 0),
+            "titre": str(getattr(r, "titre", "") or "")}
 
 
 GENRES_NOEUDS = {"schemas", "schema", "table", "vue", "colonne", "bases", "base", "collection", "champ", "index",
-                 "alias", "info"}
+                 "alias", "info", "prefixe", "cle"}
 
 
 def noeud_json(n, conn=None):
@@ -4598,6 +5782,8 @@ def noeud_json(n, conn=None):
          "feuille": bool(n.feuille)}
     if conn is not None and conn.langage == "sql" and len(n.chemin) >= 2:
         d["complet"] = ".".join(conn.guillemets(x) for x in n.chemin[:2])
+    elif conn is not None and conn.langage == "redis" and n.genre == "cle" and len(n.chemin) >= 2:
+        d["complet"] = citer_redis(chemin_vers_cle(n.chemin[1]))       # clé entière, écrite pour l'éditeur
     return d
 
 
@@ -4653,13 +5839,14 @@ class Onglet:
         question = ("Autoriser l'écriture sur %s (%s) avec le compte %s ?\n\n"
                     "Les requêtes pourront modifier ou supprimer des données réelles.%s\n\n"
                     "L'autorisation ne vaut que pour cet onglet. Elle est inscrite au journal d'audit "
-                    "(%s, à côté du script) avec votre identité Vault, le namespace et le compte de la base, "
+                    "(%s, à côté du script) avec votre identité (Vault, ou le compte de la base sans Vault), le "
+                    "namespace et le compte de la base, "
                     "comme le type de chaque requête."
                     % (self.base.nom, self.base.libelle_moteur, c.utilisateur,
                        "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution "
                        "en erreur est annulée en entier et la transaction continue : pas besoin de décocher."
                        if c.langage == "sql" else
-                       "\nMongoDB et Elasticsearch n'ont pas de transaction : chaque modification est immédiate.",
+                       "\nMongoDB, Elasticsearch et Redis n'ont pas de transaction : chaque modification est immédiate.",
                        FICHIER_JOURNAL))
         return {"id": self.id, "titre": self.titre(), "moteur": self.base.moteur, "langage": c.langage,
                 "ecriture": e, "en_transaction": bool(c.en_transaction), "transac": transac, "occupe": self.occupe,
@@ -4670,8 +5857,15 @@ class Onglet:
                 "base_nom": self.base.nom, "base_courante": c.base_courante or ""}
 
 
-class EtatServeur:
+class Session:
+    """Session d'un navigateur : son Vault, son inventaire, ses onglets de connexion. Rien n'est partagé entre deux
+    sessions, sauf config.json (en mode local) et les certificats rangés dans cert/."""
+
     def __init__(self, config, net):
+        self.id = secrets.token_urlsafe(32)         # cookie HttpOnly, SameSite=Strict
+        self.csrf = secrets.token_urlsafe(32)       # dans la page, renvoyé dans l'en-tête X-CSRF de chaque appel
+        self.cree = self.vu = time.time()
+        self.poste = ""                             # adresse IP du navigateur (journal d'audit)
         self.config = config
         self.net = net
         self.verrou = threading.RLock()
@@ -4698,31 +5892,117 @@ class EtatServeur:
         self.version_inv += 1
 
 
-ETAT = None
-SERVEUR = {"srv": None, "port": 0}
-JETON_ACCES = secrets.token_urlsafe(32)     # dans l'adresse ouverte au lancement, puis dans un cookie HttpOnly
-JETON_CSRF = secrets.token_urlsafe(32)      # dans la page, renvoyé dans l'en-tête X-CSRF de chaque appel
+SERVEUR = {"srv": None, "port": 0, "partage": False, "expiration": 8 * 3600, "config": None}
+SESSIONS = {}                                   # id -> Session
+VERROU_SESSIONS = threading.Lock()
+VERROU_CONFIG = threading.Lock()
+MAX_SESSIONS = 300
+EXPIRATION_SANS_VAULT = 15 * 60                 # session sans Vault ni onglet ouvert (page de connexion)
 
 
-def vault_de(base):
-    return base.vault if base is not None and base.vault is not None else ETAT.vault
+def session_utilisee(S):
+    """Connectée à Vault, ou avec des onglets ouverts (connexion manuelle sans Vault)."""
+    return S.vault is not None or bool(S.onglets)
 
 
-def config_client():
-    c = ETAT.config
+class ConfigSession:
+    """Réglages d'une session sur le serveur partagé : lus dans config.json au début de la session, modifiés pour
+    elle seule (jamais écrits). Seule la liste des adresses de Vault retenues est commune et enregistrée."""
+
+    def __init__(self, commun):
+        self.commun = commun
+        self.data = json.loads(json.dumps(commun.data))
+
+    def get(self, cle):
+        return self.data.get(cle, Config.DEFAUT.get(cle))
+
+    def set(self, cle, valeur):
+        if cle in Config.DEFAUT:
+            self.data[cle] = valeur
+
+    def adresses(self):
+        return self.commun.adresses()
+
+    def adresse(self, url):
+        return self.commun.adresse(url)
+
+    def retenir_adresse(self, url, en_tete=True):
+        with VERROU_CONFIG:
+            self.commun.retenir_adresse(url, en_tete)
+            self.commun.enregistrer()
+
+    def oublier_adresse(self, url):
+        with VERROU_CONFIG:
+            self.commun.oublier_adresse(url)
+            self.commun.enregistrer()
+
+    def enregistrer(self):
+        pass                                    # réglages de session : jamais écrits
+
+
+def enregistrer_config(S):
+    with VERROU_CONFIG:
+        S.config.enregistrer()
+
+
+def nouvelle_session():
+    """Serveur partagé : réglages propres à la session ; local : config.json commun, enregistré."""
+    commun = SERVEUR["config"]
+    config = ConfigSession(commun) if SERVEUR["partage"] else commun
+    return Session(config, Network(config))
+
+
+def fermer_session(S):
+    """Ferme les connexions de la session (transactions annulées, comptes temporaires révoqués)."""
+    with S.verrou:
+        S.generation += 1                       # arrête les analyses en cours
+    fermer_tous_onglets(S)
+
+
+def fermer_toutes_sessions():
+    with VERROU_SESSIONS:
+        sessions = list(SESSIONS.values())
+        SESSIONS.clear()
+    for S in sessions:
+        fermer_session(S)
+
+
+def nettoyer_sessions():
+    """Sessions abandonnées (plus de nouvelles du navigateur) : fermées. La page envoie un signe de vie par minute."""
+    while True:
+        time.sleep(60)
+        maintenant = time.time()
+        with VERROU_SESSIONS:
+            perimees = [S for S in SESSIONS.values()
+                        if maintenant - S.vu > (SERVEUR["expiration"] if session_utilisee(S) else EXPIRATION_SANS_VAULT)]
+            for S in perimees:
+                SESSIONS.pop(S.id, None)
+        for S in perimees:
+            try:
+                fermer_session(S)
+            except Exception:
+                traceback.print_exc()
+
+
+def vault_de(S, base):
+    return base.vault if base is not None and base.vault is not None else S.vault
+
+
+def config_client(S):
+    c = S.config
     return {"caFile": chemin_court(c.get("caFile") or ""), "proxyMode": c.get("proxyMode"), "proxy": c.get("proxy") or "",
             "separateur": c.get("separateur") or ";", "limiteLignes": int(c.get("limiteLignes") or 1000)}
 
 
-def entete_vault():
-    v = ETAT.vault
+def entete_vault(S):
+    v = S.vault
     if v is None:
         return ""
     info = getattr(v, "info_jeton", None) or {}
     ttl = info.get("ttl")
     jeton = (" · jeton valide encore %s" % duree_lisible(ttl)) if ttl else ""
     ns = (" · namespace de départ %s" % v.ns_depart) if v.ns_depart else ""
-    autres = (" · + %d autre(s) Vault" % len(ETAT.autres_vaults)) if ETAT.autres_vaults else ""
+    autres = (" · + %d autre(s) Vault" % len(S.autres_vaults)) if S.autres_vaults else ""
     return "Vault %s%s%s%s" % (v.hote, ns, jeton, autres)
 
 
@@ -4730,20 +6010,20 @@ def entete_vault():
 # Analyse de Vault en tâche de fond (3 namespaces à la fois, débit de Vault limité)
 # ----------------------------------------------------------------------
 
-def reglages_analyse():
-    c = ETAT.config
+def reglages_analyse(S):
+    c = S.config
     return {"lireKv": c.get("lireKv"), "maxSecretsKv": c.get("maxSecretsKv"), "filtreKv": c.get("filtreKv")}
 
 
-def _preparer(namespaces, vid):
+def _preparer(S, namespaces, vid):
     for ns in namespaces:
-        if (vid, ns) not in ETAT.ordre:
-            ETAT.ordre.append((vid, ns))
-        ETAT.en_attente.add((vid, ns))
+        if (vid, ns) not in S.ordre:
+            S.ordre.append((vid, ns))
+        S.en_attente.add((vid, ns))
 
 
-def analyser():
-    E = ETAT
+def analyser(S):
+    E = S
     with E.verrou:
         E.generation += 1
         gen = E.generation
@@ -4751,28 +6031,28 @@ def analyser():
         vault = E.vault
         # seulement les namespaces saisis : jamais de liste des namespaces de Vault
         namespaces = [vault.ns_depart] + [n for n in E.ns_ajoutes if n != vault.ns_depart]
-        _preparer(namespaces, "")
+        _preparer(S, namespaces, "")
         E.file = [(vault, "", n) for n in namespaces]
         for url, autre in E.autres_vaults.items():
-            _preparer(autre["namespaces"], url)
+            _preparer(S, autre["namespaces"], url)
             E.file += [(autre["vault"], url, n) for n in autre["namespaces"]]
         E.total = len(E.file)
         E.faits = 0
         E.version_inv += 1
-    _lancer_travailleurs(gen)
+    _lancer_travailleurs(S, gen)
 
 
-def _lancer_travailleurs(gen):
-    E = ETAT
+def _lancer_travailleurs(S, gen):
+    E = S
     with E.verrou:
         while gen == E.generation and E.actifs < ANALYSES_PARALLELES and E.actifs < len(E.file):
             E.actifs += 1
-            threading.Thread(target=_travailleur, args=(gen,), daemon=True).start()
+            threading.Thread(target=_travailleur, args=(S, gen), daemon=True).start()
 
 
-def _travailleur(gen):
-    E = ETAT
-    reglages = reglages_analyse()
+def _travailleur(S, gen):
+    E = S
+    reglages = reglages_analyse(S)
     while True:
         with E.verrou:
             if gen != E.generation or not E.file:
@@ -4803,8 +6083,8 @@ def _travailleur(gen):
             E.version_inv += 1
 
 
-def texte_avancement():
-    E = ETAT
+def texte_avancement(S):
+    E = S
     bases = [b for r in E.resultats.values() for b in r.bases]
     if E.faits < E.total:
         if not E.faits:
@@ -4821,8 +6101,8 @@ def _version_ui(vault):
     return getattr(vault, "_version_ui", None)
 
 
-def base_inventaire_json(b):
-    vault = vault_de(b)
+def base_inventaire_json(S, b):
+    vault = vault_de(S, b)
     racine, version = getattr(vault, "base", ""), _version_ui(vault)
     comptes = []
     for k, c in enumerate(b.comptes):
@@ -4840,8 +6120,8 @@ def base_inventaire_json(b):
             "url_vault": url_vault_ui(racine, b, None, version), "comptes": comptes}
 
 
-def inventaire_json():
-    E = ETAT
+def inventaire_json(S):
+    E = S
     with E.verrou:
         namespaces = []
         for vid, ns in E.ordre:
@@ -4851,9 +6131,9 @@ def inventaire_json():
                 continue
             bases = sorted(r.bases, key=lambda x: (x.moteur == "inconnu", x.nom.lower()))
             namespaces.append({"vid": vid, "ns": ns, "etat": "refuse" if r.refuse else "ok", "notes": list(r.notes),
-                               "bases": [base_inventaire_json(b) for b in bases]})
-        return {"version": E.version_inv, "fini": E.faits >= E.total, "avancement": texte_avancement(),
-                "namespaces": namespaces, "entete": entete_vault()}
+                               "bases": [base_inventaire_json(S, b) for b in bases]})
+        return {"version": E.version_inv, "fini": E.faits >= E.total, "avancement": texte_avancement(S),
+                "namespaces": namespaces, "entete": entete_vault(S)}
 
 
 def texte_mdp(c):
@@ -4903,9 +6183,9 @@ def etat_certificat_base(base):
         return {"fichier": affiche, "present": True, "detail": "illisible : %s" % e}
 
 
-def ligne_tls(base):
+def ligne_tls(S, base):
     """Autorités utilisées pour vérifier le certificat de la base, et certificat déposé pour elle."""
-    config = ETAT.config
+    config = S.config
     morceaux = []
     if base.moteur == "postgres":
         demande = sslmode_demande(base.options)
@@ -4917,6 +6197,8 @@ def ligne_tls(base):
             morceaux.append("certificat non vérifié par libpq dans ce mode")
     elif base.moteur == "oracle":
         morceaux.append("TCPS (TLS)" if oracle_tcps(base) else "TCP sans TLS (protocole demandé par Vault)")
+    elif base.moteur == "redis":
+        morceaux.append("TLS, certificat vérifié" if _vrai(base.options.get("tls")) else "sans TLS (Vault ne le demande pas)")
     elif base.moteur == "mssql":
         morceaux.append(("chiffrement exigé (encrypt)" if mssql_chiffre(base.options)
                          else "chiffrement par défaut de pymssql") + " · pymssql ne vérifie pas le certificat du serveur")
@@ -4932,7 +6214,8 @@ def ligne_tls(base):
     etat = etat_certificat_base(base)
     if etat["present"]:
         sources.append(etat["fichier"])
-    if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)):
+    if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)) \
+            and not (base.moteur == "redis" and not _vrai(base.options.get("tls"))):
         morceaux.append("autorités : " + " + ".join(sources))
     nom = (config.get("nomsTlsBases") or {}).get(base.cle_certificat()) or ""
     if nom:
@@ -4944,11 +6227,11 @@ def ligne_tls(base):
                          % (etat["fichier"] or "cert/<namespace>/<base>.pem")}
 
 
-def fiche_json(base):
-    vault = vault_de(base)
+def fiche_json(S, base):
+    vault = vault_de(S, base)
     racine, version = getattr(vault, "base", ""), _version_ui(vault)
     lignes = []
-    if base.vault is not None and base.vault is not ETAT.vault:
+    if base.vault is not None and base.vault is not S.vault:
         lignes.append({"libelle": "Vault", "valeur": base.vault.base, "copier": base.vault.base})
     lignes.append({"libelle": "Chemin Vault", "valeur": base.chemin_vault(), "copier": base.chemin_vault()})
     if base.hotes:
@@ -4973,7 +6256,7 @@ def fiche_json(base):
                                                       "moteur database de Vault" if base.source == "database" else "secret KV"),
             "lignes": lignes, "chaines": chaines, "copies": copies, "jdbc": chaine_connexion(base, jdbc=True),
             "details": [[k, str(v)] for k, v in base.details.items() if v],
-            "tls": ligne_tls(base) if base.moteur in ("postgres", "mongo", "oracle", "elastic") else None,
+            "tls": ligne_tls(S, base) if base.moteur in ("postgres", "mongo", "oracle", "elastic", "redis") else None,
             "notes": list(base.notes), "comptes": comptes,
             "compte_defaut": ok[0] if ok else (0 if comptes else None),
             "peut_autre": base.moteur != "inconnu", "source": base.source,
@@ -5080,6 +6363,14 @@ def base_manuelle(v):
                     raise ValueError(str(e))
             if tcps:
                 b.options["protocol"] = "tcps"
+        elif m == "redis":
+            b.hotes = [(h, port(6379))]
+            numero = texte("nom_base") or "0"
+            if not numero.isdigit() or int(numero) > 100000:
+                raise ValueError("Base Redis : un numéro (0, 1, 2…).")
+            b.base = numero
+            if v.get("tls"):
+                b.options["tls"] = "true"
         elif m == "mssql":
             inst = texte("instance")
             if inst and not _RE_NOM_SAISI.match(inst):
@@ -5091,7 +6382,7 @@ def base_manuelle(v):
             if v.get("tls"):
                 b.options["encrypt"] = "true"
     ca = str(v.get("ca_contenu") or "")
-    if ca and m != "mssql":                              # joint à cette connexion, en mémoire, jamais rangé
+    if ca and m != "mssql" and not (m == "redis" and not v.get("tls")):                              # joint à cette connexion, en mémoire, jamais rangé
         nom = os.path.basename(str(v.get("ca_nom") or "le fichier joint"))[:200]
         brut = _decoder_fichier(ca, nom)                 # ValueError : message dans la fenêtre
         b.ca_pem = certificats_depuis_octets(brut, nom)
@@ -5101,16 +6392,26 @@ def base_manuelle(v):
     return b
 
 
-def ouvrir_connexion(vault, base, compte, identifiants, reglages, schema, origine, base_courante):
+def identite_sans_vault(utilisateur):
+    """Connexion manuelle sans Vault : le journal d'audit retient le compte de la base, qui l'a authentifiée, et
+    l'adresse du poste (champ « poste »)."""
+    return {"uid": str(utilisateur or "")[:200], "display_name": "", "entity_id": "",
+            "auth": "aucune : connexion manuelle sans Vault (compte de la base)"}
+
+
+def ouvrir_connexion(S, vault, base, compte, identifiants, reglages, schema, origine, base_courante):
     """Lit le compte dans Vault (ou prend celui tapé), ouvre la connexion et l'inscrit au journal.
     (connecteur, bail, durée) ; en cas d'échec, connexion fermée et compte temporaire révoqué."""
-    identite = identite_vault(vault)            # avant de lire le compte : sans identité, rien
+    if vault is None and base.source == "manuel" and identifiants is not None:
+        identite = identite_sans_vault(identifiants[0])     # connexion manuelle sans Vault
+    else:
+        identite = identite_vault(vault)        # avant de lire le compte : sans identité, rien
     if identifiants is not None:
         util, mdp, bail, duree = identifiants[0], identifiants[1], "", 0
     else:
         util, mdp, bail, duree = obtenir_identifiants(vault, compte)
-    c = connecteur_pour(base, util, mdp, reglages, ETAT.net)
-    c.audit = {"namespace": compte.ns or base.ns, "vault": getattr(vault, "hote", ""),
+    c = connecteur_pour(base, util, mdp, reglages, S.net)
+    c.audit = {"namespace": compte.ns or base.ns, "vault": getattr(vault, "hote", ""), "poste": S.poste,
                "compte": "" if compte.origine in ("saisi", "manuelle") else compte.nom, "origine": compte.origine}
     c.identite_audit = identite
     if schema:
@@ -5137,17 +6438,17 @@ def ouvrir_connexion(vault, base, compte, identifiants, reglages, schema, origin
     return c, bail, duree
 
 
-def connecter(p):
+def connecter(S, p):
     """p : base, compte, identifiants, schema, origine (Onglet), base_courante, confirmations.
     Renvoie {onglet}, {question, drapeau} (confirmation à demander), {refus, reprise, question}, {info} ou {erreur}."""
-    E = ETAT
+    E = S
     base, compte, confirmations = p["base"], p["compte"], p.get("confirmations") or []
     if base.moteur == "inconnu":
         return {"info": "%s : moteur non pris en charge par l'outil." % base.libelle_moteur}
-    vault = vault_de(base)
-    if vault is None:
+    vault = vault_de(S, base)
+    if vault is None and base.source != "manuel":
         raise ErreurOutil("Pas de connexion à Vault.")
-    if not vault.demo and pilote(base.moteur) is None:
+    if (vault is None or not vault.demo) and pilote(base.moteur) is None:
         return {"erreur": message_pilote_absent(base.moteur)}
     if not compte.connectable():
         return {"info": "Le mot de passe de %s n'est pas lisible : choisissez un autre compte." % compte.libelle()}
@@ -5166,7 +6467,7 @@ def connecter(p):
                    "Il sera révoqué à la fermeture de l'onglet." if E.config.get("revoquerBaux")
                    else "Il expirera à la fin de sa durée de vie."), "drapeau": "dynamique", "defaut": "oui"}
     try:
-        c, bail, duree = ouvrir_connexion(vault, base, compte, identifiants, reglages, p.get("schema") or "",
+        c, bail, duree = ouvrir_connexion(S, vault, base, compte, identifiants, reglages, p.get("schema") or "",
                                           origine, p.get("base_courante"))
     except RefusReseau as e:
         cle = secrets.token_urlsafe(16)
@@ -5193,10 +6494,10 @@ def connecter(p):
     return {"onglet": o.etat(), "statut": "Connecté à %s (%s)" % (base.nom, c.version)}
 
 
-def fermer_onglet_serveur(o, synchrone=False):
+def fermer_onglet_serveur(S, o, synchrone=False):
     """Ferme la connexion ; révoque le compte temporaire éventuel (bail Vault)."""
     conn, bail, ns = o.conn, o.bail, o.bail_ns
-    vault, revoquer = vault_de(o.base), bool(ETAT.config.get("revoquerBaux"))
+    vault, revoquer = vault_de(S, o.base), bool(S.config.get("revoquerBaux"))
 
     def travail():
         ecriture, en_cours = conn.ecriture, conn.en_transaction
@@ -5220,14 +6521,12 @@ def fermer_onglet_serveur(o, synchrone=False):
         threading.Thread(target=travail).start()   # pas « daemon » : la révocation va au bout avant l'arrêt
 
 
-def fermer_tous_onglets():
-    if ETAT is None:
-        return
-    with ETAT.verrou:
-        onglets = list(ETAT.onglets.values())
-        ETAT.onglets.clear()
+def fermer_tous_onglets(S):
+    with S.verrou:
+        onglets = list(S.onglets.values())
+        S.onglets.clear()
     for o in onglets:
-        fermer_onglet_serveur(o, synchrone=True)
+        fermer_onglet_serveur(S, o, synchrone=True)
 
 
 # ----------------------------------------------------------------------
@@ -5243,7 +6542,7 @@ def _egal(a, b):
 
 
 def nom_cookie():
-    return "dbaas_cle_%d" % SERVEUR["port"]
+    return "dbaas_session_%d" % SERVEUR["port"]
 
 
 URLS_PUBLIQUES = []     # adresses déclarées au lancement (--url-publique) : un proxy nginx devant l'outil
@@ -5297,8 +6596,16 @@ def requete_https():
     return any(u["https"] and hote in u["hotes"] for u in URLS_PUBLIQUES)
 
 
-def acces_ok():
-    return hote_autorise() and _egal(request.cookies.get(nom_cookie()), JETON_ACCES)
+def session_courante():
+    """Session du navigateur (cookie), ou None si elle n'existe pas ou plus."""
+    cle = request.cookies.get(nom_cookie()) or ""
+    with VERROU_SESSIONS:
+        return SESSIONS.get(cle) if cle else None
+
+
+def poste_client():
+    """Adresse IP du navigateur : X-Real-IP posé par nginx, sinon l'adresse de la connexion (127.0.0.1 en local)."""
+    return (request.headers.get("X-Real-IP") or request.remote_addr or "")[:64]
 
 
 def reponse_json(donnees, statut=200):
@@ -5306,11 +6613,9 @@ def reponse_json(donnees, statut=200):
                     mimetype="application/json")
 
 
-def page_refus():
-    texte = ("<!DOCTYPE html><html lang=\"fr\"><meta charset=\"utf-8\"><title>%s</title>"
-             "<p>Accès refusé. Ouvrez l'adresse affichée dans le terminal au lancement de %s "
-             "(elle contient la clé d'accès), ou relancez l'outil.</p></html>" % (APP_NAME, APP_NAME))
-    return Response(texte, status=403, mimetype="text/html")
+def page_simple(texte, statut):
+    return Response("<!DOCTYPE html><html lang=\"fr\"><meta charset=\"utf-8\"><title>%s</title><p>%s</p></html>"
+                    % (APP_NAME, html.escape(texte)), status=statut, mimetype="text/html")
 
 
 @app.after_request
@@ -5328,17 +6633,25 @@ def entetes_securite(rep):
 
 
 def api(chemin, methodes=("GET",)):
-    """Route d'API : clé d'accès (cookie), jeton anti-CSRF (en-tête X-CSRF), Host et Origin contrôlés.
-    Les erreurs connues reviennent en {erreur: message} (texte brut, affiché tel quel par la page)."""
+    """Route d'API : session du navigateur (cookie), jeton anti-CSRF de la session (en-tête X-CSRF), Host et Origin
+    contrôlés. La route reçoit la session en premier paramètre. Les erreurs connues reviennent en {erreur: message}
+    (texte brut, affiché tel quel par la page)."""
     def deco(fonction):
         def vue(**kw):
-            if not hote_autorise() or not origine_autorisee() or not acces_ok() \
-                    or not _egal(request.headers.get("X-CSRF"), JETON_CSRF):
-                return reponse_json({"erreur": "Accès refusé : rouvrez l'adresse affichée au lancement."}, 403)
+            if not hote_autorise() or not origine_autorisee():
+                return reponse_json({"erreur": "Accès refusé (adresse non autorisée)."}, 403)
+            S = session_courante()
+            if S is None:
+                return reponse_json({"erreur": "Session expirée ou fermée : la page va se recharger.",
+                                     "expiree": True}, 403)
+            if not _egal(request.headers.get("X-CSRF"), S.csrf):
+                return reponse_json({"erreur": "Accès refusé."}, 403)
             if request.method == "POST" and not request.is_json:
                 return reponse_json({"erreur": "Requête refusée."}, 415)
+            S.vu = time.time()
+            S.poste = poste_client()
             try:
-                rep = fonction(**kw)
+                rep = fonction(S, **kw)
             except (ErreurOutil, HttpError) as e:
                 rep = {"erreur": message_erreur(e)}
             except Exception as e:
@@ -5365,33 +6678,43 @@ def confirmations():
 
 @app.route("/")
 def r_page():
+    """Page de l'outil. Un navigateur sans session en reçoit une, vide : sans jeton Vault valide, elle ne permet
+    rien. Pas de clé d'accès : chaque session est indépendante et se protège par le jeton Vault de son utilisateur."""
     if not hote_autorise():
         return Response("Hôte refusé.", status=403, mimetype="text/plain")
-    cle = request.args.get("cle")
-    if cle is not None:
-        if not _egal(cle, JETON_ACCES):
-            return page_refus()
-        rep = redirect("./", 303)                   # la clé disparaît de la barre d'adresse et de l'historique
-        rep.set_cookie(nom_cookie(), JETON_ACCES, httponly=True, samesite="Strict", path="/", secure=requete_https())
-        return rep
-    if not acces_ok():
-        return page_refus()
-    page = (PAGE_HTML.replace("@CSRF@", html.escape(JETON_CSRF, quote=True))
+    if request.args.get("cle") is not None:        # ancienne adresse à clé (versions 2.0 à 2.3)
+        return redirect("./", 303)
+    S = session_courante()
+    nouvelle = S is None
+    if nouvelle:
+        with VERROU_SESSIONS:
+            if len(SESSIONS) >= MAX_SESSIONS:       # d'abord les sessions restées sur la page de connexion, les plus anciennes
+                for vieille in sorted((x for x in SESSIONS.values() if not session_utilisee(x)), key=lambda x: x.vu)[:50]:
+                    SESSIONS.pop(vieille.id, None)
+            if len(SESSIONS) >= MAX_SESSIONS:
+                return page_simple("Trop de sessions ouvertes sur ce serveur : réessayez dans quelques minutes.", 503)
+            S = nouvelle_session()
+            SESSIONS[S.id] = S
+    S.vu = time.time()
+    page = (PAGE_HTML.replace("@CSRF@", html.escape(S.csrf, quote=True))
             .replace("@VERSION@", html.escape(VERSION, quote=True))
             .replace("@ICONE@", '<link rel="icon" href="icone.png">' if fichier_icone("dbaas") else ""))
-    return Response(page, mimetype="text/html")
+    rep = Response(page, mimetype="text/html")
+    if nouvelle:
+        rep.set_cookie(nom_cookie(), S.id, httponly=True, samesite="Strict", path="/", secure=requete_https())
+    return rep
 
 
 @app.route("/app.js")
 def r_script():
-    if not acces_ok():
+    if not hote_autorise():
         return Response("", status=403)
     return Response(SCRIPT_JS, mimetype="text/javascript")
 
 
 @app.route("/" + FICHIER_CSS)
 def r_css():
-    if not acces_ok():
+    if not hote_autorise():
         return Response("", status=403)
     try:
         with open(chemin_css(), "r", encoding="utf-8") as f:
@@ -5409,7 +6732,7 @@ def r_favicon():
 @app.route("/icone.png")
 def r_icone():
     chemin = fichier_icone("dbaas")
-    if not acces_ok() or not chemin:
+    if not hote_autorise() or not chemin:
         return Response("", status=404)
     with open(chemin, "rb") as f:
         return Response(f.read(), mimetype="image/png")
@@ -5420,19 +6743,21 @@ def r_icone():
 # ----------------------------------------------------------------------
 
 @api("/api/etat")
-def r_etat():
-    E = ETAT
+def r_etat(S):
+    E = S
     with E.verrou:
         d = {"connecte": E.vault is not None,
              "app": {"nom": APP_NAME, "version": VERSION, "date": VERSION_DATE},
              "icone": bool(fichier_icone("dbaas")), "adresses": E.config.adresses(),
              "proxy_auto": re.sub(r"//[^@/]*@", "//", _PROXY_AUTO["url"]) if _PROXY_AUTO["url"] else "",
-             "config": config_client(), "journal": FICHIER_JOURNAL}
+             "config": config_client(S), "journal": FICHIER_JOURNAL, "partage": SERVEUR["partage"],
+             "expiration": int(SERVEUR["expiration"] // 60),
+             "manuelle_sans_vault": bool(E.config.get("connexionManuelleSansVault"))}
         if E.vault is not None:
             d["vault"] = {"hote": E.vault.hote, "base": E.vault.base, "ns_depart": E.vault.ns_depart}
-            d["entete"] = entete_vault()
+            d["entete"] = entete_vault(S)
             d["autres_vaults"] = list(E.autres_vaults)
-            d["onglets"] = [o.etat() for o in sorted(E.onglets.values(), key=lambda o: o.id)]
+        d["onglets"] = [o.etat() for o in sorted(E.onglets.values(), key=lambda o: o.id)]
     return d
 
 
@@ -5448,8 +6773,8 @@ def _verifier_jeton(vault, refus403):
 
 
 @api("/api/vault/connexion", ("POST",))
-def r_vault_connexion():
-    E, d = ETAT, corps()
+def r_vault_connexion(S):
+    E, d = S, corps()
     url = normaliser_url_vault(str(d.get("url") or ""))
     ns = norm_ns(str(d.get("ns") or ""))
     jeton = str(d.get("jeton") or "").strip()
@@ -5463,63 +6788,64 @@ def r_vault_connexion():
     if url.startswith("http://") and "http" not in confirmations():
         return {"question": "L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur le "
                             "réseau. Continuer ?", "drapeau": "http", "defaut": "non"}
-    ca = str(d.get("ca") or "").strip()
-    if ca and not fichier_ordinaire(ca):
-        return {"erreur": "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s" % ca,
-                "champ": "ca", "avance": True}
-    mode = str(d.get("proxy_mode") or "auto")
-    E.config.set("caFile", os.path.abspath(os.path.expanduser(ca)) if ca else "")
-    E.config.set("proxyMode", mode if mode in ("auto", "aucun", "manuel") else "auto")
-    E.config.set("proxy", str(d.get("proxy") or "").strip())
+    if not SERVEUR["partage"]:                  # serveur partagé : certificat d'entreprise et proxy dans config.json
+        ca = str(d.get("ca") or "").strip()
+        if ca and not fichier_ordinaire(ca):
+            return {"erreur": "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s" % ca,
+                    "champ": "ca", "avance": True}
+        mode = str(d.get("proxy_mode") or "auto")
+        E.config.set("caFile", os.path.abspath(os.path.expanduser(ca)) if ca else "")
+        E.config.set("proxyMode", mode if mode in ("auto", "aucun", "manuel") else "auto")
+        E.config.set("proxy", str(d.get("proxy") or "").strip())
     vault = VaultApi(url, jeton, ns, E.net)
     _verifier_jeton(vault, "Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect.")
     with E.verrou:
         E.vault = vault
     E.config.retenir_adresse(url)
-    E.config.enregistrer()
-    analyser()
+    enregistrer_config(S)
+    analyser(S)
     return {"ok": True}
 
 
 @api("/api/vault/oublier", ("POST",))
-def r_vault_oublier():
+def r_vault_oublier(S):
     url = normaliser_url_vault(str(corps().get("url") or ""))
-    if ETAT.config.adresse(url):
-        ETAT.config.oublier_adresse(url)
-        ETAT.config.enregistrer()
-    return {"adresses": ETAT.config.adresses()}
+    if S.config.adresse(url):
+        S.config.oublier_adresse(url)
+        enregistrer_config(S)
+    return {"adresses": S.config.adresses()}
 
 
-def _vault_requis():
-    if ETAT.vault is None:
+def _vault_requis(S):
+    if S.vault is None:
         raise ErreurOutil("Pas de connexion à Vault : rechargez la page.")
 
 
 @api("/api/analyser", ("POST",))
-def r_analyser():
-    _vault_requis()
-    analyser()
+def r_analyser(S):
+    _vault_requis(S)
+    analyser(S)
     return {"ok": True}
 
 
 @api("/api/inventaire")
-def r_inventaire():
-    _vault_requis()
+def r_inventaire(S):
+    _vault_requis(S)
     try:
         depuis = int(request.args.get("depuis", "-1"))
     except ValueError:
         depuis = -1
-    with ETAT.verrou:
-        if depuis == ETAT.version_inv:
+    with S.verrou:
+        if depuis == S.version_inv:
             return {"inchange": True, "version": depuis}
-        return inventaire_json()
+        return inventaire_json(S)
 
 
 @api("/api/namespaces", ("POST",))
-def r_namespaces():
+def r_namespaces(S):
     """Namespace à ajouter : du Vault de la connexion, ou d'un autre Vault (jeton en mémoire seulement)."""
-    _vault_requis()
-    E, d = ETAT, corps()
+    _vault_requis(S)
+    E, d = S, corps()
     brut = str(d.get("vault") or "")
     adresse = ACTUEL if brut == ACTUEL else normaliser_url_vault(brut)
     if adresse and adresse == E.vault.base:
@@ -5543,7 +6869,7 @@ def r_namespaces():
         vault = VaultApi(adresse, jeton, nom, E.net)
         _verifier_jeton(vault, "Jeton refusé par ce Vault (403) : jeton invalide ou expiré, ou namespace incorrect.")
         E.config.retenir_adresse(adresse, en_tete=False)
-        E.config.enregistrer()
+        enregistrer_config(S)
     with E.verrou:
         principal = vault is E.vault
         url = getattr(vault, "base", "")
@@ -5559,19 +6885,19 @@ def r_namespaces():
         if not principal:
             E.autres_vaults[url]["namespaces"] += [n for n in nouveaux if n not in E.autres_vaults[url]["namespaces"]]
         if not nouveaux:
-            return {"statut": "Namespace déjà dans l'inventaire.", "entete": entete_vault()}
-        _preparer(nouveaux, vid)
+            return {"statut": "Namespace déjà dans l'inventaire.", "entete": entete_vault(S)}
+        _preparer(S, nouveaux, vid)
         E.file += [(vault, vid, n) for n in nouveaux]
         E.total += len(nouveaux)
         E.version_inv += 1
-    _lancer_travailleurs(gen)
-    return {"ok": True, "entete": entete_vault()}
+    _lancer_travailleurs(S, gen)
+    return {"ok": True, "entete": entete_vault(S)}
 
 
 @api("/api/vaults/retirer", ("POST",))
-def r_retirer_vault():
-    _vault_requis()
-    E, url = ETAT, str(corps().get("url") or "")
+def r_retirer_vault(S):
+    _vault_requis(S)
+    E, url = S, str(corps().get("url") or "")
     with E.verrou:
         if any(o.base.vault is not None and getattr(o.base.vault, "base", "") == url for o in E.onglets.values()):
             return {"info": "Fermez d'abord les onglets ouverts sur les bases de ce Vault."}
@@ -5584,12 +6910,12 @@ def r_retirer_vault():
         E.resultats = {k: r for k, r in E.resultats.items() if k[0] != url}
         E.en_attente = set(k for k in E.en_attente if k[0] != url)
         E.version_inv += 1
-    return {"ok": True, "entete": entete_vault()}
+    return {"ok": True, "entete": entete_vault(S)}
 
 
-def base_ou_erreur(bid):
+def base_ou_erreur(S, bid):
     try:
-        b = ETAT.bases.get(int(bid))
+        b = S.bases.get(int(bid))
     except (TypeError, ValueError):
         b = None
     if b is None:
@@ -5598,15 +6924,15 @@ def base_ou_erreur(bid):
 
 
 @api("/api/bases/<int:bid>")
-def r_base(bid):
-    return fiche_json(base_ou_erreur(bid))
+def r_base(S, bid):
+    return fiche_json(S, base_ou_erreur(S, bid))
 
 
 @api("/api/bases/<int:bid>/certificat", ("POST",))
-def r_base_certificat(bid):
+def r_base_certificat(S, bid):
     """Dépôt du certificat d'autorité d'une base : rangé dans cert/<namespace>/<base>.pem (certificats publics
     seulement, en PEM), rechargé à chaque connexion. Aucune route ne sert ce dossier."""
-    base = base_ou_erreur(bid)
+    base = base_ou_erreur(S, bid)
     d = corps()
     nom = os.path.basename(str(d.get("nom") or "fichier"))[:200]
     chemin, affiche = certificat_de_la_base(base)
@@ -5620,29 +6946,29 @@ def r_base_certificat(bid):
     ranger_certificat(chemin, pems)
     return {"statut": "%d certificat(s) rangé(s) dans %s%s ; rechargé(s) à chaque connexion à cette base."
                       % (pems.count("BEGIN CERTIFICATE"), affiche, " (l'ancien est gardé en .bak)" if remplace else ""),
-            "fiche": fiche_json(base)}
+            "fiche": fiche_json(S, base)}
 
 
 @api("/api/bases/<int:bid>/certificat/retirer", ("POST",))
-def r_base_certificat_retirer(bid):
+def r_base_certificat_retirer(S, bid):
     """Le certificat déposé n'est plus utilisé : renommé en .bak (pas effacé)."""
-    base = base_ou_erreur(bid)
+    base = base_ou_erreur(S, bid)
     chemin, affiche = certificat_de_la_base(base)
     if chemin and os.path.lexists(chemin):
         os.replace(chemin, chemin + ".bak")
         statut = "%s retiré : gardé en %s.bak." % (affiche, affiche)
     else:
         statut = "Aucun certificat déposé pour cette base."
-    return {"statut": statut, "fiche": fiche_json(base)}
+    return {"statut": statut, "fiche": fiche_json(S, base)}
 
 
 # ----------------------------------------------------------------------
 # API : connexions et onglets
 # ----------------------------------------------------------------------
 
-def onglet_ou_erreur(oid):
+def onglet_ou_erreur(S, oid):
     try:
-        o = ETAT.onglets.get(int(oid))
+        o = S.onglets.get(int(oid))
     except (TypeError, ValueError):
         o = None
     if o is None:
@@ -5651,9 +6977,13 @@ def onglet_ou_erreur(oid):
 
 
 @api("/api/connecter", ("POST",))
-def r_connecter():
-    _vault_requis()
+def r_connecter(S):
     d = corps()
+    if not isinstance(d.get("manuelle"), dict):
+        _vault_requis(S)                        # la connexion manuelle se passe de Vault…
+    elif S.vault is None and not S.config.get("connexionManuelleSansVault"):
+        return {"erreur": "La connexion manuelle sans Vault est désactivée sur ce serveur "
+                          "(« connexionManuelleSansVault » dans config.json) : connectez-vous d'abord à Vault."}
     p = {"confirmations": confirmations(), "identifiants": None, "schema": "", "origine": None, "base_courante": None}
     if isinstance(d.get("manuelle"), dict):
         v = d["manuelle"]
@@ -5662,17 +6992,19 @@ def r_connecter():
         except ValueError as e:
             return {"erreur_saisie": str(e)}
         util = str(v.get("util") or "").strip()
+        if not util and base.moteur == "redis":
+            util = "default"                    # Redis : mot de passe seul (compte par défaut)
         if not util:
             return {"erreur_saisie": "Indiquez l'utilisateur."}
         p.update(base=base, compte=Compte(util, util, "manuelle", "", details="connexion manuelle"),
                  identifiants=(util, str(v.get("mdp") or "")),
                  schema=str(v.get("schema") or "").strip() if base.moteur == "oracle" else "")
     elif d.get("origine") is not None:
-        origine = onglet_ou_erreur(d.get("origine"))
+        origine = onglet_ou_erreur(S, d.get("origine"))
         p.update(base=origine.base, compte=origine.compte, origine=origine,
                  base_courante=str(d.get("base_courante") or "") or None)
     else:
-        base = base_ou_erreur(d.get("base"))
+        base = base_ou_erreur(S, d.get("base"))
         ident = d.get("identifiants")
         if isinstance(ident, dict):
             util = str(ident.get("utilisateur") or "").strip()
@@ -5692,14 +7024,14 @@ def r_connecter():
             except (TypeError, ValueError, IndexError):
                 raise ErreurOutil("Compte introuvable : relancez l'analyse (F5).")
             p.update(base=base, compte=compte)
-    return connecter(p)
+    return connecter(S, p)
 
 
 @api("/api/reprise", ("POST",))
-def r_reprise():
+def r_reprise(S):
     """Après « Le serveur renvoie vers d'autres hôtes… » : autorise ces hôtes et relance la connexion, ou abandonne
     (le mot de passe tapé éventuel est alors oublié)."""
-    E, d = ETAT, corps()
+    E, d = S, corps()
     with E.verrou:
         p = E.reprises.pop(str(d.get("reprise") or ""), None)
     if p is None:
@@ -5714,38 +7046,45 @@ def r_reprise():
     p = dict(p)
     p.pop("refus", None)
     p.pop("quand", None)
-    return connecter(p)
+    return connecter(S, p)
 
 
 @api("/api/onglets/<int:oid>")
-def r_onglet(oid):
-    return {"etat": onglet_ou_erreur(oid).etat()}
+def r_onglet(S, oid):
+    return {"etat": onglet_ou_erreur(S, oid).etat()}
 
 
 @api("/api/onglets/<int:oid>/racines")
-def r_racines(oid):
-    o = onglet_ou_erreur(oid)
+def r_racines(S, oid):
+    o = onglet_ou_erreur(S, oid)
     return {"noeuds": [noeud_json(n, o.conn) for n in o.conn.racines()]}
 
 
 @api("/api/onglets/<int:oid>/enfants", ("POST",))
-def r_enfants(oid):
-    o = onglet_ou_erreur(oid)
+def r_enfants(S, oid):
+    o = onglet_ou_erreur(S, oid)
     noeud = noeud_depuis_json(corps().get("noeud"))
     return {"noeuds": [noeud_json(n, o.conn) for n in o.conn.enfants(noeud)]}
 
 
 @api("/api/onglets/<int:oid>/modele", ("POST",))
-def r_modele(oid):
-    o = onglet_ou_erreur(oid)
+def r_modele(S, oid):
+    o = onglet_ou_erreur(S, oid)
     d = corps()
     genre = "count" if d.get("genre") == "count" else "select"
     texte = o.conn.requete_pour(noeud_depuis_json(d.get("noeud")), genre)
     return {"texte": texte, "etat": o.etat()}
 
 
+def ligne_sous_curseur(texte, position):
+    position = min(max(0, position), len(texte))
+    debut = texte.rfind("\n", 0, position) + 1
+    fin = texte.find("\n", position)
+    return texte[debut:] if fin < 0 else texte[debut:fin]
+
+
 def texte_a_executer(langage, d):
-    """Sélection, sinon bloc sous le curseur ; tout l'éditeur avec « tout »."""
+    """Sélection, sinon bloc sous le curseur (Redis : la ligne) ; tout l'éditeur avec « tout »."""
     texte = str(d.get("texte") or "")
     selection = d.get("selection")
     tout = bool(d.get("tout"))
@@ -5758,23 +7097,26 @@ def texte_a_executer(langage, d):
             position = max(0, int(d.get("position") or 0))
         except (TypeError, ValueError):
             position = 0
-        t = bloc_es_sous_curseur(texte, position) if langage == "es" else bloc_sous_curseur(texte, position)
+        if langage == "redis":
+            t = ligne_sous_curseur(texte, position)
+        else:
+            t = bloc_es_sous_curseur(texte, position) if langage == "es" else bloc_sous_curseur(texte, position)
     t = t.strip()
-    if t and langage != "sql" and tout and t.count("\n\n") > 0:
+    if t and langage not in ("sql", "redis") and tout and t.count("\n\n") > 0:
         t = bloc_es_sous_curseur(t, 0) if langage == "es" else bloc_sous_curseur(t, 0)
     return t
 
 
-def _occuper(o):
-    with ETAT.verrou:
+def _occuper(S, o):
+    with S.verrou:
         if o.occupe:
             raise ErreurOutil("Une requête est déjà en cours dans cet onglet.")
         o.occupe = True
 
 
 @api("/api/onglets/<int:oid>/executer", ("POST",))
-def r_executer(oid):
-    o = onglet_ou_erreur(oid)
+def r_executer(S, oid):
+    o = onglet_ou_erreur(S, oid)
     d = corps()
     if isinstance(d.get("texte"), str):
         o.editeur = d["texte"][:5000000]
@@ -5784,13 +7126,13 @@ def r_executer(oid):
     question = o.conn.avertissement(texte)
     if question and "ddl" not in confirmations():
         return {"question": question, "drapeau": "ddl", "defaut": "non"}
-    _occuper(o)
+    _occuper(S, o)
     if texte not in o.historique[-1:]:
         o.historique.append(texte)
         del o.historique[:-MAX_HISTORIQUE]
     t0 = time.time()
     try:
-        resultats = o.conn.executer(texte, int(ETAT.config.get("limiteLignes") or 1000))
+        resultats = o.conn.executer(texte, int(S.config.get("limiteLignes") or 1000))
         rep = {"resultats": [resultat_json(r) for r in resultats]}
     except Exception as e:
         if not isinstance(e, (HttpError, ErreurOutil)):
@@ -5802,28 +7144,28 @@ def r_executer(oid):
 
 
 @api("/api/onglets/<int:oid>/interrompre", ("POST",))
-def r_interrompre(oid):
-    onglet_ou_erreur(oid).conn.interrompre()
+def r_interrompre(S, oid):
+    onglet_ou_erreur(S, oid).conn.interrompre()
     return {"ok": True}
 
 
 @api("/api/onglets/<int:oid>/editeur", ("POST",))
-def r_editeur(oid):
+def r_editeur(S, oid):
     texte = corps().get("texte")
     if isinstance(texte, str):
-        onglet_ou_erreur(oid).editeur = texte[:5000000]
+        onglet_ou_erreur(S, oid).editeur = texte[:5000000]
     return {"ok": True}
 
 
 @api("/api/onglets/<int:oid>/ecriture", ("POST",))
-def r_ecriture(oid):
+def r_ecriture(S, oid):
     """Déverrouille (journal d'abord) ou reverrouille l'écriture de cet onglet."""
-    o = onglet_ou_erreur(oid)
+    o = onglet_ou_erreur(S, oid)
     oui = bool(corps().get("oui"))
-    _occuper(o)
+    _occuper(S, o)
     erreur = ""
     try:
-        o.conn.changer_ecriture(oui, vault_de(o.base))
+        o.conn.changer_ecriture(oui, vault_de(S, o.base))
     except Exception as e:
         erreur = message_erreur(e)
     o.occupe = False
@@ -5831,27 +7173,27 @@ def r_ecriture(oid):
 
 
 @api("/api/onglets/<int:oid>/commit", ("POST",))
-def r_commit(oid):
-    o = onglet_ou_erreur(oid)
+def r_commit(S, oid):
+    o = onglet_ou_erreur(S, oid)
     o.conn.valider()
     return {"etat": o.etat()}
 
 
 @api("/api/onglets/<int:oid>/rollback", ("POST",))
-def r_rollback(oid):
-    o = onglet_ou_erreur(oid)
+def r_rollback(S, oid):
+    o = onglet_ou_erreur(S, oid)
     o.conn.annuler_transaction()
     return {"etat": o.etat()}
 
 
 @api("/api/onglets/<int:oid>/fermer", ("POST",))
-def r_fermer(oid):
-    o = onglet_ou_erreur(oid)
+def r_fermer(S, oid):
+    o = onglet_ou_erreur(S, oid)
     if o.conn.en_transaction:
         return {"transaction": True, "etat": o.etat()}
-    with ETAT.verrou:
-        ETAT.onglets.pop(o.id, None)
-    fermer_onglet_serveur(o)
+    with S.verrou:
+        S.onglets.pop(o.id, None)
+    fermer_onglet_serveur(S, o)
     return {"ok": True}
 
 
@@ -5867,8 +7209,8 @@ def _entier(valeur, mini, maxi, defaut):
 
 
 @api("/api/parametres", ("GET", "POST"))
-def r_parametres():
-    c = ETAT.config
+def r_parametres(S):
+    c = S.config
     if request.method == "POST":
         d = corps()
         filtre = str(d.get("filtreKv") or "").strip()
@@ -5887,9 +7229,9 @@ def r_parametres():
         c.set("masquerIndexSysteme", bool(d.get("masquerIndexSysteme")))
         sep = str(d.get("separateur") or ";")
         c.set("separateur", sep if sep in (";", ",", "tab") else ";")
-        c.enregistrer()
+        enregistrer_config(S)
         apres = (c.get("lireKv"), c.get("maxSecretsKv"), c.get("filtreKv"))
-        return {"ok": True, "relancer": avant != apres and ETAT.vault is not None, "config": config_client()}
+        return {"ok": True, "relancer": avant != apres and S.vault is not None, "config": config_client(S)}
     pilotes = []
     for m in MOTEURS:
         info = PILOTES.get(m) or {"nom": PAQUETS_PIP.get(m, "?"), "version": "", "erreur": "non chargé"}
@@ -5904,7 +7246,7 @@ def r_parametres():
                        "dans sa fiche." % chemin_court(chemin_certificat_commun()),
             "verifierTlsBases": bool(c.get("verifierTlsBases")), "revoquerBaux": bool(c.get("revoquerBaux")),
             "masquerIndexSysteme": bool(c.get("masquerIndexSysteme")), "separateur": c.get("separateur") or ";",
-            "pilotes": pilotes, "commande_pip": COMMANDE_PIP}
+            "pilotes": pilotes, "commande_pip": COMMANDE_PIP, "partage": SERVEUR["partage"]}
 
 
 TEXTE_SYNTAXE = (
@@ -5923,11 +7265,22 @@ TEXTE_SYNTAXE = (
     "  GET index/_search\n  {\"query\": {\"match\": {\"message\": \"erreur\"}}, \"size\": 20}\n\n"
     "  GET _cat/indices · GET _cluster/health · POST _sql {\"query\": \"SELECT …\"}\n"
     "  Lecture seule : GET, et POST vers _search, _count, _msearch, _sql, _mget…\n\n"
+    "Redis (façon redis-cli)\n"
+    "  Une commande par ligne : ⌘Entrée / Ctrl+Entrée exécute la ligne sous le curseur (ou la sélection),\n"
+    "  avec Maj tout l'éditeur. Arguments entre \"…\" (\\n, \\\", \\xHH) ou '…' ; # en début de ligne : commentaire.\n"
+    "  GET clé · HGETALL clé · LRANGE clé 0 99 · ZRANGE clé 0 9 WITHSCORES · XRANGE flux - + COUNT 10\n"
+    "  SCAN 0 MATCH session:* COUNT 1000 · TYPE clé · TTL clé · INFO keyspace · SELECT 2\n"
+    "  KEYS, SMEMBERS et HGETALL sont lus par SCAN / SSCAN / HSCAN : le serveur n'est pas bloqué ; les\n"
+    "  listes sont limitées au nombre de lignes des Paramètres.\n"
+    "  Lecture seule : commandes de lecture seulement (GET, SCAN, INFO, CONFIG GET…). En écriture, chaque\n"
+    "  commande est immédiate ; MULTI … EXEC dans la même exécution. FLUSHDB, CONFIG SET… demandent une\n"
+    "  confirmation. SUBSCRIBE, MONITOR, AUTH, WATCH sont refusés (la connexion ne s'y prête pas).\n"
+    "  Arbre : clés regroupées par préfixe (séparateur « : »), 5000 clés parcourues par niveau.\n\n"
     "Raccourcis : F5 analyse Vault · ⌘F / Ctrl+F recherche dans l'inventaire · Alt+W ferme l'onglet.")
 
 
 @api("/api/aide")
-def r_aide():
+def r_aide(S):
     pilotes = "\n".join("%s : %s %s" % (NOMS_MOTEURS[m], (PILOTES.get(m) or {}).get("nom", "?"),
                                         (PILOTES.get(m) or {}).get("version", "") if (PILOTES.get(m) or {}).get("module")
                                         else "(absent)") for m in MOTEURS)
@@ -5938,20 +7291,26 @@ def r_aide():
 
 
 @api("/api/deconnexion", ("POST",))
-def r_deconnexion():
-    fermer_tous_onglets()
-    with ETAT.verrou:
-        ETAT.reinitialiser()
-        ETAT.reprises = {}
+def r_deconnexion(S):
+    fermer_tous_onglets(S)
+    with S.verrou:
+        S.reinitialiser()
+        S.reprises = {}
+    return {"ok": True}
+
+
+@api("/api/vivant", ("POST",))
+def r_vivant(S):
+    """Signe de vie de la page (une fois par minute) : la session reste ouverte tant qu'une page l'affiche."""
     return {"ok": True}
 
 
 @api("/api/quitter", ("POST",))
-def r_quitter():
-    fermer_tous_onglets()
-    with ETAT.verrou:
-        ETAT.reinitialiser()
-        ETAT.reprises = {}
+def r_quitter(S):
+    if SERVEUR["partage"]:
+        return {"erreur": "Sur le serveur partagé, l'outil ne s'arrête pas depuis la page : « Déconnexion » ferme "
+                          "votre session seulement."}
+    fermer_toutes_sessions()
     srv = SERVEUR.get("srv")
     if srv is not None:
         threading.Timer(0.3, srv.shutdown).start()
@@ -5991,13 +7350,14 @@ SCRIPT_JS = r""""use strict";
 const CSRF = document.querySelector('meta[name="csrf"]').getAttribute("content");
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
 const MOD = MAC ? "⌘" : "Ctrl+";
-const MOTEURS = ["postgres", "mongo", "elastic", "oracle", "mssql"];
-const NOMS_MOTEURS = {postgres: "PostgreSQL", mongo: "MongoDB", elastic: "Elasticsearch", oracle: "Oracle",
+const MOTEURS = ["postgres", "mongo", "elastic", "oracle", "mssql", "redis"];
+const NOMS_MOTEURS = {postgres: "PostgreSQL", mongo: "MongoDB", elastic: "Elasticsearch", oracle: "Oracle", redis: "Redis",
                       mssql: "SQL Server", inconnu: "Autres"};
-const SIGLES = {postgres: "PG", mongo: "MG", elastic: "ES", oracle: "OR", mssql: "MS", inconnu: "?"};
-const PORTS_DEFAUT = {postgres: "5432", mongo: "27017", elastic: "9200", oracle: "1521", mssql: "1433"};
+const SIGLES = {postgres: "PG", mongo: "MG", elastic: "ES", oracle: "OR", mssql: "MS", redis: "RD", inconnu: "?"};
+const PORTS_DEFAUT = {postgres: "5432", mongo: "27017", elastic: "9200", oracle: "1521", mssql: "1433", redis: "6379"};
 const ICONES_NOEUDS = {schema: "schema", table: "table", vue: "vue", colonne: "colonne", bases: "bases", base: "base",
-                       collection: "collection", champ: "champ", index: "index", alias: "alias"};
+                       collection: "collection", champ: "champ", index: "index", alias: "alias", prefixe: "schema",
+                       cle: "cle"};
 const HAUTEUR_LIGNE = 24;
 const ACTUEL = "__actuel__";
 
@@ -6047,6 +7407,8 @@ function texte(v) {
   return String(v);
 }
 
+let sessionFermee = false;
+
 async function api(chemin, corps) {
   const opts = {method: corps === undefined ? "GET" : "POST", headers: {"X-CSRF": CSRF},
                 credentials: "same-origin", cache: "no-store"};
@@ -6060,7 +7422,20 @@ async function api(chemin, corps) {
   } catch (e) {
     throw new Error("Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil.");
   }
-  if (rep.status === 403) throw new Error("Accès refusé par le serveur de l'outil : rouvrez l'adresse affichée au lancement.");
+  if (rep.status === 403) {
+    let d = {};
+    try { d = await rep.json(); } catch (e) { d = {}; }
+    if (d.expiree) {
+      // Session fermée côté serveur (inactivité, déconnexion, redémarrage) : on recharge, l'appel ne revient pas.
+      if (!sessionFermee) {
+        sessionFermee = true;
+        boite("Votre session est fermée (inactivité, ou redémarrage de l'outil) : ses connexions ont été fermées.\n" +
+              "La page va se recharger.", {icone: "avertissement"}).then(() => location.reload());
+      }
+      return new Promise(() => null);
+    }
+    throw new Error(d.erreur || "Accès refusé par le serveur de l'outil.");
+  }
   try {
     return await rep.json();
   } catch (e) {
@@ -6341,7 +7716,7 @@ window.addEventListener("blur", fermerMenu);
 window.addEventListener("resize", fermerMenu);
 
 /* ======================================================================
-   Coloration : requêtes (SQL, mongosh, Kibana) et JSON
+   Coloration : requêtes (SQL, mongosh, Kibana, redis-cli) et JSON
    ====================================================================== */
 
 const MOTS_SQL = ("select from where and or not in is null like ilike between join inner left right full outer cross on " +
@@ -6384,6 +7759,8 @@ function surlignerRequete(t, langage) {
     else if (langage === "mongo") {
       appliquer(cl, /\b(db|show|use)\b|\.(\w+)\s*(?=\()/g, ligne, "methode");
       appliquer(cl, /\$\w+/g, ligne, "cle");
+    } else if (langage === "redis") {
+      appliquer(cl, /^\s*[A-Za-z][\w.\-]*/g, ligne, "methode");
     } else {
       const m = RE_LIGNE_ES.exec(ligne);
       if (m) {
@@ -6396,7 +7773,8 @@ function surlignerRequete(t, langage) {
     appliquer(cl, /-?\b\d+(\.\d+)?\b/g, ligne, "nombre");
     appliquer(cl, /'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.)*"(?!\s*:)/g, ligne, "chaine",
               m => !(langage === "sql" && m[0][0] === '"'));
-    appliquer(cl, langage === "sql" ? /--.*$/g : (langage === "mongo" ? /\/\/.*$/g : /^\s*#.*$/g), ligne, "comm");
+    appliquer(cl, langage === "sql" ? /--.*$/g : (langage === "mongo" ? /\/\/.*$/g :
+                  (langage === "redis" ? /^\s*(#|\/\/).*$/g : /^\s*#.*$/g)), ligne, "comm");
     return ligneHtml(ligne, cl);
   }).join("\n");
 }
@@ -6892,7 +8270,7 @@ class VueResultats {
       if (r.colonnes.length) {
         const g = new Grille(r);
         this.grilles.push(g);
-        items.push({titre: nb === 1 ? "Résultat" : "Résultat " + this.grilles.length, noeud: g.noeud, grille: g});
+        items.push({titre: nb === 1 ? "Résultat" : (r.titre || "Résultat " + this.grilles.length), noeud: g.noeud, grille: g});
       }
       if (r.json) json = r.json;
       this.journal(r.message ? r.message + " · " + r.duree.toFixed(2) + " s" : "OK · " + r.duree.toFixed(2) + " s");
@@ -6935,6 +8313,7 @@ const INVITES = {
   sql: "SELECT …   (" + MOD + "Entrée exécute la sélection ou le bloc sous le curseur)",
   mongo: "db.getCollection(\"nom\").find({})   (" + MOD + "Entrée)",
   es: "GET index/_search\n{ \"query\": { \"match_all\": {} } }   (" + MOD + "Entrée)",
+  redis: "GET clé · HGETALL clé · SCAN 0 MATCH motif* COUNT 100   (" + MOD + "Entrée exécute la ligne sous le curseur)",
 };
 
 class Editeur {
@@ -7047,7 +8426,8 @@ class OngletUI {
     this.occupe = false;
 
     this.btnExec = bouton("Exécuter", {accent: true, icone: ["executer", "c-blanc"],
-      infobulle: "Sélection, ou bloc sous le curseur (" + MOD + "Entrée)", onclick: () => this.executer(false)});
+      infobulle: (etat.langage === "redis" ? "Sélection, ou ligne sous le curseur (" : "Sélection, ou bloc sous le curseur (") +
+                 MOD + "Entrée)", onclick: () => this.executer(false)});
     this.btnTout = bouton("Tout exécuter", {infobulle: "Tout le contenu de l'éditeur (" + MOD + "Maj+Entrée)",
       onclick: () => this.executer(true)});
     this.btnStop = bouton("Arrêter", {icone: ["stop", "c-err"], infobulle: "Interrompre la requête en cours",
@@ -7126,7 +8506,7 @@ class OngletUI {
     const couleur = ["schema", "base", "bases"].includes(n.genre) ? "mc-" + this.etat.moteur : "c-texte2";
     return {id: "o" + (++compteur), genre: n.genre, obj: n, cols: [n.nom, n.info],
             icone: [ICONES_NOEUDS[n.genre] || "champ", couleur],
-            gras: n.info === "base courante" || n.info === "schéma courant",
+            gras: /(^|· )(base courante|schéma courant)$/.test(n.info || ""),
             feuille: n.feuille, enfants: n.feuille ? [] : null, infobulles: [null, n.info || null]};
   }
 
@@ -7171,7 +8551,7 @@ class OngletUI {
   doubleObjet(n) {
     const o = n.obj;
     if (!o) return;
-    if (["table", "vue", "collection", "index", "alias"].includes(o.genre)) this.lancerModele(o, "select");
+    if (["table", "vue", "collection", "index", "alias", "cle"].includes(o.genre)) this.lancerModele(o, "select");
     else if (o.genre === "base" && this.langage === "sql") {
       if (o.nom !== this.etat.base_courante) this.ouvrirAutreBase(o.nom);
     } else if (o.genre === "colonne" || o.genre === "champ") this.editeur.inserer(o.nom);
@@ -7185,11 +8565,19 @@ class OngletUI {
     if (["table", "vue", "collection", "index", "alias"].includes(o.genre)) {
       items.push({libelle: "Afficher les premières lignes", action: () => this.lancerModele(o, "select")});
       items.push({libelle: "Compter", action: () => this.lancerModele(o, "count")}, "-");
+    } else if (this.langage === "redis" && o.genre === "cle") {
+      items.push({libelle: "Afficher la valeur", action: () => this.lancerModele(o, "select")});
+      items.push({libelle: "Taille", action: () => this.lancerModele(o, "count")}, "-");
+    } else if (this.langage === "redis" && o.genre === "prefixe") {
+      items.push({libelle: "Lister ces clés (KEYS, par SCAN)", action: () => this.lancerModele(o, "select")}, "-");
+    } else if (this.langage === "redis" && o.genre === "base") {
+      items.push({libelle: "Choisir cette base et lister des clés", action: () => this.lancerModele(o, "select")});
+      items.push({libelle: "Nombre de clés (DBSIZE)", action: () => this.lancerModele(o, "count")}, "-");
     }
     if (o.genre === "base" && this.langage === "sql" && o.nom !== this.etat.base_courante) {
       items.push({libelle: "Ouvrir cette base dans un nouvel onglet", action: () => this.ouvrirAutreBase(o.nom)});
     }
-    items.push({libelle: "Insérer le nom dans l'éditeur", action: () => this.editeur.inserer(o.nom)});
+    items.push({libelle: "Insérer le nom dans l'éditeur", action: () => this.editeur.inserer(this.langage === "redis" && o.complet ? o.complet : o.nom)});
     items.push({libelle: "Copier le nom", action: () => copierTexte(o.nom)});
     if (o.complet) items.push({libelle: "Copier le nom complet (" + o.complet + ")", action: () => copierTexte(o.complet)});
     menu(ev.clientX, ev.clientY, items);
@@ -7440,7 +8828,7 @@ async function connecter(corps, quoi, rappels) {
       if (rappels.echec) rappels.echec();
       return false;
     }
-    ajouterOnglet(d.onglet, true);
+    if (document.querySelector("header.entete")) ajouterOnglet(d.onglet, true);
     statut(d.statut, 6000);
     if (rappels.succes) rappels.succes();
     return true;
@@ -7499,8 +8887,10 @@ function dialogueIdentifiants(b) {
   util.focus();
 }
 
-function dialogueManuelle() {
-  const dl = dialogue("DBaaS Explorer - connexion manuelle", {classe: "moyen"});
+function dialogueManuelle(o) {
+  o = o || {};
+  const sansVault = !(E.etat && E.etat.connecte);
+  const dl = dialogue("DBaaS Explorer - connexion manuelle" + (sansVault ? " (sans Vault)" : ""), {classe: "moyen"});
   const c = {
     moteur: selection(MOTEURS.map(m => [m, NOMS_MOTEURS[m]])),
     url: champ({placeholder: "https://hote:9200"}),
@@ -7557,14 +8947,19 @@ function dialogueManuelle() {
   ajouter("mdp", "Mot de passe", c.mdp);
   ajouter("ca", "Certificat", el("div", {class: "pile-champs"}, caFichier, el("div", {class: "rangee"}, caNom, caRetirer)));
   const err = el("div", {class: "erreur"});
-  dl.corps.append(el("p", {class: "discret", text: "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien " +
-    "n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les " +
-    "requêtes, comme pour les autres bases."}), form, err);
+  dl.corps.append(el("p", {class: "discret", text: (sansVault
+    ? "Connexion sans Vault : adresse, compte et mot de passe tapés à la main. Rien n'est enregistré (ni l'adresse, ni le " +
+      "compte, ni le mot de passe). Le journal d'audit inscrit la connexion et les requêtes avec le compte de la base et " +
+      "l'adresse de votre poste, faute d'identité Vault."
+    : "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré (ni l'adresse, ni le " +
+      "compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les requêtes, comme pour les autres bases.")}),
+    form, err);
   const visibles = {postgres: ["hote", "port", "nom_base", "sslmode", "ca"],
                     oracle: ["hote", "port", "service", "schema", "protocole", "ca"],
                     mssql: ["hote", "port", "instance", "nom_base", "tls"],
                     mongo: ["hotes", "source_auth", "replica", "tls", "ca"],
-                    elastic: ["url", "ca"]};
+                    elastic: ["url", "ca"],
+                    redis: ["hote", "port", "nom_base", "tls", "ca"]};
   const moteurChange = () => {
     const m = c.moteur.value;
     for (const [cle, [l, v]] of Object.entries(lignes)) {
@@ -7573,8 +8968,10 @@ function dialogueManuelle() {
       v.hidden = !vis;
     }
     c.port.placeholder = m === "oracle" ? "1521 (TCP) ou 2484 (TCPS)" : (PORTS_DEFAUT[m] || "");
-    c.nom_base.placeholder = m === "mssql" ? "facultatif" : "postgres";
-    tls.l.querySelector("span").textContent = m === "mssql" ? "Exiger le chiffrement (pymssql ne vérifie pas le certificat)" : "TLS";
+    c.nom_base.placeholder = m === "mssql" ? "facultatif" : (m === "redis" ? "0 (numéro de la base)" : "postgres");
+    c.util.placeholder = m === "redis" ? "facultatif : default (Redis protégé par un mot de passe seul)" : "";
+    tls.l.querySelector("span").textContent = m === "mssql" ? "Exiger le chiffrement (pymssql ne vérifie pas le certificat)" :
+      (m === "redis" ? "TLS (certificat vérifié ; le certificat joint ne sert qu'avec TLS)" : "TLS");
     err.textContent = "";
   };
   c.moteur.addEventListener("change", moteurChange);
@@ -7604,14 +9001,15 @@ function dialogueManuelle() {
     err.textContent = "";
     if (caLecture) await caLecture;
     const v = valeurs();
-    await connecter({manuelle: v}, {libelle: (v.hote || v.hotes || v.url || "la base").trim(), compte: v.util.trim()}, {
+    await connecter({manuelle: v}, {libelle: (v.hote || v.hotes || v.url || "la base").trim(),
+                                    compte: v.util.trim() || (v.moteur === "redis" ? "default" : "")}, {
       saisie: m => { err.textContent = m; },
       echec: () => {
         ratee = true;
         E.manuelleRatee = Object.assign({}, v, {mdp: ""});
         err.textContent = "La connexion précédente n'a pas abouti : corrigez puis relancez.";
       },
-      succes: () => { reussie = true; E.manuelleRatee = null; dl.fermer(); },
+      succes: () => { reussie = true; E.manuelleRatee = null; dl.fermer(); if (o.surSucces) o.surSucces(); },
     });
     enCours = false;
     btnOk.disabled = false;
@@ -7815,7 +9213,7 @@ async function rafraichirEtat() {
     const d = await api("/api/etat");
     if (!d.erreur) {
       E.etat = d;
-      if (E.lblVault) E.lblVault.textContent = d.entete || "";
+      if (E.lblVault) E.lblVault.textContent = d.connecte ? (d.entete || "") : TEXTE_SANS_VAULT;
     }
   } catch (e) { statut(e.message); }
 }
@@ -8112,7 +9510,9 @@ async function dialogueParametres() {
                  el("td", {text: pi.version}),
                  el("td", {class: pi.present ? "c-ok" : "c-err", text: pi.present ? "présent" : "absent", title: pi.present ? null : pi.erreur})));
   }
-  dl.corps.append(...[el("div", {class: "section", text: "Analyse de Vault"}), f1,
+  dl.corps.append(...[p.partage ? el("div", {class: "bandeau", text: "Serveur partagé : ces réglages valent pour votre " +
+                        "session seulement. Les valeurs de départ viennent de config.json, sur le serveur."}) : null,
+                      el("div", {class: "section", text: "Analyse de Vault"}), f1,
                   el("div", {class: "section", text: "Bases de données"}), f2,
                   el("div", {class: "section", text: "Pilotes"}),
                   el("div", {class: "tableau-cadre"}, el("table", {class: "tableau"},
@@ -8207,6 +9607,7 @@ function formulaireVault(o) {
   const btnOk = bouton("Se connecter", {accent: true});
   btnOk.type = "submit";
   const btnAnnuler = bouton(o.dansDialogue ? "Annuler" : "Quitter", {onclick: () => o.surAnnuler()});
+  btnAnnuler.hidden = !o.dansDialogue && !!et.partage;          // serveur partagé : l'outil ne s'arrête pas d'ici
   const form = formulaire();
   ligneForm(form, "Adresse de Vault", el("div", {class: "rangee pleine"}, url, oublier));
   ligneForm(form, "Namespace", ns);
@@ -8220,8 +9621,12 @@ function formulaireVault(o) {
     el("div", {class: "discret", text: "Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec " +
       "« vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui ont fonctionné au moins une " +
       "fois sont retenues dans la liste."}),
-    el("div", {}, btnAvance), avance, erreur,
-    el("div", {class: "dialogue-bas sans-marge"}, btnAnnuler, btnOk));
+    et.partage ? null : el("div", {}, btnAvance), et.partage ? null : avance, erreur,
+    el("div", {class: "dialogue-bas sans-marge"}, btnAnnuler, btnOk),
+    o.surManuelle ? el("div", {class: "rangee sans-vault"},
+      el("span", {class: "discret", text: "Pas de jeton Vault, ou base absente de Vault ?"}),
+      bouton("Connexion manuelle…", {infobulle: "Adresse, compte et mot de passe tapés à la main, sans passer par Vault ; " +
+                                                "rien n'est enregistré", onclick: () => o.surManuelle()})) : null);
   let enCours = false;
   formEl.addEventListener("submit", async ev => {
     ev.preventDefault();
@@ -8259,7 +9664,9 @@ function afficherConnexion() {
   const app = vider(document.getElementById("app"));
   const f = formulaireVault({dansDialogue: false,
     surSucces: async () => { await rafraichirEtat(); afficherPrincipal(); },
-    surAnnuler: () => quitter(false)});
+    surAnnuler: () => quitter(false),
+    surManuelle: E.etat.manuelle_sans_vault === false ? null
+      : () => dialogueManuelle({surSucces: async () => { await rafraichirEtat(); afficherPrincipal(); }})});
   app.append(el("div", {class: "ecran-connexion"}, el("div", {class: "carte connexion"}, f.noeud)));
   setTimeout(f.focus, 0);
 }
@@ -8283,28 +9690,55 @@ function changerJeton() {
   setTimeout(f.focus, 0);
 }
 
+function connexionVault() {
+  const dl = dialogue("DBaaS Explorer - connexion à Vault", {classe: "moyen"});
+  const f = formulaireVault({dansDialogue: true, message: "Les onglets déjà ouverts restent ouverts.",
+    surAnnuler: () => dl.fermer(),
+    surSucces: async () => { dl.fermer(); await rafraichirEtat(); afficherPrincipal(); }});
+  dl.corps.append(f.noeud);
+  dl.bas.remove();
+  dl.d.addEventListener("close", f.oublierJeton);
+  dl.ouvrir();
+  setTimeout(f.focus, 0);
+}
+
 /* ======================================================================
    Écran principal
    ====================================================================== */
 
+const TEXTE_SANS_VAULT = "Sans Vault : connexions manuelles seulement (rien n'est enregistré)";
+
 function menuPrincipal(b) {
   const r = b.getBoundingClientRect();
-  menu(r.right - 240, r.bottom + 2, [
+  menu(r.right - 240, r.bottom + 2, (E.etat.connecte ? [
     {libelle: "Changer de jeton…", action: changerJeton},
     {libelle: "Ajouter un namespace…", action: dialogueNamespace},
+  ] : [{libelle: "Se connecter à Vault…", action: connexionVault}]).concat([
     "-",
     {libelle: "Syntaxe des requêtes", action: () => afficherAide("syntaxe")},
     {libelle: "Pilotes et paramètres…", action: dialogueParametres},
     {libelle: "À propos de DBaaS Explorer", action: () => afficherAide("a_propos")},
-    "-",
-    {libelle: "Quitter (arrêter l'outil)", action: () => quitter(true)},
-  ]);
+  ]).concat(E.etat.partage ? [] : ["-", {libelle: "Quitter (arrêter l'outil)", action: () => quitter(true)}]));
+}
+
+function vueSansVault() {
+  Fiche.base = null;
+  vider(Fiche.pane).append(
+    el("div", {class: "titre-fiche", text: "Connexions manuelles, sans Vault"}),
+    el("div", {class: "sous-titre", text: "Adresse, compte et mot de passe tapés à la main : rien n'est enregistré."}),
+    el("p", {class: "discret aide", text: "Le journal d'audit inscrit chaque connexion et chaque requête avec le compte de la " +
+      "base et l'adresse de votre poste, faute d'identité Vault. Connectez-vous à Vault pour voir l'inventaire des bases : " +
+      "les onglets ouverts restent ouverts."}),
+    el("div", {class: "rangee"}, bouton("Connexion manuelle…", {accent: true, onclick: () => dialogueManuelle()}),
+       bouton("Se connecter à Vault…", {onclick: () => connexionVault()})));
 }
 
 function afficherPrincipal() {
   const et = E.etat;
+  const sansVault = !et.connecte;
+  const anciens = new Map(Onglets.ui), courant = Onglets.courant;
   const app = vider(document.getElementById("app"));
-  E.lblVault = el("div", {class: "discret entete-vault", text: et.entete || ""});
+  E.lblVault = el("div", {class: "discret entete-vault", text: sansVault ? TEXTE_SANS_VAULT : (et.entete || "")});
   const btnMenu = bouton("", {classe: "btn-icone", icone: ["menu", "c-texte2"], infobulle: "Menu"});
   btnMenu.addEventListener("click", () => menuPrincipal(btnMenu));
   const entete = el("header", {class: "entete"},
@@ -8313,13 +9747,22 @@ function afficherPrincipal() {
     el("span", {class: "espaceur"}),
     bouton("Connexion manuelle…", {infobulle: "Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré",
                                     onclick: () => dialogueManuelle()}),
-    bouton("Analyser", {icone: ["actualiser", "c-texte2"], infobulle: "Relire Vault (F5)", onclick: () => lancerAnalyse()}),
+    sansVault ? bouton("Se connecter à Vault…", {icone: ["cle", "c-texte2"], onclick: () => connexionVault()})
+              : bouton("Analyser", {icone: ["actualiser", "c-texte2"], infobulle: "Relire Vault (F5)", onclick: () => lancerAnalyse()}),
     bouton("Paramètres", {icone: ["parametres", "c-texte2"], onclick: () => dialogueParametres()}),
     bouton("Déconnexion", {icone: ["deconnexion", "c-texte2"], onclick: () => deconnecter()}),
     btnMenu);
-  const gauche = el("div", {class: "gauche"}, construireInventaire(),
-    el("div", {class: "rangee"}, bouton("Ajouter un namespace…", {plat: true,
-      infobulle: "Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)", onclick: () => dialogueNamespace()})));
+  const gauche = sansVault
+    ? el("div", {class: "gauche"}, el("div", {class: "panneau-inventaire sans-vault"},
+        el("div", {class: "section", text: "Pas de connexion à Vault"}),
+        el("p", {class: "discret", text: "L'inventaire des bases apparaît après la connexion à Vault. Les onglets ouverts " +
+                                         "restent ouverts."}),
+        el("div", {class: "rangee"}, bouton("Se connecter à Vault…", {accent: true, onclick: () => connexionVault()})),
+        el("div", {class: "rangee"}, bouton("Connexion manuelle…", {onclick: () => dialogueManuelle()}))))
+    : el("div", {class: "gauche"}, construireInventaire(),
+        el("div", {class: "rangee"}, bouton("Ajouter un namespace…", {plat: true,
+          infobulle: "Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)", onclick: () => dialogueNamespace()})));
+  if (sansVault) Inv.recherche = null;
   Onglets.barre = el("div", {class: "onglets-barre", role: "tablist"});
   Onglets.contenu = el("div", {class: "onglets-contenu"});
   Fiche.pane = el("div", {class: "fiche"});
@@ -8331,9 +9774,21 @@ function afficherPrincipal() {
   E.inv = null;
   E.versionInv = -1;
   E.finVu = null;
-  vueEnsemble();
-  for (const o of et.onglets || []) ajouterOnglet(o, false);
-  sonder();
+  if (sansVault) vueSansVault(); else vueEnsemble();
+  for (const o of et.onglets || []) {
+    const ui = anciens.get(o.id);                // onglet déjà affiché : gardé tel quel (résultats compris)
+    if (ui) {
+      Onglets.ui.set(ui.id, ui);
+      Onglets.barre.append(ui.tete);
+      ui.pane.hidden = true;
+      Onglets.contenu.append(ui.pane);
+      ui.majEtat(o);
+    } else ajouterOnglet(o, false);
+  }
+  const ids = (et.onglets || []).map(o => o.id);
+  if (Onglets.ui.has(courant)) activerOnglet(courant);
+  else if (sansVault && ids.length) activerOnglet(ids[ids.length - 1]);
+  if (!sansVault) sonder();
 }
 
 async function deconnecter() {
@@ -8368,8 +9823,8 @@ document.addEventListener("keydown", ev => {
   if (!document.querySelector("header.entete") || document.querySelector("dialog[open]")) return;
   const mod = ev.metaKey || ev.ctrlKey;
   const o = Onglets.ui.get(Onglets.courant);
-  if (ev.key === "F5") { ev.preventDefault(); lancerAnalyse(); }
-  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "f" || ev.key === "F")) {
+  if (ev.key === "F5") { ev.preventDefault(); if (E.etat && E.etat.connecte) lancerAnalyse(); }
+  else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === "f" || ev.key === "F") && Inv.recherche) {
     ev.preventDefault();
     Inv.recherche.focus();
     Inv.recherche.select();
@@ -8380,6 +9835,9 @@ document.addEventListener("keydown", ev => {
 /* Durée restante des comptes temporaires */
 setInterval(() => { for (const o of Onglets.ui.values()) o.majInfo(); }, 30000);
 
+/* Signe de vie : sans nouvelles de la page, le serveur ferme la session (connexions, comptes temporaires). */
+setInterval(() => { if (!sessionFermee && E.etat) api("/api/vivant", {}).catch(() => null); }, 60000);
+
 async function demarrer() {
   let d;
   try { d = await api("/api/etat"); } catch (e) { d = {erreur: e.message}; }
@@ -8388,7 +9846,7 @@ async function demarrer() {
     return;
   }
   E.etat = d;
-  if (d.connecte) afficherPrincipal(); else afficherConnexion();
+  if (d.connecte || (d.onglets && d.onglets.length)) afficherPrincipal(); else afficherConnexion();
 }
 
 demarrer();
@@ -8406,8 +9864,8 @@ def fichier_session():
 
 
 def ecrire_session(url):
-    """Adresse à clé de l'instance en cours, dans un fichier privé (600) : relancé alors qu'il tourne déjà,
-    l'outil rouvre simplement le navigateur dessus."""
+    """Adresse de l'instance en cours, dans un fichier privé (600) : relancé alors qu'il tourne déjà, l'outil
+    rouvre simplement le navigateur dessus."""
     try:
         os.makedirs(dossier_config(), mode=0o700, exist_ok=True)
         tmp = fichier_session() + ".tmp"
@@ -8425,7 +9883,7 @@ def lire_session(port):
             return ""
         with open(fichier_session(), "r", encoding="utf-8") as f:
             url = str(json.load(f).get("url") or "")
-        if url.startswith("http://127.0.0.1:%d/?cle=" % port):
+        if url.startswith("http://127.0.0.1:%d/" % port):
             return url
     except Exception:
         pass
@@ -8469,46 +9927,56 @@ def ouvrir_navigateur(url):
 
 
 def lire_arguments(args):
-    """(port, navigateur, adresses publiques). Adresses publiques : --url-publique (répétable, ou séparées par des
-    virgules), et la variable d'environnement DBAAS_URL_PUBLIQUE."""
-    port, navigateur = PORT_DEFAUT, True
-    publiques = [x for x in (os.environ.get("DBAAS_URL_PUBLIQUE") or "").split(",") if x.strip()]
+    """{port, navigateur, publiques, expiration}. Adresses publiques : --url-publique (répétable, ou séparées par des
+    virgules), et la variable d'environnement DBAAS_URL_PUBLIQUE. Expiration : minutes sans signe de vie."""
+    r = {"port": PORT_DEFAUT, "navigateur": True, "expiration": None,
+         "publiques": [x for x in (os.environ.get("DBAAS_URL_PUBLIQUE") or "").split(",") if x.strip()]}
     i = 0
     while i < len(args):
         a = args[i]
         if a in ("--sans-navigateur", "--no-browser"):
-            navigateur = False
+            r["navigateur"] = False
             i += 1
             continue
-        if a == "--url-publique" and i + 1 < len(args):
-            publiques += [x for x in args[i + 1].split(",") if x.strip()]
+        if "=" in a and a.startswith("--"):
+            option, valeur = a.split("=", 1)
+            i += 1
+        elif a in ("--port", "--url-publique", "--expiration") and i + 1 < len(args):
+            option, valeur = a, args[i + 1]
             i += 2
-            continue
-        if a.startswith("--url-publique="):
-            publiques += [x for x in a.split("=", 1)[1].split(",") if x.strip()]
-            i += 1
-            continue
-        if a == "--port" and i + 1 < len(args):
-            valeur = args[i + 1]
-            i += 2
-        elif a.startswith("--port="):
-            valeur = a.split("=", 1)[1]
-            i += 1
         else:
             raise ValueError("Argument inconnu : %s (voir --help)" % a)
-        if not valeur.isdigit() or int(valeur) > 65535:
-            raise ValueError("Port invalide : %s" % valeur)
-        port = int(valeur)
-    return port, navigateur, [analyser_url_publique(x) for x in publiques]
+        if option == "--url-publique":
+            r["publiques"] += [x for x in valeur.split(",") if x.strip()]
+        elif option == "--port":
+            if not valeur.isdigit() or int(valeur) > 65535:
+                raise ValueError("Port invalide : %s" % valeur)
+            r["port"] = int(valeur)
+        elif option == "--expiration":
+            if not valeur.isdigit() or not 1 <= int(valeur) <= 7 * 24 * 60:
+                raise ValueError("Expiration invalide (minutes, de 1 à 10080) : %s" % valeur)
+            r["expiration"] = int(valeur)
+        else:
+            raise ValueError("Argument inconnu : %s (voir --help)" % a)
+    r["publiques"] = [analyser_url_publique(x) for x in r["publiques"]]
+    return r
+
+
+def arret_demande(_signal, _cadre):
+    raise KeyboardInterrupt                                  # SIGTERM (arrêt du service) : même fin que Ctrl+C
 
 
 def main():
-    global ETAT
     try:
-        port, navigateur, URLS_PUBLIQUES[:] = lire_arguments(sys.argv[1:])
+        args = lire_arguments(sys.argv[1:])
     except ValueError as e:
         sys.stderr.write("%s\n" % e)
         return 2
+    URLS_PUBLIQUES[:] = args["publiques"]
+    partage = bool(URLS_PUBLIQUES)                          # derrière un proxy : serveur partagé, multi-utilisateur
+    port = args["port"]
+    SERVEUR["partage"] = partage
+    SERVEUR["expiration"] = 60 * (args["expiration"] or (30 if partage else 8 * 60))
     # Avant le verrou : certificats du trousseau Mac, proxy du système, pilotes des bases, port d'écoute.
     exporter_certificats_mac()
     detecter_proxy()
@@ -8518,17 +9986,17 @@ def main():
         os.makedirs(dossier_certificats(), mode=0o700, exist_ok=True)   # cert/global.pem s'y dépose à la main
     except OSError as e:
         sys.stderr.write("Dossier %s non créé : %s\n" % (chemin_court(dossier_certificats()), e))
-    config = Config()
-    ETAT = EtatServeur(config, Network(config))
+    SERVEUR["config"] = Config()
     logging.getLogger("werkzeug").setLevel(logging.WARNING)  # pas de journal des requêtes dans le terminal
     if port_occupe(port):
         url = lire_session(port)
-        if url:
-            print("%s tourne déjà : http://127.0.0.1:%d/ (navigateur rouvert dessus)" % (APP_NAME, port))
-            if navigateur:
+        if url and not partage:
+            print("%s tourne déjà : %s (navigateur rouvert dessus)" % (APP_NAME, url))
+            if args["navigateur"]:
                 ouvrir_navigateur(url)
             return 0
-        sys.stderr.write("Le port %d est déjà pris par un autre programme : relancez avec --port N.\n" % port)
+        sys.stderr.write("Le port %d est déjà pris%s : relancez avec --port N.\n"
+                         % (port, " (une instance tourne déjà ?)" if url else " par un autre programme"))
         return 1
     try:
         srv = make_server("127.0.0.1", port, app, threaded=True)
@@ -8536,24 +10004,34 @@ def main():
         sys.stderr.write("Impossible d'écouter sur 127.0.0.1:%d (%s) : relancez avec --port N.\n" % (port, e))
         return 1
     SERVEUR["srv"], SERVEUR["port"] = srv, srv.server_port
-    url = "http://127.0.0.1:%d/?cle=%s" % (srv.server_port, JETON_ACCES)
+    url = "http://127.0.0.1:%d/" % srv.server_port
     ecrire_session(url)
     if not fichier_ordinaire(chemin_css()):
         sys.stderr.write("Attention : %s introuvable à côté du script, la page sera sans mise en forme.\n" % FICHIER_CSS)
-    print("%s %s : %s" % (APP_NAME, VERSION, url))
-    for u in URLS_PUBLIQUES:
-        print("Par le proxy : %s?cle=%s" % (u["base"], JETON_ACCES))
-    print("(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)")
+    if partage:
+        print("%s %s, serveur partagé (une session par navigateur, fermée après %d min sans nouvelles) :"
+              % (APP_NAME, VERSION, SERVEUR["expiration"] // 60))
+        for u in URLS_PUBLIQUES:
+            print("  %s" % u["base"])
+        print("Écoute locale pour le proxy : %s (Ctrl+C ou arrêt du service pour arrêter)" % url)
+    else:
+        print("%s %s, local : %s\n(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)"
+              % (APP_NAME, VERSION, url))
     sys.stdout.flush()
-    if navigateur:
+    if args["navigateur"] and not partage:
         ouvrir_navigateur(url)
+    try:
+        signal.signal(signal.SIGTERM, arret_demande)
+    except (ValueError, OSError):
+        pass
+    threading.Thread(target=nettoyer_sessions, daemon=True).start()
     installer_verrou()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        fermer_tous_onglets()                               # connexions fermées, comptes temporaires révoqués
+        fermer_toutes_sessions()                            # connexions fermées, comptes temporaires révoqués
         effacer_session()
         try:
             srv.server_close()

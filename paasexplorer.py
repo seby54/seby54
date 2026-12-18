@@ -22,7 +22,7 @@ façon Explorateur de fichiers Windows 11, pour le Mac du travail.
   listes gardées 30 s et partagées entre les vues, rien en tâche de fond, pause quand le cluster demande
   de ralentir. Les valeurs des secrets ne sont jamais téléchargées pour les lister, ni affichées.
 * Panneau « Santé » : les problèmes constatés dans un namespace, avec leur preuve et le lien vers la console.
-* Dossiers d'application dans les favoris (code AP, environnement dev / hors-prod / prod), page du dossier
+* Dossiers d'application dans les favoris (AUID, environnement dev / hors-prod / prod), page du dossier
   avec l'état, les certificats des routes (alerte 60 jours avant l'expiration) et les versions déployées ;
   « Qui contacter ? » sur la vue d'ensemble.
 * « Configuration » d'un déploiement (clic droit) : chaque variable et son origine (écrite en dur, ConfigMap,
@@ -68,9 +68,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.19"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
-VERSION_DATE = "06/12/2026"
+VERSION = "2.23"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION_DATE = "18/12/2026"
 IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform.startswith("win")
+KEY_ALT = "⌥" if IS_MAC else "Alt+"           # touches dans les textes : ⌥↑ sur Mac, Alt+↑ sur Windows
+KEY_CMD = "⌘" if IS_MAC else "Ctrl+"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -194,6 +197,35 @@ def controle_reseau():
     return problems
 
 
+def proxy_windows():
+    """Proxy saisi dans Windows (Paramètres › Réseau et Internet › Proxy) : (adresse, exceptions). Le script de
+    configuration automatique (PAC) n'est pas lu, comme sur Mac : saisir alors le proxy dans les Paramètres."""
+    if not IS_WIN:
+        return "", []
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as key:
+            def value(name):
+                try:
+                    return winreg.QueryValueEx(key, name)[0]
+                except OSError:
+                    return ""
+            server = str(value("ProxyServer") or "") if value("ProxyEnable") else ""
+            override = str(value("ProxyOverride") or "")
+    except (ImportError, OSError):
+        return "", []
+    url = ""
+    if server:
+        parts = dict(p.split("=", 1) for p in server.split(";") if "=" in p)
+        url = (parts.get("https") or parts.get("http") or "") if parts else server.split(";")[0]
+        url = url.strip()
+        if url and "://" not in url:
+            url = "http://" + url
+    bypass = [b.strip() for b in override.split(";") if b.strip() and b.strip().lower() != "<local>"]
+    return url, bypass
+
+
 def certificats_du_mac():
     """Certificats racine du Mac (Apple + ceux installés par l'entreprise dans le trousseau Système).
     Lus UNE fois au démarrage, avant la pose du verrou (après, plus aucun programme ne peut être lancé)."""
@@ -217,6 +249,8 @@ def certificats_du_mac():
 def data_dir(*parts):
     if IS_MAC:
         base = os.path.expanduser("~/Library/Application Support/" + APP_NAME)
+    elif IS_WIN:                                  # %APPDATA%\PaaS Explorer (propre au compte Windows)
+        base = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME)
     else:
         base = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "paas-explorer")
     path = os.path.join(base, *parts)
@@ -226,10 +260,14 @@ def data_dir(*parts):
 
 IAM_DEFAULT = "https://iam.cloud.ibm.com"
 CS_DEFAULT = "https://containers.cloud.ibm.com"
+IAM_PRIVATE = "https://private.iam.cloud.ibm.com"          # réseau privé IBM
+CS_PRIVATE = "https://private.containers.cloud.ibm.com"
+ACCOUNTS_DEFAULT = "https://accounts.cloud.ibm.com"   # liste des comptes (« Select an account »)
 DEFAULT_DOMAINS = ("cloud.ibm.com",)
 DEFAULT_SETTINGS = {
     "showSystemNamespaces": False, "detailsPane": True, "logTail": 500, "navWidth": 290,
     "windowGeometry": "", "useMacCerts": True, "caFile": "", "proxy": "auto", "extraDomains": [],
+    "language": "en",                 # langue de l'interface : « en » (par défaut) ou « fr »
 }
 
 
@@ -331,8 +369,24 @@ def clean_account(a):
         if console.startswith("https://"):
             out["console"] = console
         return out
-    return {"name": name, "kind": "ibm", "iamUrl": iam,
-            "csUrl": str(a.get("csUrl") or CS_DEFAULT).strip().rstrip("/")}
+    out = {"name": name, "kind": "ibm", "iamUrl": iam,
+           "csUrl": str(a.get("csUrl") or CS_DEFAULT).strip().rstrip("/")}
+    acct = str(a.get("account") or "").strip().lower()
+    if re.match(r"^[0-9a-f]{32}$", acct):          # compte choisi (« Select an account ») : pas un secret
+        out["account"] = acct
+        out["accountName"] = re.sub(r"[\x00-\x1f\x7f]", "", str(a.get("accountName") or ""))[:120]
+    cls = a.get("clusters") or []
+    if isinstance(cls, str):
+        cls = re.split(r"[\s,;]+", cls)
+    cls = [c.strip() for c in cls if c and re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", c.strip())]
+    if cls:                                         # « Cluster Kubernetes (IKS) » : seuls ces clusters, par leur nom
+        out["clusters"] = list(dict.fromkeys(cls))[:20]
+        nss = a.get("namespaces") or []
+        if isinstance(nss, str):
+            nss = re.split(r"[\s,;]+", nss)
+        out["namespaces"] = list(dict.fromkeys(n.strip().lower() for n in nss
+                                               if n and NS_RE.match(n.strip().lower())))
+    return out
 
 
 SESSION_SECRETS = {}     # nom du compte -> clé API : en mémoire seulement, jamais sur disque
@@ -450,6 +504,9 @@ class Network:
                     bypass += list((_scproxy._get_proxy_settings() or {}).get("exceptions", []))
                 except Exception:  # noqa: BLE001
                     url = ""
+            elif not url and IS_WIN:
+                url, more = proxy_windows()
+                bypass += more
         else:
             url = mode
         if not url:
@@ -690,22 +747,73 @@ def _check_server(server):
         raise CloudError(NET.refusal(u.hostname))
 
 
+class AccountChoice(CloudError):
+    """Le code donne accès à plusieurs comptes IBM Cloud : il faut en choisir un (comme « Select an account » de
+    « ibmcloud login --sso »). La session est gardée : le choix ne demande pas de nouveau code."""
+
+    def __init__(self, accounts):
+        super().__init__("Plusieurs comptes IBM Cloud : choisis celui à utiliser.", 409)
+        self.accounts = accounts            # [(identifiant, nom)]
+
+
+ACCOUNT_RE = re.compile(r"^[0-9a-f]{32}$")                       # identifiant d'un compte IBM Cloud
+CLUSTER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")    # nom ou identifiant d'un cluster
+
+
+def _kubeconfig_parts(body):
+    """Réponse de applyRBACAndGetKubeconfig (JSON, ou YAML pour les anciennes versions) → serveur, certificat,
+    jeton OIDC et jeton de renouvellement du client « kube ». Rien n'est écrit sur le disque."""
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body or "")
+    out = {"server": "", "ca": None, "id_token": "", "refresh_token": ""}
+    try:
+        js = json.loads(text)
+    except ValueError:
+        js = None
+    if isinstance(js, dict):
+        try:
+            cl = (js.get("clusters") or [{}])[0].get("cluster") or {}
+            out["server"] = str(cl.get("server") or "")
+            if cl.get("certificate-authority-data"):
+                out["ca"] = base64.b64decode(cl["certificate-authority-data"]).decode()
+            user = (js.get("users") or [{}])[0].get("user") or {}
+            cfg = (user.get("auth-provider") or {}).get("config") or {}
+            out["id_token"] = str(cfg.get("id-token") or user.get("token") or "")
+            out["refresh_token"] = str(cfg.get("refresh-token") or "")
+        except (AttributeError, IndexError, TypeError, ValueError):
+            pass
+        return out
+    out["ca"] = _ca_from_kubeconfig(text)
+    for key, field in (("server", "server"), ("id_token", "id-token"), ("refresh_token", "refresh-token")):
+        m = re.search(rf'^\s*{field}:\s*"?([^"\s]+)', text, re.M)
+        if m:
+            out[key] = m.group(1)
+    return out
+
+
 class IbmAccount:
-    """Un compte IBM Cloud, ouvert par code à usage unique (comme « ibmcloud login --sso ») ou par clé API."""
+    """Un compte IBM Cloud, ouvert par code à usage unique (comme « ibmcloud login --sso ») ou par clé API.
+    account : compte choisi (« Select an account ») ; only : seuls ces clusters (nom ou identifiant), lus un par un
+    (getCluster) sans lister le compte, comme « ibmcloud ks cluster config --cluster <nom> »."""
     demo = False
     kind = "ibm"
 
-    def __init__(self, name, apikey=None, passcode=None, iam_url=IAM_DEFAULT, cs_url=CS_DEFAULT):
+    def __init__(self, name, apikey=None, passcode=None, iam_url=IAM_DEFAULT, cs_url=CS_DEFAULT, account=None,
+                 only=None):
         self.name = name
         self.apikey = apikey or None
         self._passcode = passcode or None
         self._refresh = None
         self.iam_url = (iam_url or IAM_DEFAULT).rstrip("/")
         self.cs_url = (cs_url or CS_DEFAULT).rstrip("/")
+        self.account = account if account and ACCOUNT_RE.match(account) else None
+        self.account_name = ""
+        self.only = [c for c in (only or []) if CLUSTER_RE.match(c)]
+        self._choices = None                # comptes proposés, en attente d'un choix
         NET.declare(self.iam_url)
         NET.declare(self.cs_url)
         self._access = (None, 0.0)
         self._id_token = (None, 0.0)
+        self._kube = {}                     # cluster -> (jeton OIDC, expiration, jeton de renouvellement « kube »)
         self._oc_tokens = {}
         self._ca_cache = {}
         self._lock = threading.Lock()
@@ -716,6 +824,11 @@ class IbmAccount:
         with self._auth_lock:                   # un seul échange à la fois : les autres attendent son jeton
             return self._access_token(force)
 
+    def _iam(self, form, basic=IAM_CLI_BASIC):
+        if self.account:
+            form = dict(form, bss_account=self.account)
+        return iam_token(self.iam_url, form, basic=basic)
+
     def _access_token(self, force):
         with self._lock:
             tok, exp = self._access
@@ -723,17 +836,21 @@ class IbmAccount:
                 return tok
             code, self._passcode = self._passcode, None        # un code ne sert qu'une fois
             refresh = self._refresh
+            pending = self._choices
+        if pending and not self.account:
+            raise AccountChoice(pending)
         if self.apikey:
             js = iam_token(self.iam_url, {"grant_type": APIKEY_GRANT, "apikey": self.apikey})
         elif refresh:
             try:
-                js = iam_token(self.iam_url, {"grant_type": "refresh_token", "refresh_token": refresh},
-                               basic=IAM_CLI_BASIC)
+                js = self._iam({"grant_type": "refresh_token", "refresh_token": refresh})
             except CloudError:
                 raise CloudError("Session IBM Cloud expirée : clic droit sur le compte › Se reconnecter, "
                                  "avec un nouveau code.", 401) from None
         elif code:
-            js = iam_token(self.iam_url, {"grant_type": PASSCODE_GRANT, "passcode": code}, basic=IAM_CLI_BASIC)
+            js = self._iam({"grant_type": PASSCODE_GRANT, "passcode": code})
+            if not self.account:
+                js = self._pick_account(js)
         else:
             raise CloudError("Session IBM Cloud fermée : un nouveau code à usage unique est nécessaire.", 401)
         tok = js["access_token"]
@@ -742,21 +859,93 @@ class IbmAccount:
             self._refresh = js.get("refresh_token") or self._refresh
         return tok
 
-    def kube_id_token(self, force=False):
-        """Jeton OIDC accepté par l'API Kubernetes des clusters IKS (avec une clé API seulement)."""
-        if not self.apikey:
-            raise CloudError("Cluster Kubernetes (IKS) : la connexion par code à usage unique n'est pas prise en "
-                             "charge ; il faut une clé API pour ce type de cluster.")
+    def accounts(self, token):
+        """Comptes IBM Cloud accessibles (comme « Select an account ») : [(identifiant, nom)], 5 pages au plus."""
+        out, url = [], f"{ACCOUNTS_DEFAULT.rstrip('/')}/coe/v2/accounts"
+        NET.declare(url)
+        for _page in range(5):
+            _, _, body = _http("GET", url, {"Authorization": "Bearer " + token, "Accept": "application/json"})
+            try:
+                js = json.loads(body or b"{}")
+            except ValueError:
+                break
+            for r in js.get("resources") or []:
+                guid = str(((r.get("metadata") or {}).get("guid")) or "")
+                if ACCOUNT_RE.match(guid):
+                    out.append((guid, str(((r.get("entity") or {}).get("name")) or guid)[:120]))
+            nxt = js.get("next_url")
+            if not nxt:
+                break
+            u = urlsplit(nxt if "://" in nxt else ACCOUNTS_DEFAULT.rstrip("/") + nxt)
+            if u.scheme != "https" or u.hostname != urlsplit(ACCOUNTS_DEFAULT).hostname:
+                break
+            url = u.geturl()
+        return out
+
+    def _pick_account(self, js):
+        """Après le code : un seul compte → il est pris ; plusieurs → AccountChoice (la session est gardée)."""
+        try:
+            found = self.accounts(js["access_token"])
+        except CloudError:
+            return js                       # liste des comptes refusée : on garde la session telle quelle
+        if len(found) == 1:
+            self.account, self.account_name = found[0]
+            return self._iam({"grant_type": "refresh_token", "refresh_token": js["refresh_token"]}) \
+                if js.get("refresh_token") else js
+        if len(found) > 1:
+            with self._lock:
+                self._refresh = js.get("refresh_token") or self._refresh
+                self._choices = found
+            raise AccountChoice(found)
+        return js
+
+    def choose_account(self, guid, name=""):
+        """Compte choisi : la prochaine demande de jeton se fait pour lui (session gardée, pas de nouveau code)."""
+        if not ACCOUNT_RE.match(guid or ""):
+            raise CloudError("Identifiant de compte IBM Cloud invalide.")
         with self._lock:
-            tok, exp = self._id_token
-            if tok and not force and time.time() < exp - 120:
-                return tok
-        js = iam_token(self.iam_url, {"grant_type": APIKEY_GRANT, "apikey": self.apikey,
-                                      "response_type": "cloud_iam id_token"}, basic=IAM_KUBE_BASIC)
-        tok = js.get("id_token") or js["access_token"]
+            self.account, self.account_name = guid, name
+            self._choices = None
+            self._access = (None, 0.0)
+            self._kube.clear()
+
+    def kube_id_token(self, cluster=None, force=False):
+        """Jeton OIDC accepté par l'API Kubernetes d'un cluster IKS. Avec une clé API : échange direct. Avec un code :
+        comme « ibmcloud ks cluster config », par applyRBACAndGetKubeconfig puis renouvellement par le client
+        « kube » (une requête par heure environ, jamais en rafale)."""
+        if self.apikey:
+            with self._lock:
+                tok, exp = self._id_token
+                if tok and not force and time.time() < exp - 120:
+                    return tok
+            js = iam_token(self.iam_url, {"grant_type": APIKEY_GRANT, "apikey": self.apikey,
+                                          "response_type": "cloud_iam id_token"}, basic=IAM_KUBE_BASIC)
+            tok = js.get("id_token") or js["access_token"]
+            with self._lock:
+                self._id_token = (tok, jwt_exp(tok) or time.time() + 3000)
+            return tok
+        cid = (cluster or {}).get("id") or ""
         with self._lock:
-            self._id_token = (tok, jwt_exp(tok) or time.time() + 3000)
-        return tok
+            tok, exp, kref = self._kube.get(cid, ("", 0.0, ""))
+        if tok and not force and time.time() < exp - 120:
+            return tok
+        if kref:
+            try:
+                js = iam_token(self.iam_url, {"grant_type": "refresh_token", "refresh_token": kref},
+                               basic=IAM_KUBE_BASIC)
+                tok = js.get("id_token") or ""
+                if tok:
+                    with self._lock:
+                        self._kube[cid] = (tok, jwt_exp(tok) or time.time() + 1200,
+                                           js.get("refresh_token") or kref)
+                    return tok
+            except CloudError:
+                pass                        # renouvellement refusé : on redemande la configuration du cluster
+        parts = self.iks_kubeconfig(cid)
+        if not parts["id_token"]:
+            raise CloudError("IBM Cloud n'a pas fourni de jeton pour ce cluster Kubernetes. Vérifie tes droits "
+                             "sur le cluster (rôle IAM « Lecteur » au moins).", 403)
+        return parts["id_token"]
 
     # ---- clusters
     def _cs_get(self, path, params=None, raw=False):
@@ -770,31 +959,74 @@ class IbmAccount:
         except ValueError:
             raise CloudError(f"réponse illisible de l'API Containers : {_short(body)}") from None
 
+    def iks_kubeconfig(self, cluster_id):
+        """Comme « ibmcloud ks cluster config --cluster <nom> » : synchronise les droits (RBAC) et renvoie serveur,
+        certificat et jeton OIDC. Une requête par connexion (et par renouvellement refusé)."""
+        token = self.access_token()
+        with self._lock:
+            refresh = self._refresh or ""
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
+                   "Content-Type": "application/json"}
+        if refresh:
+            headers["X-Auth-Refresh-Token"] = refresh
+        url = f"{self.cs_url}/global/v2/applyRBACAndGetKubeconfig"
+        try:
+            _, _, body = _http("POST", url, headers, json.dumps({"cluster": cluster_id}), timeout=60)
+        except CloudError as exc:
+            if exc.status not in (404, 405):
+                raise
+            _, _, body = _http("GET", url + "?" + urlencode({"cluster": cluster_id}),
+                               {"Authorization": "Bearer " + token, "Accept": "application/json"}, timeout=60)
+        parts = _kubeconfig_parts(body)
+        with self._lock:
+            if parts["ca"]:
+                self._ca_cache[cluster_id] = parts["ca"]
+            if parts["id_token"]:
+                self._kube[cluster_id] = (parts["id_token"], jwt_exp(parts["id_token"]) or time.time() + 1200,
+                                          parts["refresh_token"])
+        return parts
+
+    @staticmethod
+    def _entry(c):
+        ctype = (c.get("type") or "").lower()
+        if ctype not in ("kubernetes", "openshift"):
+            ctype = "openshift" if "openshift" in (c.get("masterKubeVersion") or "").lower() else "kubernetes"
+        se = c.get("serviceEndpoints") or {}
+        return {
+            "id": c.get("id"), "name": c.get("name"), "type": ctype,
+            "region": c.get("region", ""), "state": c.get("state", ""),
+            "version": c.get("masterKubeVersion", ""), "provider": c.get("provider", ""),
+            "resourceGroup": c.get("resourceGroupName", ""), "workers": c.get("workerCount", ""),
+            "public": se.get("publicServiceEndpointURL") or c.get("masterURL") or "",
+            "private": se.get("privateServiceEndpointURL") or "",
+            "ingress": (c.get("ingress") or {}).get("hostname", ""),
+        }
+
     def list_clusters(self):
+        if self.only:                       # clusters nommés : lus un par un, sans le droit de lister le compte
+            out = []
+            for name in self.only:
+                try:
+                    out.append(self._entry(self._cs_get("/global/v2/getCluster", {"cluster": name}) or {}))
+                except CloudError as exc:
+                    if exc.status == 404:
+                        raise CloudError(f"Cluster « {name} » introuvable dans ce compte IBM Cloud"
+                                         + (f" ({self.account_name})" if self.account_name else "")
+                                         + " : vérifie son nom et le compte choisi.", 404) from None
+                    if exc.status == 403:
+                        raise CloudError(f"IBM Cloud refuse l'accès au cluster « {name} » (HTTP 403 : droits "
+                                         "insuffisants sur ce cluster, ou mauvais compte).", 403) from None
+                    raise
+            return sorted(out, key=lambda x: (x["type"], x["name"] or ""))
         try:
             data = self._cs_get("/global/v2/getClusters") or []
         except CloudError as exc:
             if exc.status == 403:
                 raise CloudError("IBM Cloud refuse de lister les clusters de ce compte (HTTP 403 : droits "
                                  "insuffisants). Ajoute le cluster à la main avec le bouton « Connexion » "
-                                 "(adresse du serveur + namespace).", 403) from None
+                                 "(type « Cluster OpenShift » ou « Cluster Kubernetes (IKS) »).", 403) from None
             raise
-        out = []
-        for c in data:
-            ctype = (c.get("type") or "").lower()
-            if ctype not in ("kubernetes", "openshift"):
-                ctype = "openshift" if "openshift" in (c.get("masterKubeVersion") or "").lower() else "kubernetes"
-            se = c.get("serviceEndpoints") or {}
-            out.append({
-                "id": c.get("id"), "name": c.get("name"), "type": ctype,
-                "region": c.get("region", ""), "state": c.get("state", ""),
-                "version": c.get("masterKubeVersion", ""), "provider": c.get("provider", ""),
-                "resourceGroup": c.get("resourceGroupName", ""), "workers": c.get("workerCount", ""),
-                "public": se.get("publicServiceEndpointURL") or c.get("masterURL") or "",
-                "private": se.get("privateServiceEndpointURL") or "",
-                "ingress": (c.get("ingress") or {}).get("hostname", ""),
-            })
-        return sorted(out, key=lambda x: (x["type"], x["name"] or ""))
+        return sorted((self._entry(c) for c in data), key=lambda x: (x["type"], x["name"] or ""))
 
     def cluster_ca(self, cluster_id):
         """Autorité de certification du cluster (et synchronisation du RBAC IAM, comme « ibmcloud ks cluster config »)."""
@@ -802,8 +1034,7 @@ class IbmAccount:
             return self._ca_cache[cluster_id]
         ca = None
         try:
-            body = self._cs_get("/global/v2/applyRBACAndGetKubeconfig", {"cluster": cluster_id}, raw=True)
-            ca = _ca_from_kubeconfig(body.decode("utf-8", "replace"))
+            ca = self.iks_kubeconfig(cluster_id)["ca"]
         except (CloudError, ValueError):
             pass
         if not ca:
@@ -854,7 +1085,7 @@ class IbmAccount:
     # ---- jeton pour le cluster
     def cluster_token(self, cluster, server, ca_pem=None, force=False):
         if cluster["type"] != "openshift":
-            return self.kube_id_token(force)
+            return self.kube_id_token(cluster, force)
         cached = self._oc_tokens.get(server)
         if cached and not (force and self.apikey) and time.time() < cached[1] - 60:
             return cached[0]
@@ -1968,13 +2199,13 @@ def quick_state(pods, deployments):
 
 
 _CONTACT_WORDS = ("owner", "team", "equipe", "équipe", "contact", "responsable", "support", "email", "mail",
-                  "app-code", "appcode", "code-ap", "codeap", "ap-code", "application", "requester")
+                  "app-code", "appcode", "code-ap", "codeap", "ap-code", "auid", "application", "requester")
 _CONTACT_SKIP = ("kubernetes.io/metadata.name", "pod-security", "openshift.io/sa.scc", "olm.", "openshift.io/node-selector")
 
 
 def contacts_from(meta):
     """« Qui contacter ? » : demandeur, nom, description, et étiquettes ou annotations qui parlent d'équipe,
-    de responsable, de contact ou de code AP."""
+    de responsable, de contact ou d'AUID (ancien « code AP »)."""
     meta = meta or {}
     ann, labels = meta.get("annotations") or {}, meta.get("labels") or {}
     out = []
@@ -4283,6 +4514,945 @@ class DemoKube:
     def find_console(self, fallback=""):
         return self.console
 
+# ======================================================================================
+# Langue de l'interface : anglais (par défaut) ou français
+# ======================================================================================
+# Le programme est écrit en français. En anglais, chaque texte AFFICHÉ passe par tr() : les textes eux-mêmes ne
+# changent pas dans le code (les comparaisons internes restent en français), seule leur présentation change.
+# tr() cherche : la phrase exacte, puis un modèle avec des « {} » (textes construits avec des valeurs), puis
+# phrase par phrase, puis les segments « a · b », « Libellé : valeur » et les colonnes séparées par des
+# tabulations. Une phrase sans traduction reste en français (et est notée pour les tests : TR_MISSES).
+
+LANG = {"code": "en", "shadow": False}      # shadow : (tests) traduit sans rien changer à l'écran
+TR_MISSES = set()
+_TR_SENT = re.compile(r"(?<!rév\.)(?<!\bex\.)(?<!réf\.)(?<=[.!?…])\s+(?=[A-ZÀ-ÝÉ«(“])")   # « rév. 3 » : pas une fin de phrase
+_TR_LEAD = re.compile(r"^(\s*(?:(?:[•·–\-⚠✓✗→›#]|\d+\.)\s*)*)")
+_TR_LABEL = re.compile(r"^([^:«»]{1,48}?) :(?: (.*))?$", re.S)
+_TR_FRENCH = re.compile(r"[éèêëàâùûçôîïœ«»]|\b(le|la|les|des|du|une|est|pas|sur|avec|pour|dans|aucun|aucune|"
+                        r"ou|et|au|aux|ce|cette|ces|tes|ton|ta|tu|ne|plus|tout|tous|seul|vide|nom|sans|qui|que)\b",
+                        re.I)
+_TR_PATTERNS = {}          # premier mot du modèle -> [(regex, anglais)]
+_TR_READY = {"done": False, "quiet": 0}
+_TR_VOCAB = set()          # (tests) mots français du dictionnaire absents des traductions : repèrent les oublis
+_TR_WORD = re.compile(r"[A-Za-zÀ-ÿœŒ’']{4,}")
+
+
+def set_language(code):
+    LANG["code"] = "fr" if str(code or "").lower().startswith("fr") else "en"
+
+
+def language():
+    return LANG["code"]
+
+
+def _tr_build():
+    _TR_PATTERNS.clear()
+    for fr, en in list(EN.items()):             # « ✓  Texte » : aussi trouvé sans son symbole de tête
+        lead = _TR_LEAD.match(fr).group(1)
+        if lead and en.startswith(lead.strip()):
+            EN.setdefault(fr[len(lead):], en[len(lead.strip()):].lstrip())
+    for fr, en in EN.items():
+        if "{}" not in fr:
+            continue
+        parts = fr.split("{}")
+        # modèle « faible » (« {} à {} », « {} Gio ») : ses valeurs ne peuvent pas contenir d'espace, sinon il
+        # traduirait n'importe quelle phrase mot à mot
+        weak = len(re.sub(r"[^A-Za-zÀ-ÿœŒ]", "", "".join(parts))) < 4
+        glued = [bool(re.search(r"[A-Za-zÀ-ÿœŒ]$", p)) for p in parts[:-1]]      # « risque{} » : marque du pluriel
+        groups = []
+        for i in range(len(parts) - 1):
+            if glued[i]:
+                groups.append("([sx]?)")
+            elif weak or (any(glued) and i == 0 and not parts[0]):
+                groups.append("(\\S+?)")       # nombre ou nom en tête d'un texte à pluriel : « 3 risques »
+            else:
+                groups.append("(.*?)")
+        rx = re.compile("^" + "".join(re.escape(p) + g for p, g in zip(parts, groups + [""])) + "$", re.S)
+        lit = max(parts, key=len)               # vérification rapide avant l'expression régulière
+        total = len("".join(parts))
+        first = parts[0].split(" ")[0] if " " in parts[0] else ""   # « <b>{} » : le premier mot n'est pas fini
+        _TR_PATTERNS.setdefault(first, []).append((rx, en, lit, total))
+    for lst in _TR_PATTERNS.values():          # le modèle le plus précis (le plus de texte fixe) d'abord
+        lst.sort(key=lambda x: -x[3])
+    fr_words = {w.lower() for k in EN for w in _TR_WORD.findall(k)}
+    en_words = {w.lower() for v in EN.values() for w in _TR_WORD.findall(v)}
+    _TR_VOCAB.clear()
+    _TR_VOCAB.update(fr_words - en_words)
+    _TR_READY["done"] = True
+
+
+def _tr_fill(en, groups):
+    vals = [_tr_core(g) if g else g for g in groups]
+    if re.search(r"\{\d+\}", en):
+        return re.sub(r"\{(\d+)\}", lambda m: vals[int(m.group(1))] if int(m.group(1)) < len(vals) else "", en)
+    it = iter(vals)
+    return re.sub(r"\{\}", lambda _m: next(it, ""), en)
+
+
+def _tr_pattern(s):
+    if not _TR_READY["done"]:
+        _tr_build()
+    first = s.split(" ")[0]
+    for key in ((first, "") if first else ("",)):
+        for rx, en, lit, _total in _TR_PATTERNS.get(key, ()):
+            if lit and lit not in s:
+                continue
+            m = rx.match(s)
+            if m:
+                return _tr_fill(en, m.groups())
+    return None
+
+
+def _tr_core(s, depth=0):
+    if not s or depth > 6:
+        return s
+    hit = EN.get(s)
+    if hit is not None:
+        return hit
+    if not s.strip():
+        return s
+    lead = _TR_LEAD.match(s).group(1)
+    if lead:
+        rest = s[len(lead):]
+        return lead + _tr_core(rest, depth + 1) if rest else s
+    stripped = s.rstrip()
+    if stripped != s:
+        return _tr_core(stripped, depth + 1) + s[len(stripped):]
+    if "\t" in s:
+        return "\t".join(_tr_core(x, depth + 1) for x in s.split("\t"))
+    if "  " in s:                               # colonnes alignées par des espaces (rapports, barre d'état)
+        cols = re.split(r"( {2,})", s)
+        return "".join(c if i % 2 else _tr_core(c, depth + 1) for i, c in enumerate(cols))
+    parts = _TR_SENT.split(s)
+    if len(parts) > 1:                          # plusieurs phrases : chacune à part, avant les modèles
+        return " ".join(_tr_core(x, depth + 1) for x in parts)
+    if ", " in s and len(s) < 300:              # liste « 5 cœurs de CPU réservé, 4 Gio de mémoire réservée »
+        items = s.split(", ")
+        _TR_READY["quiet"] += 1                 # simple essai : ses échecs ne sont pas des oublis
+        try:
+            done = [EN.get(x) or _tr_pattern(x) for x in items]
+        finally:
+            _TR_READY["quiet"] -= 1
+        if all(d is not None or not _TR_FRENCH.search(x) for d, x in zip(done, items)) and any(done):
+            return ", ".join(d if d is not None else x for d, x in zip(done, items))
+    p = _tr_pattern(s)
+    if p is not None:
+        return p
+    if " · " in s:
+        return " · ".join(_tr_core(x, depth + 1) for x in s.split(" · "))
+    if " — " in s:
+        return " — ".join(_tr_core(x, depth + 1) for x in s.split(" — "))
+    if " › " in s:
+        return " › ".join(_tr_core(x, depth + 1) for x in s.split(" › "))
+    m = _TR_LABEL.match(s)
+    if m:
+        lab = EN.get(m.group(1))
+        if lab is None and EN.get(m.group(1) + " :") is not None:
+            lab = EN[m.group(1) + " :"].rstrip(": ")
+        if lab is not None:
+            return lab + ":" + (" " + _tr_core(m.group(2), depth + 1) if m.group(2) is not None else "")
+    if s.endswith("…") and EN.get(s[:-1]) is not None:
+        return EN[s[:-1]] + "…"
+    if ", " in s and len(s) < 300:              # liste « a, b, c » de libellés connus
+        items = s.split(", ")
+        if all(EN.get(x) is not None or not _TR_FRENCH.search(x) for x in items) and any(EN.get(x) for x in items):
+            return ", ".join(EN.get(x, x) for x in items)
+    if len(s) < 600 and not _TR_READY["quiet"] and (_TR_FRENCH.search(s) or any(
+            w.lower() in _TR_VOCAB for w in _TR_WORD.findall(s))):
+        TR_MISSES.add(s)
+    return s
+
+
+def tr(text):
+    """Texte affiché, dans la langue choisie (anglais par défaut). Sans effet en français."""
+    if (LANG["code"] != "en" and not LANG["shadow"]) or not isinstance(text, str) or not text:
+        return text
+    hit = EN.get(text)
+    if hit is None:
+        hit = "\n".join(_tr_core(line) for line in text.split("\n")) if "\n" in text else _tr_core(text)
+    return text if LANG["shadow"] else hit
+
+
+def tr_report(text):
+    """Rapport en texte (santé, comparaison, quota, configuration…) : traduit ligne par ligne ; les lignes de
+    données (noms, valeurs, YAML) ne correspondent à aucune phrase et restent telles quelles."""
+    return tr(text)
+
+
+EN = {}
+
+# --------------------------------------------------------------------------- noyau : réseau, IBM Cloud, erreurs
+EN.update({
+    "{} {} du {} — Python {}, PySide6 {}": "{} {} of {} — Python {}, PySide6 {}",
+    "{} {} du {}": "{} {} of {}",
+    "{} n'est pas une destination autorisée.": "{} is not an allowed destination.",
+    "Seules les adresses d'IBM Cloud ({}) et les points d'accès de tes comptes sont permis : ajoute le domaine dans Paramètres › Réseau si c'est voulu.":
+        "Only IBM Cloud addresses ({}) and your accounts' endpoints are allowed: add the domain in Settings › Network if this is intended.",
+    "aucune adresse pour {}": "no address for {}",
+    "adresse refusée (https obligatoire) : {}": "address refused (https required): {}",
+    "le proxy {} refuse la connexion à {} : {}": "the proxy {} refuses the connection to {}: {}",
+    "pas de réponse": "no response",
+    "{} ne répond pas (délai dépassé)": "{} is not responding (timed out)",
+    "— si ton réseau passe par un proxy, indique-le dans Paramètres › Réseau":
+        "— if your network uses a proxy, set it in Settings › Network",
+    "connexion impossible à {} : {}{}": "cannot connect to {}: {}{}",
+    "certificat de {} refusé ({}).": "certificate of {} rejected ({}).",
+    "Si un proxy d'entreprise intercepte les connexions, indique son certificat racine (.pem) dans Paramètres › Réseau.":
+        "If a corporate proxy intercepts connections, set its root certificate (.pem) in Settings › Network.",
+    "échec TLS avec {} : {}": "TLS failure with {}: {}",
+    "erreur réseau avec {} : {}": "network error with {}: {}",
+    "HTTP {} sur {} : {}": "HTTP {} on {}: {}",
+    "réponse IAM illisible : {}": "unreadable IAM response: {}",
+    "Code à usage unique refusé par IBM Cloud : il est faux, déjà utilisé ou expiré.":
+        "One-time passcode rejected by IBM Cloud: it is wrong, already used or expired.",
+    "Prends-en un nouveau.": "Get a new one.",
+    "Code à usage unique refusé": "One-time passcode rejected",
+    "Clé API refusée": "API key rejected",
+    "{} par OpenShift : faux, déjà utilisé ou expiré.": "{} by OpenShift: wrong, already used or expired.",
+    "Serveur de connexion OpenShift introuvable sur ce cluster.": "OpenShift login server not found on this cluster.",
+    "Connexion OpenShift refusée (HTTP {}).": "OpenShift login refused (HTTP {}).",
+    "Vérifie tes droits sur le cluster.": "Check your permissions on the cluster.",
+    "Adresse de serveur invalide (https obligatoire) : {}": "Invalid server address (https required): {}",
+    "Plusieurs comptes IBM Cloud : choisis celui à utiliser.": "Several IBM Cloud accounts: choose the one to use.",
+    "Session IBM Cloud expirée : clic droit sur le compte › Se reconnecter, avec un nouveau code.":
+        "IBM Cloud session expired: right-click the account › Reconnect, with a new passcode.",
+    "Session IBM Cloud fermée : un nouveau code à usage unique est nécessaire.":
+        "IBM Cloud session closed: a new one-time passcode is needed.",
+    "Identifiant de compte IBM Cloud invalide.": "Invalid IBM Cloud account ID.",
+    "IBM Cloud n'a pas fourni de jeton pour ce cluster Kubernetes.": "IBM Cloud did not provide a token for this Kubernetes cluster.",
+    "Vérifie tes droits sur le cluster (rôle IAM « Lecteur » au moins).": "Check your permissions on the cluster (IAM “Reader” role at least).",
+    "réponse illisible de l'API Containers : {}": "unreadable Containers API response: {}",
+    "Cluster « {} » introuvable dans ce compte IBM Cloud": "Cluster “{}” not found in this IBM Cloud account",
+    " ({})": " ({})",
+    ": vérifie son nom et le compte choisi.": ": check its name and the chosen account.",
+    "Cluster « {} » introuvable dans ce compte IBM Cloud : vérifie son nom et le compte choisi.":
+        "Cluster “{}” not found in this IBM Cloud account: check its name and the chosen account.",
+    "Cluster « {} » introuvable dans ce compte IBM Cloud ({}) : vérifie son nom et le compte choisi.":
+        "Cluster “{}” not found in this IBM Cloud account ({}): check its name and the chosen account.",
+    "IBM Cloud refuse l'accès au cluster « {} » (HTTP 403 : droits insuffisants sur ce cluster, ou mauvais compte).":
+        "IBM Cloud denies access to cluster “{}” (HTTP 403: insufficient permissions on this cluster, or wrong account).",
+    "IBM Cloud refuse de lister les clusters de ce compte (HTTP 403 : droits insuffisants).":
+        "IBM Cloud refuses to list the clusters of this account (HTTP 403: insufficient permissions).",
+    "Ajoute le cluster à la main avec le bouton « Connexion » (type « Cluster OpenShift » ou « Cluster Kubernetes (IKS) »).":
+        "Add the cluster by hand with the “Connection” button (type “OpenShift cluster” or “Kubernetes cluster (IKS)”).",
+    "Ce cluster n'expose aucun point d'accès (public ou privé).": "This cluster exposes no endpoint (public or private).",
+    "Session OpenShift expirée : reconnecte-toi avec un nouveau code à usage unique.":
+        "OpenShift session expired: reconnect with a new one-time passcode.",
+    "Un code à usage unique est nécessaire pour se connecter.": "A one-time passcode is needed to connect.",
+    "Le cluster refuse ce jeton (HTTP 401) : prends un nouveau code.": "The cluster rejects this token (HTTP 401): get a new passcode.",
+    "Déjà {} logs suivis en direct sur ce cluster : arrête-en un d'abord.":
+        "Already {} live log streams on this cluster: stop one first.",
+    "Lecture seule : les modifications se font dans la console OpenShift.": "Read-only: changes are made in the OpenShift console.",
+    "session expirée ou jeton refusé : reconnecte-toi avec un nouveau code":
+        "session expired or token rejected: reconnect with a new passcode",
+    "le cluster demande de ralentir (trop de requêtes) ; abandon après {} essais.":
+        "the cluster asks to slow down (too many requests); giving up after {} attempts.",
+    "Réessaie dans une minute.": "Try again in a minute.",
+    "réponse illisible : {}": "unreadable response: {}",
+    "[verrou] modules interdits déjà chargés :": "[lock] forbidden modules already loaded:",
+    "[verrou] adresse non autorisée : {}:{}": "[lock] address not allowed: {}:{}",
+    "[verrou] connexion refusée : {}": "[lock] connection refused: {}",
+    "<masqué>": "<hidden>",
+    "<masqué : {} octets>": "<hidden: {} bytes>",
+    "<clé privée masquée : {} caractères>": "<private key hidden: {} characters>",
+    "<{} caractères>": "<{} characters>",
+    "<binaire, {} caractères>": "<binary, {} characters>",
+    "Running (non prêt)": "Running (not ready)",
+    "Compte de démonstration": "Demo account",
+    "démo": "demo",
+})
+
+# --------------------------------------------------------------------------- noyau : colonnes, types, santé
+EN.update({
+    "Prêt": "Ready", "Prêts": "Ready", "Redémarrages": "Restarts", "Nœud": "Node", "Nœuds": "Nodes", "À jour": "Up to date",
+    "Désirés": "Desired", "Propriétaire": "Owner", "Complétions": "Completions", "Durée": "Duration",
+    "Dernière exécution": "Last run", "Hôtes": "Hosts", "Hôte": "Host", "Pods ciblés": "Targeted pods", "Clés": "Keys",
+    "Réplicas": "Replicas", "Utilisé / commandé": "Used / provisioned", "Non prêts": "Not ready", "Capacité": "Capacity",
+    "Règles": "Rules", "Rôle": "Role", "Rôles": "Roles", "Mémoire": "Memory", "Réclamé par": "Claimed by",
+    "Récupération": "Reclaim", "Défaut": "Default", "Événements": "Events", "Réseau": "Network", "Accès": "Access",
+    "Âge": "Age", "Nom": "Name", "Demandé par": "Requested by", "Description": "Description", "Création": "Creation",
+    "(tous les pods)": "(all pods)", "Pods sans propriétaire": "Pods without owner",
+    "Critique": "Critical", "Alerte": "Warning", "Risque": "Risk",
+    "CPU réservé": "reserved CPU", "mémoire réservée": "reserved memory", "limite mémoire": "memory limit",
+    "nom du pod": "pod name", "nom du nœud": "node name", "adresse IP du pod": "pod IP address",
+    "adresse IP du nœud": "node IP address", "compte de service": "service account",
+    "Chaîne de livraison": "Delivery pipeline", "Déploiement (ArgoCD)": "Deployment (ArgoCD)", "Qualité": "Quality",
+    "Code source": "Source code", "Pipelines (GitLab CI)": "Pipelines (GitLab CI)", "Secrets (Vault)": "Secrets (Vault)",
+    "Tickets (ServiceNow)": "Tickets (ServiceNow)", "Supervision": "Monitoring", "Documentation": "Documentation",
+    "Autre lien": "Other link", "Lien": "Link",
+    "L'adresse doit commencer par https://": "The address must start with https://",
+    "L'adresse ne doit pas contenir d'espace.": "The address must not contain spaces.",
+    "Pas d'identifiant dans l'adresse (https://utilisateur@…) : la connexion se fait dans le navigateur.":
+        "No user name in the address (https://user@…): you sign in in the browser.",
+    "L'adresse contient un jeton, un mot de passe ou une signature : enlève-le, la connexion se fait dans le navigateur.":
+        "The address contains a token, a password or a signature: remove it, you sign in in the browser.",
+    "Un seul réplica": "Single replica", "Pas de sonde de disponibilité": "No readiness probe",
+    "Pas de sonde de vie": "No liveness probe", "Image en :latest ou sans version": "Image tagged :latest or without version",
+    "Pas de limite mémoire ou de réservation": "No memory limit or request", "Service sans pod prêt": "Service without ready pod",
+    "{} pod{} en échec": "{0} failed pod{1}",
+    "pas prêts :": "not ready:",
+    "révision {} · {}": "revision {} · {}",
+    "révision {} ·": "revision {} ·",
+    "Pods créés": "Pods created", "clés": "keys",
+    "contenu ou réglages modifiés": "content or settings changed",
+    "Mise à l'échelle": "Scaling", "Mise à jour du modèle": "Template update", "même image, réglages modifiés": "same image, settings changed",
+    "Redémarrage": "Restart", "Nouvelle version": "New version", "Modification": "Change",
+    "conteneur {} : {} (code {}) · {} redémarrage(s) en tout": "container {}: {} (code {}) · {} restart(s) in total",
+    "Aucun pod prêt derrière ce service": "No ready pod behind this service",
+    "Comparaison du namespace {} ({}) : photo du {} → maintenant": "Comparison of namespace {} ({}): snapshot of {} → now",
+    "Les valeurs des secrets ne sont jamais enregistrées : seuls leur type et leur nombre de clés sont comparés.":
+        "Secret values are never saved: only their type and number of keys are compared.",
+    "Aucune différence.": "No difference.",
+    "ajouté": "added", "supprimé": "removed", "modifié": "changed",
+    "… et {} autres": "… and {} more",
+    "{} cœur": "{} core", "il y a {}": "{} ago",
+    "Limite mémoire : {}": "Memory limit: {}", "Aucune limite mémoire": "No memory limit",
+    "Pod {} : le conteneur {} ne démarre pas": "Pod {}: container {} does not start",
+    "Pod {} : tué faute de mémoire": "Pod {}: killed for lack of memory",
+    "Conteneur {} arrêté par manque de mémoire (OOMKilled) {} · {} redémarrage{}":
+        "Container {} stopped for lack of memory (OOMKilled) {} · {} restart{}",
+    "Conteneur {} : {} redémarrages": "Container {}: {} restarts",
+    "Dernier arrêt : {} (code {}) {}": "Last stop: {} (code {}) {}",
+    "Pod {} : a redémarré récemment": "Pod {}: restarted recently",
+    "Conteneur {} : {} (code {}) {} · {} redémarrage{}": "Container {}: {} (code {}) {} · {} restart{}",
+    "Pod {} : bloqué au démarrage": "Pod {}: stuck at startup",
+    "Pod {} : en échec": "Pod {}: failed",
+    "(expulsé du nœud)": "(evicted from the node)",
+    "Pod {} : mémoire à {} de sa limite": "Pod {}: memory at {} of its limit",
+    "{} utilisés sur {}.": "{} used of {}.",
+    "Au-delà de la limite, le pod est tué (OOMKilled).": "Beyond the limit, the pod is killed (OOMKilled).",
+    "{} {} : déploiement bloqué": "{} {}: rollout stuck",
+    "{}/{} pods prêts · délai de déploiement dépassé": "{}/{} pods ready · rollout deadline exceeded",
+    "{} {} : aucun pod prêt": "{} {}: no ready pod",
+    "0/{} pods prêts": "0/{} pods ready",
+    "{} {} : {}/{} pods prêts": "{} {}: {}/{} pods ready",
+    "{} utilisés sur {} commandés (quota « {} »).": "{} used of {} provisioned (quota “{}”).",
+    "{} utilisés sur {} commandés (quota « {} »)": "{} used of {} provisioned (quota “{}”)",
+    "Plus aucun pod ne peut être créé ou mis à jour.": "No pod can be created or updated any more.",
+    "La prochaine mise à jour de {} sera bloquée par le quota": "The next update of {} will be blocked by the quota",
+    "Pendant la mise à jour, il faut {} pod{} de plus, soit {} de {} ; il reste {} sur {} commandés (quota « {} »).":
+        "During the update, {0} more pod{1} are needed, i.e. {2} of {3}; {4} of {5} provisioned remain (quota “{6}”).",
+    "Route {} : certificat expiré": "Route {}: certificate expired",
+    "Expiré le {} · {}": "Expired on {} · {}",
+    "Route {} : certificat qui expire dans {} jour{}": "Route {}: certificate expiring in {} day{}",
+    "Expiration le {} · {}": "Expires on {} · {}",
+    "Service {} : aucun pod prêt derrière": "Service {}: no ready pod behind it",
+    "{} pod{} non prêt{}": "{0} pod{1} not ready",
+    "Aucun pod ne correspond au sélecteur": "No pod matches the selector",
+    "La route {} ne répond plus": "Route {} no longer responds",
+    "Job {} : en échec": "Job {}: failed",
+    "{} {} : pods non créés (quota dépassé)": "{} {}: pods not created (quota exceeded)",
+    "{} {} : volume non monté": "{} {}: volume not mounted",
+    "{} {} : sonde en échec": "{} {}: probe failing",
+    "{} fois, dernière {}": "{} times, last {}",
+    "1 seul pod : un redémarrage de nœud ou une mise à jour coupe l'application":
+        "Only 1 pod: a node restart or an update interrupts the application",
+    "(namespace indiqué en prod)": "(namespace marked as prod)",
+    "(environnement non indiqué : considéré comme de la prod)": "(environment not set: treated as prod)",
+    "Conteneur {} : le trafic arrive sur le pod avant qu'il soit prêt": "Container {}: traffic reaches the pod before it is ready",
+    "Conteneur {} : un conteneur bloqué n'est pas redémarré automatiquement": "Container {}: a stuck container is not restarted automatically",
+    "Conteneur {} : {} — on ne sait pas exactement quelle version tourne": "Container {}: {} — the running version is not known exactly",
+    "réservation CPU": "CPU request", "réservation mémoire": "memory request",
+})
+
+# --------------------------------------------------------------------------- noyau : quotas (GreenOps), rapports
+EN.update({
+    "Autoscaling non lisible avec tes droits : le maximum de pods retenu est le nombre de réplicas actuel.":
+        "Autoscaling not readable with your permissions: the maximum number of pods used is the current replica count.",
+    "{} daemonset(s) non compté(s) : leur nombre de pods dépend des nœuds.": "{} daemonset(s) not counted: their pod count depends on the nodes.",
+    "Quota non lisible avec tes droits : impossible de comparer avec ce qui est commandé.":
+        "Quota not readable with your permissions: cannot compare with what is provisioned.",
+    "Consommation non disponible (métriques non lisibles).": "Consumption not available (metrics not readable).",
+    "{} volume(s) demandé(s)": "{} volume(s) requested",
+    "pendant l'exécution": "while running", "pod seul": "standalone pod",
+    "pods au maximum + mise à jour du plus gros": "maximum pods + update of the largest",
+    "réservé aujourd'hui + mise à jour du plus gros": "reserved today + update of the largest",
+    "pas de quota sur cette ressource": "no quota on this resource",
+    "trop bas : il manque {}": "too low: {} missing",
+    "rendable sans risque : {}": "can be safely released: {}",
+    "bien dimensionné": "well sized",
+    "les pods réservent {} fois ce qu'ils consomment en ce moment (photo du moment, à confirmer sur plusieurs semaines)":
+        "the pods reserve {} times what they consume right now (snapshot, to be confirmed over several weeks)",
+    "Demande de modification du quota du namespace {} (cluster {}) — relevé le {}":
+        "Quota change request for namespace {} (cluster {}) — taken on {}",
+    "%d/%m/%Y à %H:%M": "%m/%d/%Y at %H:%M",
+    "photo du %d/%m/%Y à %H:%M": "snapshot of %m/%d/%Y at %H:%M",
+    "Aucune modification proposée : le quota correspond au besoin calculé.": "No change proposed: the quota matches the calculated need.",
+    "Quota « {} » :": "Quota “{}”:",
+    "{} : {} → {}   ({} ; besoin calculé {} + marge {})": "{}: {} → {}   ({}; calculated need {} + margin {})",
+    "Détail du calcul (pods au maximum, réservation par pod) :": "Calculation details (maximum pods, request per pod):",
+    "+ {} pendant la mise à jour": "+ {} during the update",
+    "Relevé par {} {} (lecture seule).": "Taken by {} {} (read-only).",
+    "Santé du namespace {} — cluster {} — relevé le {}": "Health of namespace {} — cluster {} — taken on {}",
+    "{} critique(s), {} alerte(s), {} risque(s)": "{} critical, {} warning(s), {} risk(s)",
+    "Rien à signaler.": "Nothing to report.",
+    "{} ({}) : expire le {}": "{} ({}): expires on {}",
+    "{} expiré le {}": "{} expired on {}",
+    "{} expire dans {} jour{} ({})": "{} expires in {} day{} ({})",
+    "OK · {} certificat{}, prochaine expiration le {}": "OK · {} certificate{}, next expiry on {}",
+    "dossier vide temporaire": "temporary empty folder",
+    "infos du pod (étiquettes, annotations…)": "pod info (labels, annotations…)",
+    "infos du pod": "pod info",
+    "dossier du nœud {}": "node folder {}",
+    "jeton du compte de service": "service account token",
+    "Rôle Vault": "Vault role", "(avec un modèle)": "(with a template)", "(au démarrage seulement)": "(at startup only)",
+    "Les valeurs des secrets ne sont jamais lues : seuls le nom du secret et la clé sont affichés.":
+        "Secret values are never read: only the secret name and the key are shown.",
+    "Liste des {} refusée par le cluster : leur présence n'est pas vérifiée.": "List of {} refused by the cluster: their presence is not checked.",
+    "et des": "and",
+    "⚠ {} problème{} (le pod ne démarrera pas tant qu'il manque un élément obligatoire) :":
+        "⚠ {} problem{} (the pod will not start while a required item is missing):",
+    "Compte de service : {}": "Service account: {}",
+    "Secrets de téléchargement d'image : {}": "Image pull secrets: {}",
+    "Conteneur {}« {} » — {}": "Container {}“{}” — {}",
+    "Variables : aucune": "Variables: none",
+    "(toutes ses clés)": "(all its keys)", "(tout le ConfigMap)": "(whole ConfigMap)",
+    "ConfigMap {} (tout le ConfigMap)": "ConfigMap {} (whole ConfigMap)",
+    "Secret {} (toutes ses clés)": "Secret {} (all its keys)",
+    "(remplacée plus bas)": "(overridden below)",
+    "Fichiers montés ({})": "Mounted files ({})",
+    "écrite dans le déploiement": "written in the deployment",
+    "noms et valeurs jamais lus": "names and values never read",
+    "{} clé{}, noms et valeurs jamais lus": "{} key{}, names and values never read",
+    "(Vault : remplacée au démarrage)": "(Vault: replaced at startup)",
+    "clé « {} » absente du ConfigMap {}": "key “{}” missing from ConfigMap {}",
+    "(absente : facultative, la variable n'est pas posée)": "(missing: optional, the variable is not set)",
+    "(calculée : {})": "(computed: {})",
+    "volume « {} » déclaré mais monté dans aucun conteneur": "volume “{}” declared but mounted in no container",
+    "secret de téléchargement d'image": "image pull secret",
+    "conteneur {} : toutes ses clés en variables": "container {}: all its keys as variables",
+    "conteneur {} : monté dans {}": "container {}: mounted in {}",
+    "(préfixe {})": "(prefix {})",
+    "le ConfigMap": "the ConfigMap", "le Secret": "the Secret", "le volume persistant": "the persistent volume",
+    "Où est utilisé {} « {} » — namespace {} ({})": "Where {} “{}” is used — namespace {} ({})",
+    "Aucun déploiement, statefulset, daemonset, deploymentconfig, cronjob ni job ne l'utilise dans ce namespace.":
+        "No deployment, statefulset, daemonset, deploymentconfig, cronjob or job uses it in this namespace.",
+    "Il peut encore servir à un opérateur, à un outil extérieur ou à un pod lancé à la main.":
+        "It may still be used by an operator, an external tool or a pod started by hand.",
+    "demande mémoire": "memory request",
+    "{} à {}": "{} to {}",
+    "réplicas (mise à l'échelle auto)": "replicas (autoscaling)", "réplicas": "replicas",
+    "sonde de disponibilité": "readiness probe", "sonde de démarrage": "startup probe", "sonde de vie": "liveness probe",
+    "clé {}": "key {}", "nombre de clés": "number of keys", "hôte": "host", "aucun": "none", "aucune": "none",
+    "certificat dans la route": "certificate in the route", "accès": "access", "commandé : {}": "provisioned: {}",
+    "Seules les différences sont affichées.": "Only differences are shown.",
+    "Les valeurs des secrets ne sont jamais lues : seuls leur présence, leur type et leur nombre de clés sont comparés.":
+        "Secret values are never read: only their presence, type and number of keys are compared.",
+    "{} écart{} attendu{} masqué": "{0} expected difference{1} hidden",
+    "(nom du namespace ou de l'environnement dans la valeur).": "(namespace or environment name in the value).",
+    "Résumé : {} objet{} différent{} · {} seulement dans A · {} seulement dans B · {} identique{}":
+        "Summary: {0} differing object{1} · {3} only in A · {4} only in B · {5} identical",
+    "Aucune différence de configuration.": "No configuration difference.",
+    "Seulement dans A ({})": "Only in A ({})", "Seulement dans B ({})": "Only in B ({})",
+    "{}lignes différentes :": "{}differing lines:",
+    "{}… et {} autre{}": "{}… and {} more",
+    "{} installé.": "{} installed.",
+    "Accès : kubectl -n {} port-forward svc/{} 8080:80": "Access: kubectl -n {} port-forward svc/{} 8080:80",
+    "Chart Helm pour {}": "Helm chart for {}",
+})
+
+# --------------------------------------------------------------------------- vues : vue d'ensemble, santé, GreenOps, revue, changements
+EN.update({
+    "plus": "more", "nécessaire {}": "needed {}", "Enregistrer sous": "Save as", "Ce dossier est vide.": "This folder is empty.",
+    "En erreur": "Failed", "Terminés": "Completed", "En cours": "Running", "En attente": "Pending", "Manquant": "Missing",
+    "Commandé (quota) : {}": "Provisioned (quota): {}", "Nécessaire (calculé, marge comprise) : {}": "Needed (calculated, margin included): {}",
+    "Réservé par les pods : {}": "Reserved by the pods: {}", "Consommé en ce moment : {}": "Consumed right now: {}",
+    "Sélectionne un élément pour afficher ses détails.": "Select an item to show its details.",
+    "Glisser pour changer la largeur · double-clic : largeur d'origine": "Drag to change the width · double-click: original width",
+    "Aucune donnée": "No data", "Aucun {}": "No {}",
+    "{} : {}/{} réplicas prêts — {}": "{}: {}/{} replicas ready — {}",
+    "opérationnel": "operational", "dégradé": "degraded", "arrêté (0 réplica)": "stopped (0 replicas)",
+    "Liens de « {} » :": "Links of “{}”:",
+    "commandé {}": "provisioned {}", "pas de quota": "no quota", "(proposé : {})": "(proposed: {})",
+    "Commandé (quota)": "Provisioned (quota)", "Réservé": "Reserved", "Consommé (maintenant)": "Consumed (now)",
+    "Nécessaire (calculé)": "Needed (calculated)", "Rendable sans risque": "Can be safely released",
+    "Commandé": "Provisioned", "Nécessaire": "Needed", "Consommé": "Consumed",
+    "Copier pour la demande Terraform": "Copy for the Terraform request",
+    "Texte prêt à coller : valeurs actuelles et proposées du quota, avec le détail du calcul.":
+        "Text ready to paste: current and proposed quota values, with the calculation details.",
+    "Commandé, nécessaire, réservé, consommé": "Provisioned, needed, reserved, consumed",
+    "Une ligne par ressource du quota ; survole une ligne pour toutes les valeurs.": "One line per quota resource; hover a line for all values.",
+    "Mémoire nécessaire par appli": "Memory needed per app", "pods au maximum × réservation par pod": "maximum pods × request per pod",
+    "CPU nécessaire par appli": "CPU needed per app",
+    "Rien à calculer : aucune appli dans ce namespace.": "Nothing to calculate: no app in this namespace.",
+    "Aucune appli.": "No app.", "Pas de quota lisible sur ce namespace : seul le besoin est calculé.":
+        "No readable quota on this namespace: only the need is calculated.",
+    "Le quota correspond au besoin calculé.": "The quota matches the calculated need.",
+    "Rendable sans risque :": "Can be safely released:",
+    "Besoin = pods au maximum (autoscaling sinon réplicas) + place pour mettre à jour la plus grosse appli + cronjobs + volumes, jamais moins que ce qui est réservé aujourd'hui, avec {} de marge.":
+        "Need = maximum pods (autoscaling, otherwise replicas) + room to update the largest app + cronjobs + volumes, never less than what is reserved today, with a {} margin.",
+    "La consommation est une photo du moment.": "Consumption is a snapshot of the moment.",
+    "Pistes (à vérifier) —": "Leads (to check) —",
+    "Pods au maximum": "Maximum pods", "+ pendant sa mise à jour": "+ during its update", "Mémoire / pod": "Memory / pod",
+    "Total mémoire": "Total memory", "CPU / pod": "CPU / pod", "Total CPU": "Total CPU", "Ressource": "Resource",
+    "Constat": "Finding", "Appli": "App", "Conseil": "Advice", "Valeurs exactes": "Exact values",
+    "{} {} : {} pod(s) × {}": "{} {}: {} pod(s) × {}", "GreenOps — {}": "GreenOps — {}", "Quota trop bas :": "Quota too low:",
+    "À corriger": "To fix", "À vérifier": "To check", "Règles :": "Rules:", "Règle": "Rule", "Niveau": "Level",
+    "Environnement : {} (indiqué sur le favori)": "Environment: {} (set on the favorite)",
+    "Environnement non indiqué : considéré comme de la prod (clic droit sur le favori › Environnement pour le changer).":
+        "Environment not set: treated as prod (right-click the favorite › Environment to change it).",
+    "Rien à signaler pour les règles actives.": "Nothing to report for the active rules.",
+    "Tout est conforme aux règles actives.": "Everything complies with the active rules.",
+    "{} à corriger": "{} to fix", "{} à vérifier": "{} to check",
+    "(double-clic : ouvrir l'objet dans la console OpenShift pour corriger)": "(double-click: open the object in the OpenShift console to fix it)",
+    "Revue avant mise en prod — {}": "Pre-production review — {}",
+    "Dernières 24 h": "Last 24 h", "7 derniers jours": "Last 7 days", "30 derniers jours": "Last 30 days", "Tout": "All",
+    "Période :": "Period:", "Prendre une photo": "Take a snapshot",
+    "Enregistre sur cet ordinateur la définition des objets du namespace (sans aucune valeur de secret), pour la comparer plus tard.":
+        "Saves on this computer the definition of the namespace objects (without any secret value), to compare later.",
+    "Enregistre sur ce Mac la définition des objets du namespace (sans aucune valeur de secret), pour la comparer plus tard.":
+        "Saves on this computer the definition of the namespace objects (without any secret value), to compare later.",
+    "Idéal juste avant une livraison.": "Ideal right before a release.",
+    "Comparer avec maintenant": "Compare with now", "Supprimer…": "Delete…",
+    "Effacer cette photo de cet ordinateur (une confirmation est demandée).": "Delete this snapshot from this computer (asks for confirmation).",
+    "Effacer cette photo de ce Mac (une confirmation est demandée).": "Delete this snapshot from this computer (asks for confirmation).",
+    "aucune photo": "no snapshot",
+    "Kubernetes ne garde ses événements que quelques heures : pour remonter plus loin ou tout voir champ par champ, prends une photo avant une livraison et compare-la après.":
+        "Kubernetes keeps its events only for a few hours: to go further back or see everything field by field, take a snapshot before a release and compare it afterwards.",
+    "Aucun changement visible sur cette période.": "No visible change over this period.",
+    "Quand": "When", "Quoi": "What", "Changements — {}": "Changes — {}", "Détail": "Detail",
+    "sur {} (les {} premiers)": "of {} (the first {})", "Lignes par pod :": "Lines per pod:",
+    "{} ligne(s) affichée(s) sur {}": "{} line(s) shown of {}",
+    "Rechercher dans les logs": "Search the logs", "Suivre": "Follow", "Erreurs seulement": "Errors only",
+    "Conteneur :": "Container:", "Chargement…": "Loading…", "Chargement de {} pod(s)… ·": "Loading {} pod(s)… ·",
+    "· suivi en direct": "· live", "Lignes :": "Lines:", "Toutes": "All", "Horodatage": "Timestamps",
+    "Effacer l'affichage": "Clear the display",
+    "[PaaS Explorer] logs indisponibles : {}": "[PaaS Explorer] logs unavailable: {}",
+    "[PaaS Explorer] flux interrompu : {}": "[PaaS Explorer] stream interrupted: {}",
+    "Santé": "Health", "Copier pour le ticket": "Copy for the ticket",
+    "Copie un résumé en texte (problèmes, preuves, liens vers la console) à coller dans un ticket ou un message.":
+        "Copies a text summary (problems, evidence, console links) to paste in a ticket or a message.",
+    "✓ Rien à signaler": "✓ Nothing to report", "Réduire": "Collapse", "Afficher les {} autres": "Show the {} others",
+    "{} critique{}": "{} critical", "{} alerte{}": "{} warning{}", "{} risque{}": "{} risk{}",
+    "Logs du plantage": "Crash logs", "Logs du conteneur avant son dernier arrêt (une seule requête, au clic).":
+        "Container logs before its last stop (a single request, on click).",
+    "Ouvrir cet objet dans la console OpenShift (c'est là que l'on corrige).": "Open this object in the OpenShift console (that is where you fix it).",
+    "Console ↗": "Console ↗", "Qui contacter ?": "Who to contact?",
+    "Vue d'ensemble — {}": "Overview — {}", "{} · {} · données lues à {}": "{} · {} · data read at {}",
+    "{} non déployé(s)": "{} not deployed", "cumul des conteneurs": "sum of the containers",
+    "Pods par état": "Pods by state", "{} pods dans le namespace": "{} pods in the namespace",
+    "Réplicas prêts": "Ready replicas", "Deployments et StatefulSets": "Deployments and StatefulSets",
+    "Aucune charge de travail": "No workload", "Consommation CPU": "CPU consumption",
+    "Top 10 des pods · millicœurs (metrics-server)": "Top 10 pods · millicores (metrics-server)",
+    "Consommation mémoire": "Memory consumption", "Top 10 des pods · Mio": "Top 10 pods · MiB", "Mio": "MiB",
+    "Mémoire : {}": "Memory: {}", "CPU : {} m": "CPU: {} m",
+    "Consommation CPU / mémoire": "CPU / memory consumption",
+    "API metrics.k8s.io indisponible ou droits insuffisants sur ce namespace.": "metrics.k8s.io API unavailable or insufficient permissions on this namespace.",
+    "Objets du namespace": "Namespace objects", "Nombre d'objets par type": "Number of objects by type",
+    "Releases installées (dernière révision)": "Installed releases (last revision)",
+    "Aucune release Helm dans ce namespace": "No Helm release in this namespace",
+    "Aucune release Helm dans ce namespace.": "No Helm release in this namespace.",
+    "{}-{} · app {} · rév. {} · {}": "{}-{} · app {} · rev. {} · {}",
+    "{} — double-clic pour voir la configuration": "{} — double-click to see the configuration",
+    "Charts Helm": "Helm charts", "Aucun objet dans ce namespace.": "No object in this namespace.",
+    "Groupe": "Group", "Objet": "Object", "Type": "Type", "Statut": "Status",
+})
+
+# --------------------------------------------------------------------------- vues : onglets de texte, logs, Helm, détails
+EN.update({
+    "Copier tout": "Copy all", "Enregistrer sous…": "Save as…", "Rechercher (Entrée)": "Search (Enter)",
+    "Copié dans le presse-papiers.": "Copied to the clipboard.", "Enregistré : {}": "Saved: {}",
+    "{} occurrence(s) de « {} »": "{} occurrence(s) of “{}”", "Actualiser": "Refresh",
+    "YAML non actualisé : {}": "YAML not refreshed: {}", "Décoder les valeurs (base64)": "Decode values (base64)",
+    "Conteneur précédent": "Previous container", "Retour à la ligne": "Wrap lines", "Filtrer les lignes": "Filter lines",
+    "Enregistrer les logs…": "Save logs…", "Logs enregistrés : {}": "Logs saved: {}",
+    "Namespace {} · révision {} · statut {} · app {} · déployé le {}": "Namespace {} · revision {} · status {} · app {} · deployed on {}",
+    "Valeurs personnalisées": "Custom values", "Valeurs calculées": "Computed values", "Valeurs par défaut du chart": "Chart default values",
+    "# Aucune valeur personnalisée (valeurs par défaut du chart)": "# No custom value (chart default values)",
+    "Révision": "Revision", "Révisions": "Revisions", "Créé le": "Created on", "IP du pod": "Pod IP", "Compte de service": "Service account",
+    "Ouvre le terminal du pod dans la console OpenShift (navigateur)": "Opens the pod terminal in the OpenShift console (browser)",
+    "Manifeste": "Manifest", "Notes": "Notes", "Chart": "Chart", "Version app": "App version", "Date": "Date",
+    "Historique": "History", "Conteneurs": "Containers", "Terminal ↗": "Terminal ↗", "Logs": "Logs",
+    "Version du chart": "Chart version", "Mise à jour": "Updated", "Voir la configuration": "See the configuration",
+    "Label": "Label", "Namespace": "Namespace", "Message": "Message", "Images": "Images", "Labels": "Labels", "Sujets": "Subjects",
+})
+
+# --------------------------------------------------------------------------- fenêtre de connexion et petites fenêtres
+EN.update({
+    "Démonstration": "Demo",
+    "Annuler": "Cancel", "Enregistrer": "Save", "Se connecter": "Connect", "Continuer": "Continue", "Oui": "Yes", "OK": "OK",
+    "Nouvelle connexion": "New connection", "Nouvelle connexion…": "New connection…",
+    "Seuls le serveur et le code sont obligatoires.": "Only the server and the passcode are required.",
+    "Seuls le cluster et le code sont obligatoires.": "Only the cluster and the passcode are required.",
+    "Seuls {} et le code sont obligatoires.": "Only {} and the passcode are required.",
+    "Seul le code est obligatoire.": "Only the passcode is required.",
+    "Seul {} est obligatoire.": "Only {} is required.",
+    "Seul le serveur est obligatoire.": "Only the server is required.", "Seul le cluster est obligatoire.": "Only the cluster is required.",
+    "Avec un code, la connexion s'ouvre tout de suite.": "With a passcode, the connection opens right away.",
+    "le serveur": "the server", "le cluster": "the cluster", "le code": "the passcode",
+    "Cluster OpenShift": "OpenShift cluster", "Cluster Kubernetes (IKS)": "Kubernetes cluster (IKS)", "Compte IBM Cloud": "IBM Cloud account",
+    "Cluster Kubernetes": "Kubernetes cluster",
+    "Liste les clusters du compte, si tes droits IBM le permettent (sinon, choisis le type du cluster).":
+        "Lists the clusters of the account, if your IBM permissions allow it (otherwise, choose the cluster type).",
+    "Serveur": "Server", "Cluster": "Cluster", "Code": "Passcode", "Namespace(s)": "Namespace(s)", "Nom ": "Name ",
+    "https://…:31234   — ou colle la commande « oc login »": "https://…:31234   — or paste the “oc login” command",
+    "« Master URL » de la console IBM Cloud, ou la commande « Copy login command » de la console OpenShift collée telle quelle.":
+        "“Master URL” from the IBM Cloud console, or the “Copy login command” command from the OpenShift console pasted as is.",
+    "nom ou ID, ex. ku00ei000006   — ou colle « ibmcloud ks cluster config »": "name or ID, e.g. ku00ei000006   — or paste “ibmcloud ks cluster config”",
+    "Comme dans « ibmcloud ks cluster config --cluster <nom> ».": "As in “ibmcloud ks cluster config --cluster <name>”.",
+    "Plusieurs : séparés par des virgules.": "Several: separated by commas.",
+    "code à usage unique, jeton sha256~… ou clé API": "one-time passcode, sha256~… token or API key",
+    "code à usage unique, jeton sha256~… ou clé API (facultatif ici)": "one-time passcode, sha256~… token or API key (optional here)",
+    "Obtenir un code…": "Get a passcode…",
+    "Le code ne sert qu'une fois.": "The passcode can only be used once.",
+    "Rien de ce que tu tapes ici n'est enregistré.": "Nothing you type here is saved.",
+    "Jeton OpenShift": "OpenShift token", "Clé API": "API key", "Code à usage unique": "One-time passcode",
+    "Options facultatives": "Optional settings",
+    "Le nom affiché dans la liste.": "The name shown in the list.", "Vide : donné automatiquement.": "Empty: set automatically.",
+    "À remplir seulement si le cluster refuse de lister tes projets.": "Fill in only if the cluster refuses to list your projects.",
+    "Souvent indispensable : un cluster Kubernetes refuse en général de lister ses namespaces.":
+        "Often essential: a Kubernetes cluster usually refuses to list its namespaces.",
+    "vide : tes projets sont listés tout seuls": "empty: your projects are listed automatically",
+    "ex. ns005i000165, ns005i000166": "e.g. ns005i000165, ns005i000166",
+    "vide : choisi à la connexion s'il y en a plusieurs": "empty: chosen when connecting if there are several",
+    "Compte retenu : {}.": "Saved account: {}.",
+    "Comme « Select an account » de « ibmcloud login --sso » ; identifiant de 32 caractères.":
+        "Like “Select an account” in “ibmcloud login --sso”; 32-character ID.",
+    "Point d'accès IAM": "IAM endpoint", "Réseau IBM Cloud": "IBM Cloud network", "Public": "Public",
+    "Réseau privé IBM": "IBM private network", "réseau privé IBM": "IBM private network", "Autre…": "Other…",
+    "Console web": "Web console", "vide : trouvée toute seule (comme oc whoami --show-console)":
+        "empty: found automatically (like oc whoami --show-console)",
+    "✓  Commande « oc login » reconnue : {} remplis.": "✓  “oc login” command recognized: {} filled in.",
+    "✓  Commande « oc login » reconnue : {} rempli.": "✓  “oc login” command recognized: {} filled in.",
+    "serveur et jeton": "server and token", "serveur et code": "server and passcode", "serveur": "server", "jeton": "token", "code": "passcode",
+    "Commande « oc login » reconnue, mais sans serveur ni jeton utilisable : rien n'a été repris.":
+        "“oc login” command recognized, but without a usable server or token: nothing was taken.",
+    "✓  Commande reconnue : {} remplis.": "✓  Command recognized: {} filled in.",
+    "✓  Commande reconnue : {} rempli.": "✓  Command recognized: {} filled in.",
+    "cluster {} et namespace {}": "cluster {} and namespace {}", "cluster {}": "cluster {}", "namespace {}": "namespace {}",
+    "Commande reconnue, mais sans nom de cluster valable : rien n'a été repris.":
+        "Command recognized, but without a valid cluster name: nothing was taken.",
+    "donné d'après {} une fois saisi": "set from {} once entered", "{}   (automatique)": "{}   (automatic)",
+    "d'après {}": "from {}", "nom :": "name:", "compte :": "account:", "réseau :": "network:", "IAM :": "IAM:",
+    "namespaces :": "namespaces:", "console :": "console:",
+    "tes projets": "your projects", "choisi à la connexion": "chosen when connecting", "trouvée toute seule": "found automatically",
+    "public": "public",
+    "« {} » est réservé : choisis un autre nom.": "“{}” is reserved: choose another name.",
+    "Une autre connexion porte déjà ce nom : choisis-en un autre.": "Another connection already has this name: choose another one.",
+    "Indique l'adresse du serveur.": "Enter the server address.",
+    "L'adresse doit commencer par https:// (ex. https://c100-e.eu-de.containers.cloud.ibm.com:31234).":
+        "The address must start with https:// (e.g. https://c100-e.eu-de.containers.cloud.ibm.com:31234).",
+    "Indique le nom ou l'ID du cluster (ex. ku00ei000006).": "Enter the name or ID of the cluster (e.g. ku00ei000006).",
+    "Nom de cluster invalide : {} (lettres, chiffres, points, tirets et soulignés seulement).":
+        "Invalid cluster name: {} (letters, digits, dots, hyphens and underscores only).",
+    "Nom de namespace invalide : {} (minuscules, chiffres et tirets seulement).":
+        "Invalid namespace name: {} (lowercase letters, digits and hyphens only).",
+    "Identifiant de compte invalide : 32 caractères (chiffres et lettres a à f), ou vide pour le choisir à la connexion.":
+        "Invalid account ID: 32 characters (digits and letters a to f), or empty to choose it when connecting.",
+    "Point d'accès IAM : l'adresse doit commencer par https://": "IAM endpoint: the address must start with https://",
+    "Point d'accès Containers : l'adresse doit commencer par https://": "Containers endpoint: the address must start with https://",
+    "L'adresse de la console doit commencer par https://": "The console address must start with https://",
+    "Saisis le code (bouton « Obtenir un code… »).": "Enter the passcode (“Get a passcode…” button).",
+    "Ces adresses ne sont pas chez IBM Cloud :": "These addresses are not at IBM Cloud:",
+    "Tes codes de connexion leur seront envoyés.": "Your login passcodes will be sent to them.", "Continuer ?": "Continue?",
+    "Tes codes de connexion leur seront envoyés. Continuer ?": "Your login passcodes will be sent to them. Continue?",
+    "https://…   (pour les pipelines, l'adresse du projet GitLab suffit)": "https://…   (for pipelines, the GitLab project address is enough)",
+    "Automatique (d'après l'adresse)": "Automatic (from the address)", "Nom :": "Name:", "Adresse :": "Address:", "Type :": "Type:",
+    "ex. : Pipeline de livraison (facultatif)": "e.g. Delivery pipeline (optional)",
+    "Le lien s'ouvre dans ton navigateur, avec ta connexion habituelle.": "The link opens in your browser, with your usual login.",
+    "Pas de jeton ni de mot de passe dans l'adresse.": "No token or password in the address.",
+    "Icône : {}": "Icon: {}", "Icône : {} (reconnu)": "Icon: {} (detected)", "Ouvrira la page des pipelines : {}": "Will open the pipelines page: {}",
+    "Adresse copiée : colle-la dans ton navigateur.": "Address copied: paste it in your browser.",
+})
+
+# --------------------------------------------------------------------------- fenêtre principale : menus, actions, barre d'outils
+EN.update({
+    "Fichier": "File", "Édition": "Edit", "Affichage": "View", "Cluster": "Cluster", "Aide": "Help", "Connexion": "Connection",
+    "Console": "Console", "Terminal": "Terminal", "Lecture seule": "Read-only", "Favori": "Favorite", "Favoris": "Favorites",
+    "Détails": "Details", "Explorateur": "Explorer", "Connexions": "Connections", "Paramètres": "Settings",
+    "Ajouter un compte IBM Cloud…": "Add an IBM Cloud account…", "Modifier la connexion sélectionnée…": "Edit the selected connection…",
+    "Retirer la connexion sélectionnée": "Remove the selected connection", "Fermer toutes les sessions": "Close all sessions",
+    "Paramètres…": "Settings…", "Fermer l'onglet": "Close tab", "Quitter": "Quit", "Copier": "Copy", "Coller": "Paste",
+    "Tout sélectionner": "Select all", "Rechercher": "Search", "Volet des détails": "Details pane",
+    "Afficher les namespaces système": "Show system namespaces", "Précédent": "Back", "Suivant": "Forward",
+    "Dossier parent": "Parent folder", "Onglet suivant": "Next tab", "Onglet précédent": "Previous tab",
+    "Terminal du pod (console OpenShift)": "Pod terminal (OpenShift console)", "Afficher les logs": "Show logs",
+    "Afficher le YAML": "Show YAML", "Ouvrir dans la console OpenShift (pour modifier)": "Open in the OpenShift console (to edit)",
+    "Modifier le YAML dans la console OpenShift": "Edit the YAML in the OpenShift console",
+    "Ouvrir la console du cluster": "Open the cluster console", "Ouvrir le cluster dans le portail IBM Cloud": "Open the cluster in the IBM Cloud portal",
+    "Ajouter aux favoris": "Add to favorites", "Rechercher un namespace ou un favori": "Search a namespace or a favorite",
+    "Utiliser le point d'accès privé du cluster": "Use the cluster private endpoint", "Reconnecter le cluster": "Reconnect the cluster",
+    "Copier la commande de connexion (CLI)": "Copy the login command (CLI)", "Copier la commande oc de cette vue": "Copy the oc command for this view",
+    "Mode démonstration": "Demo mode", "Verrou réseau et destinations autorisées…": "Network lock and allowed destinations…",
+    "À propos de {}": "About {}", "Raccourcis clavier": "Keyboard shortcuts",
+    "Ouvre la page de l'objet (ou du namespace) dans la console OpenShift : c'est là que se font les modifications (mettre à l'échelle, redémarrer, supprimer, modifier)":
+        "Opens the object (or namespace) page in the OpenShift console: that is where changes are made (scale, restart, delete, edit)",
+    "Ouvre le terminal du pod dans la console OpenShift": "Opens the pod terminal in the OpenShift console",
+    "Ajouter ou retirer l'endroit affiché des favoris ({}D)": "Add or remove the current place from favorites ({}D)",
+    "Cet outil ne modifie rien.": "This tool changes nothing.", "Pour modifier : bouton « Console » (console OpenShift).":
+        "To make changes: “Console” button (OpenShift console).",
+    "Namespace ou favori…": "Namespace or favorite…",
+    "Filtre l'arbre : namespaces (nsxxxx), favoris, clusters.": "Filters the tree: namespaces (nsxxxx), favorites, clusters.",
+    "Entrée : ouvrir le premier trouvé.": "Enter: open the first match.",
+    "Non connecté": "Not connected", "non connecté": "not connected", "connecté": "connected", "connecté ({})": "connected ({})",
+    "Requêtes envoyées à ce cluster dans la dernière minute.": "Requests sent to this cluster in the last minute.",
+    "Limite de l'outil : {} par seconde (pointes à {}), {} à la fois, rien en tâche de fond.":
+        "Tool limit: {} per second (bursts up to {}), {} at a time, nothing in the background.",
+    "{} requête{}/min": "{} request{}/min",
+    "Comptes repris du PaaSExplorer d'origine (sans leurs clés : tu les retaperas).": "Accounts imported from the original PaaSExplorer (without their keys: you will type them again).",
+    "Réglages non enregistrés : {}": "Settings not saved: {}", "Erreur : {}": "Error: {}",
+    "« {} » : ton code donne accès à plusieurs comptes IBM Cloud.": "“{}”: your passcode gives access to several IBM Cloud accounts.",
+    "Lequel utiliser ?": "Which one should be used?",
+    "Comme « ibmcloud login --sso » puis « ibmcloud ks cluster config » : un code suffit.":
+        "Like “ibmcloud login --sso” then “ibmcloud ks cluster config”: one passcode is enough.",
+    "Comme « ibmcloud login --sso » : un code à usage unique suffit.": "Like “ibmcloud login --sso”: one one-time passcode is enough.",
+    "{} « {} »": "{} “{}”", "Compte IBM Cloud « {} »": "IBM Cloud account “{}”", "Cluster Kubernetes « {} »": "Kubernetes cluster “{}”",
+    "Connexion « {} »": "Connection “{}”", "Connexion à « {} »": "Connection to “{}”", "Cluster « {} »": "Cluster “{}”",
+    "Connexion à « {} » impossible :": "Cannot connect to “{}”:",
+    "Sélectionne d'abord une connexion ou un compte.": "First select a connection or an account.",
+    "Retirer « {} » de la liste ?": "Remove “{}” from the list?",
+    "(Rien n'est supprimé chez IBM Cloud ni sur le cluster.)": "(Nothing is deleted at IBM Cloud or on the cluster.)",
+    "Retirer": "Remove", "Sessions fermées : un nouveau code sera demandé.": "Sessions closed: a new passcode will be asked for.",
+    "{} (données simulées)": "{} (simulated data)", "(données simulées)": "(simulated data)",
+    "Mode démonstration : données simulées, aucune connexion.": "Demo mode: simulated data, no connection.",
+    "Rechercher dans {}": "Search in {}", "la topologie": "the topology", "les clusters": "the clusters",
+    "les namespaces": "the namespaces", "le dossier": "the folder", "la revue": "the review", "les changements": "the changes",
+    "les types": "the types", "les connexions": "the connections", "les charts": "the charts", "les ressources": "the resources",
+    "{} élément{}": "{} item{}", "{} sélectionné{}": "{} selected", "{} éléments sélectionnés": "{} items selected",
+    "Compte : {}": "Account: {}",
+    "IBM Cloud : {}": "IBM Cloud: {}", "Clusters indisponibles": "Clusters unavailable", "Réessayer": "Try again",
+    "Aucun compte IBM Cloud choisi : connexion annulée.": "No IBM Cloud account chosen: connection cancelled.",
+    "Erreur — voir la barre d'état": "Error — see the status bar",
+    "(aucun cluster Kubernetes / OpenShift)": "(no Kubernetes / OpenShift cluster)",
+    "Connexion indisponible : rouvre le compte ou la connexion.": "Connection unavailable: reopen the account or the connection.",
+    "Code à saisir (clic pour se connecter)": "Passcode needed (click to connect)",
+    "Connexion annulée : il faut un code à usage unique.": "Connection cancelled: a one-time passcode is needed.",
+    "Connexion à {}…": "Connecting to {}…", "Connexion…": "Connecting…",
+    "en tant que {}": "as {}", "Connecté à {}{} : {} namespace(s){}.": "Connected to {}{}: {} namespace(s){}.",
+    " en tant que {}": " as {}", " (tes projets)": " (your projects)", " (indiqués dans la connexion)": " (set in the connection)",
+    "(tes projets)": "(your projects)", "(indiqués dans la connexion)": "(set in the connection)",
+    "Échec de connexion": "Connection failed", "Connexion impossible : {}": "Cannot connect: {}", "Connexion impossible": "Cannot connect",
+    "Connexion au cluster {} impossible :": "Cannot connect to cluster {}:",
+    "Il faut un nouveau code : chacun ne sert qu'une fois.": "A new passcode is needed: each one can only be used once.",
+    "Ta session a expiré : saisis un nouveau code à usage unique": "Your session has expired: enter a new one-time passcode",
+    "Session expirée": "Session expired", "Le cluster n'accepte plus ta session.": "The cluster no longer accepts your session.",
+    "Reconnecte-toi avec un nouveau code à usage unique.": "Reconnect with a new one-time passcode.",
+    "Se reconnecter…": "Reconnect…", "Se reconnecter (nouveau code)": "Reconnect (new passcode)", "HTTP 401": "HTTP 401",
+    "Ressources du cluster": "Cluster resources", "Ressource du cluster": "Cluster resource", "Tous les objets": "All objects",
+    "Vue d'ensemble": "Overview", "Vue d'ensemble indisponible": "Overview unavailable", "Topologie": "Topology",
+    "Changements": "Changes", "Revue avant mise en prod": "Pre-production review", "Revue": "Review", "GreenOps": "GreenOps",
+    "Point d'accès modifié : reconnexion.": "Endpoint changed: reconnecting.",
+    "Bienvenue dans {}": "Welcome to {}",
+    "Ajoute une connexion : un cluster OpenShift (adresse du serveur et code, comme « oc login -u passcode ») ou un cluster Kubernetes IKS (nom du cluster et code, comme « ibmcloud ks cluster config »).":
+        "Add a connection: an OpenShift cluster (server address and passcode, like “oc login -u passcode”) or an IKS Kubernetes cluster (cluster name and passcode, like “ibmcloud ks cluster config”).",
+    "Pas besoin de clé API.": "No API key needed.",
+    "Si tes droits IBM Cloud permettent de lister les clusters, tu peux aussi ajouter le compte IBM Cloud entier.":
+        "If your IBM Cloud permissions allow listing clusters, you can also add the whole IBM Cloud account.",
+    "Pour essayer sans rien connecter : Aide › Mode démonstration.": "To try without connecting anything: Help › Demo mode.",
+    "Compte « {} »": "Account “{}”", "Ouvre une session avec un code à usage unique (comme « ibmcloud login --sso »).":
+        "Open a session with a one-time passcode (like “ibmcloud login --sso”).",
+    "Se connecter…": "Connect…", "Chargement des clusters…": "Loading clusters…",
+    "Interrogation de l'API IBM Cloud Containers.": "Querying the IBM Cloud Containers API.",
+    "Adresse": "Address", "Namespaces": "Namespaces", "État": "State", "Version": "Version", "Région": "Region",
+    "Workers": "Workers", "Groupe de ressources": "Resource group", "Point d'accès": "Endpoint", "Fournisseur": "Provider",
+    "Point d'accès public": "Public endpoint", "Point d'accès privé": "Private endpoint", "Point d'accès Containers": "Containers endpoint",
+    "Cluster(s)": "Cluster(s)", "Compte": "Account", "Kubernetes": "Kubernetes", "OpenShift": "OpenShift",
+    "données simulées": "simulated data", "simulé": "simulated", "code à saisir": "passcode needed", "session ouverte": "session open",
+    "Aucun cluster Kubernetes ou OpenShift dans ce compte.": "No Kubernetes or OpenShift cluster in this account.",
+    "Cluster inconnu": "Unknown cluster", "Rouvre le compte pour recharger la liste des clusters.": "Reopen the account to reload the cluster list.",
+    "Ouvrir le compte": "Open the account", "Connexion au cluster…": "Connecting to the cluster…", "Pas encore connecté": "Not connected yet",
+    "Connexion annulée": "Connection cancelled", "Aucun objet « {} » ici.": "No “{}” object here.",
+    "Impossible de lister {}": "Cannot list {}", "Revue impossible": "Review failed", "GreenOps impossible": "GreenOps failed",
+    "Chronologie impossible": "Timeline failed",
+    "Photo enregistrée : {} objets (sans aucune valeur de secret).": "Snapshot saved: {} objects (without any secret value).",
+    "Photo impossible :": "Snapshot failed:", "Supprimer la photo": "Delete the snapshot", "Supprimer la {} ?": "Delete the {}?",
+    "Le fichier est effacé de cet ordinateur ; les autres photos sont gardées.": "The file is deleted from this computer; the other snapshots are kept.",
+    "Le fichier est effacé de ce Mac ; les autres photos sont gardées.": "The file is deleted from this computer; the other snapshots are kept.",
+    "Supprimer": "Delete", "Photo supprimée.": "Snapshot deleted.", "Suppression impossible :": "Deletion failed:",
+    "Comparaison · {}": "Comparison · {}", "Comparaison impossible :": "Comparison failed:", "Comparaison impossible : {}": "Comparison failed: {}",
+    "Topologie indisponible": "Topology unavailable", "Release Helm": "Helm release", "Release": "Release", "Helm": "Helm",
+    "Charts Helm indisponibles": "Helm charts unavailable", "Groupe d'API": "API group", "Objets": "Objects",
+    "Type de ressource": "Resource type", "Types d'objets indisponibles": "Object types unavailable",
+    "Texte copié : colle-le dans la demande de modification Terraform.": "Text copied: paste it in the Terraform change request.",
+    "Résumé copié : colle-le dans le ticket.": "Summary copied: paste it in the ticket.",
+    "refusé": "refused",
+})
+
+# --------------------------------------------------------------------------- menus du clic droit, favoris, dossiers, liens
+EN.update({
+    "Retirer des favoris": "Remove from favorites", "Ouvrir": "Open", "Comparer avec": "Compare with",
+    "Comparer ces deux environnements": "Compare these two environments", "Comparer : sélectionne deux namespaces ({}clic)":
+        "Compare: select two namespaces ({}click)", "Logs de tous les pods ({} au plus)": "Logs of all pods ({} at most)",
+    "Où est-ce utilisé ?": "Where is it used?", "Configuration (variables, fichiers, Vault)": "Configuration (variables, files, Vault)",
+    "Ouvrir dans la console OpenShift (modifier, mettre à l'échelle, redémarrer, supprimer)":
+        "Open in the OpenShift console (edit, scale, restart, delete)",
+    "Ouvrir la liste dans la console OpenShift": "Open the list in the OpenShift console", "Copier le nom": "Copy name",
+    "Nouveau dossier d'application…": "New application folder…", "Ouvrir dans le navigateur": "Open in the browser",
+    "Copier l'adresse": "Copy address", "Modifier le lien…": "Edit link…", "Retirer le lien…": "Remove link…",
+    "Ajouter un lien…": "Add a link…", "Ajouter les pipelines GitLab CI…": "Add the GitLab CI pipelines…",
+    "Renommer le dossier…": "Rename folder…", "Supprimer le dossier…": "Delete folder…", "AUID…": "AUID…",
+    "Monter": "Move up", "Descendre": "Move down", "Renommer…": "Rename…", "Environnement": "Environment",
+    "non indiqué": "not set", "Ranger dans le dossier": "Put in folder", "Nouveau dossier…": "New folder…",
+    "Sortir du dossier": "Remove from folder", "Ouvrir dans la console OpenShift": "Open in the OpenShift console",
+    "Modifier…": "Edit…", "Copié : {}": "Copied: {}", "Pas de commande oc pour cette vue.": "No oc command for this view.",
+    "Pas de sélecteur simple sur cet objet : ouvre les logs pod par pod.": "No simple selector on this object: open the logs pod by pod.",
+    "Aucun pod pour {} {}.": "No pod for {} {}.",
+    "Logs · {} ({} pods)": "Logs · {} ({} pods)", "Pods illisibles : {}": "Pods unreadable: {}",
+    "Configuration · {}": "Configuration · {}", "Configuration illisible : {}": "Configuration unreadable: {}",
+    "{} élément{} manquant{} dans la configuration de {}.": "{0} item{1} missing in the configuration of {3}.",
+    "Utilisation · {}": "Usage · {}", "Lecture impossible : {}": "Read failed: {}", "Comparer · {} ↔ {}": "Compare · {} ↔ {}",
+    "Plantage": "Crash", "Helm · {}": "Helm · {}",
+    "Non comparés (lecture refusée d'un côté) :": "Not compared (read refused on one side):",
+    "Masquer les écarts attendus": "Hide expected differences",
+    "Écart attendu : la seule différence est le nom du namespace ou d'un environnement (« api-rec » / « api-prd »).":
+        "Expected difference: the only difference is the namespace or environment name (“api-rec” / “api-prd”).",
+    "Fermer les autres onglets": "Close other tabs", "Adresse refusée : {}": "Address refused: {}",
+    "Adresse de la console inconnue : connecte-toi d'abord au cluster, ou indique-la dans la connexion (Modifier…).":
+        "Console address unknown: connect to the cluster first, or set it in the connection (Edit…).",
+    "Retiré des favoris : {}": "Removed from favorites: {}",
+    "Ajouté aux favoris : {} (clic droit sur le favori › Renommer pour lui donner un nom parlant)":
+        "Added to favorites: {} (right-click the favorite › Rename to give it a meaningful name)",
+    "Renommer le favori": "Rename favorite", "Nom affiché pour {} :": "Name shown for {}:",
+    "Clic droit sur un namespace › Ajouter aux favoris": "Right-click a namespace › Add to favorites",
+    "Dossier d'application": "Application folder", "· AUID {}": "· AUID {}", "· {} favori{}": "· {} favorite{}",
+    "Glisser sur un autre dossier (ou {}↑ / {}↓) pour changer l'ordre": "Drag onto another folder (or {}↑ / {}↓) to change the order",
+    "Glisser sur un autre lien du dossier (ou {}↑ / {}↓) pour changer l'ordre": "Drag onto another link of the folder (or {}↑ / {}↓) to change the order",
+    "Glisser sur un autre favori du dossier (ou {}↑ / {}↓) pour changer l'ordre": "Drag onto another favorite of the folder (or {}↑ / {}↓) to change the order",
+    "Lien non ouvert :": "Link not opened:", "Ouvert dans le navigateur : {}": "Opened in the browser: {}",
+    "Modifier le lien": "Edit link", "Ajouter un lien": "Add a link", "Ajouter les pipelines GitLab CI": "Add the GitLab CI pipelines",
+    "{} à « {} »": "{} to “{}”", "Retirer le lien": "Remove link", "Retirer le lien « {} » du dossier « {} » ?":
+        "Remove the link “{}” from the folder “{}”?",
+    "Nouveau dossier d'application": "New application folder",
+    "Nom de l'application (le dossier regroupe ses namespaces) :": "Application name (the folder groups its namespaces):",
+    "Renommer le dossier": "Rename folder", "Nom de l'application :": "Application name:", "AUID": "AUID",
+    "AUID de « {} » (facultatif) :": "AUID of “{}” (optional):",
+    "Supprimer le dossier": "Delete folder", "Supprimer le dossier « {} » ?": "Delete the folder “{}”?",
+    "Ses favoris sont gardés : ils repassent hors dossier.": "Its favorites are kept: they move out of the folder.",
+    "« {} » rangé dans « {} ».": "“{}” put in “{}”.", "« {} » sorti de son dossier.": "“{}” removed from its folder.",
+    "Dossier introuvable": "Folder not found", "Il a peut-être été renommé ou supprimé.": "It may have been renamed or deleted.",
+    "vérification…": "checking…", "connexion à ouvrir (double-clic)": "connection to open (double-click)",
+    "Versions déployées": "Deployed versions", "Certificats": "Certificates", "Certificat": "Certificate",
+    "expiré": "expired", "à renouveler": "to renew", "certificat à renouveler": "certificate to renew", "certificat expiré": "certificate expired",
+    "Le dossier « {} » est vide : glisse un namespace ou un favori dessus, ou clic droit › Ranger dans le dossier.":
+        "The folder “{}” is empty: drag a namespace or a favorite onto it, or right-click › Put in folder.",
+    "Liens": "Links", "dev": "dev", "hors-prod": "non-prod", "prod": "prod",
+})
+
+# --------------------------------------------------------------------------- paramètres, verrou, aide
+EN.update({
+    "Faire confiance aux certificats du Mac (trousseau Système, dont ceux de l'entreprise)":
+        "Trust the Mac certificates (System keychain, including the corporate ones)",
+    "Les certificats de Windows (dont ceux installés par l'entreprise) sont toujours utilisés.":
+        "Windows certificates (including those installed by the company) are always used.",
+    "Certificat racine de l'entreprise (.pem), si le proxy en ajoute un": "Corporate root certificate (.pem), if the proxy adds one",
+    "Parcourir…": "Browse…", "Certificat racine": "Root certificate", "Certificat :": "Certificate:",
+    "Certificats (*.pem *.crt *.cer);;Tous les fichiers (*)": "Certificates (*.pem *.crt *.cer);;All files (*)",
+    "Ce certificat est illisible :": "This certificate is unreadable:",
+    "Automatique (réglages du Mac)": "Automatic (Mac settings)", "Automatique (réglages de Windows)": "Automatic (Windows settings)",
+    "Aucun": "None", "Proxy :": "Proxy:",
+    "Domaines autorisés en plus de *.cloud.ibm.com (un par ligne) :": "Domains allowed besides *.cloud.ibm.com (one per line):",
+    "Le programme refuse toute autre destination.": "The program refuses any other destination.",
+    "Ajoute un domaine seulement si un cluster ou un point d'accès de ton entreprise est ailleurs (exemple : appdomain.cloud).":
+        "Add a domain only if a cluster or an endpoint of your company is elsewhere (example: appdomain.cloud).",
+    "(aucune connexion pour l'instant)": "(no connection yet)", "Adresses contactées depuis le lancement :": "Addresses contacted since launch:",
+    "Lignes affichées par défaut": "Lines shown by default", "Paramètres enregistrés.": "Settings saved.",
+    "Langue": "Language", "Langue de l'interface :": "Interface language:",
+    "Le changement de langue s'applique au prochain lancement de {}.": "The language change applies the next time {} starts.",
+    "Verrou réseau": "Network lock", "Verrou anti-exfiltration :": "Anti-exfiltration lock:", "actif": "active", "INACTIF": "INACTIVE",
+    "Aucun autre programme ne peut être lancé.": "No other program can be started.", "Destinations permises :": "Allowed destinations:",
+    "(aucune)": "(none)", "Certificats :": "Certificates:", "ceux du Mac et ceux de Python": "the Mac's and Python's",
+    "ceux de Windows et ceux de Python": "Windows' and Python's", "ceux de Python": "Python's",
+    "automatique": "automatic",
+    "<b>{} {}</b> du {}<br><br>Explorateur de clusters IBM Cloud Kubernetes Service et Red Hat OpenShift on IBM Cloud, d'après le PaaSExplorer d'origine.<br><br>{}<br>Lecture seule : les modifications se font dans la console OpenShift.<br>Codes à usage unique, jetons et clés : en mémoire seulement, jamais enregistrés.<br>Réglages : {}<br>Script : {}":
+        "<b>{} {}</b> of {}<br><br>Explorer for IBM Cloud Kubernetes Service and Red Hat OpenShift on IBM Cloud clusters, based on the original PaaSExplorer.<br><br>{}<br>Read-only: changes are made in the OpenShift console.<br>One-time passcodes, tokens and keys: in memory only, never saved.<br>Settings: {}<br>Script: {}",
+    "Logs du pod, ou de tous les pods d'un deployment (5 au plus)": "Logs of the pod, or of all pods of a deployment (5 at most)",
+    "YAML de l'objet": "Object YAML", "Copier la commande oc de cette vue ": "Copy the oc command for this view ",
+    "Ajouter / retirer des favoris": "Add / remove favorites", "{} ou {}": "{} or {}",
+    "Rechercher un namespace, un favori, un dossier ou un lien": "Search a namespace, a favorite, a folder or a link",
+    "Rechercher dans la vue (liste, revue, changements, logs)": "Search the view (list, review, changes, logs)",
+    "Précédent / Suivant": "Back / Forward", "Le verrou a détecté un module interdit :": "The lock detected a forbidden module:",
+    "PySide6 {} plante avec Python {}.": "PySide6 {} crashes with Python {}.",
+    "Corrige le venv avec :  pip install \"PySide6-Essentials<6.12\"": "Fix the venv with:  pip install \"PySide6-Essentials<6.12\"",
+    "(ou recrée-le avec Python 3.12 ou plus récent).": "(or recreate it with Python 3.12 or newer).",
+    "Ouvrir dans la console": "Open in the console",
+})
+
+# --------------------------------------------------------------------------- compléments (relevés par le parcours de l'interface)
+EN.update({
+    "{} cœurs": "{} cores", "{} Gio": "{} GiB", "{} Mio": "{} MiB", "{} Kio": "{} KiB", "{} Tio": "{} TiB", "{} o": "{} B",
+    "{} (réplicas)": "{} (replicas)", "{} (pendant l'exécution)": "{} (while running)", "{} (pod seul)": "{} (standalone pod)",
+    "{} de CPU réservé": "{} of reserved CPU", "{} de mémoire réservée": "{} of reserved memory",
+    "{} de limite mémoire": "{} of memory limit", "{} de limite CPU": "{} of CPU limit", "limite CPU": "CPU limit",
+    "Rendable sans risque : {}.": "Can be safely released: {}.", "Quota trop bas : {}.": "Quota too low: {}.",
+    "Pistes (à vérifier)": "Leads (to check)", "{} (proposé : {})": "{} (proposed: {})",
+    "1 seul pod : un redémarrage de nœud ou une mise à jour coupe l'application (namespace indiqué en prod)":
+        "Only 1 pod: a node restart or an update interrupts the application (namespace marked as prod)",
+    "1 seul pod : un redémarrage de nœud ou une mise à jour coupe l'application (environnement non indiqué : considéré comme de la prod)":
+        "Only 1 pod: a node restart or an update interrupts the application (environment not set: treated as prod)",
+    "Conteneur {} : sans {}": "Container {}: no {}",
+    "{} conseil{}": "{} tip{}",
+    "{}   (double-clic : ouvrir l'objet dans la console OpenShift pour corriger)":
+        "{}   (double-click: open the object in the OpenShift console to fix it)",
+    "Connecté à {} en tant que {} : {} namespace(s){}.": "Connected to {} as {}: {} namespace(s){}.",
+    "Connecté à {} : {} namespace(s){}.": "Connected to {}: {} namespace(s){}.",
+    "nom": "name", "compte": "account", "réseau": "network", "namespaces": "namespaces", "console": "console", "IAM": "IAM",
+    "PaaS Explorer {} du {}": "PaaS Explorer {} of {}",
+    "Enregistre sur cet ordinateur la définition des objets du namespace (sans aucune valeur de secret), pour la comparer plus tard.":
+        "Saves on this computer the definition of the namespace objects (without any secret value), to compare later.",
+    "autoscaling (max)": "autoscaling (max)",
+})
+EN.update({"rendable {}": "releasable {}", "rendable sans risque : {}": "can be safely released: {}"})
+EN.update({"{} écart{} attendu{} masqué{} (nom du namespace ou de l'environnement dans la valeur).":
+           "{0} expected difference{1} hidden (namespace or environment name in the value).",
+           "manque {}": "missing {}"})
+EN.update({
+    "{} (ajouté)": "{} (added)", "{} (supprimé)": "{} (removed)", "{} (modifié)": "{} (changed)",
+    "+ {} (ajouté)": "+ {} (added)", "~ {} (modifié)": "~ {} (changed)",
+    "Dernier arrêt : {} (code {})": "Last stop: {} (code {})",
+    "Qui contacter": "Who to contact", "Quota presque plein": "Quota almost full", "Quota plein": "Quota full",
+    "Quota presque plein : {}": "Quota almost full: {}", "Quota plein : {}": "Quota full: {}",
+    "stockage": "storage", "volumes": "volumes", "pods": "pods", "pas prêts": "not ready", "Note": "Note",
+    "[ALERTE] {}": "[WARNING] {}", "[CRITIQUE] {}": "[CRITICAL] {}", "[RISQUE] {}": "[RISK] {}",
+    "{} {} : {} pod(s) ({}) + {} pendant la mise à jour × {}": "{} {}: {} pod(s) ({}) + {} during the update × {}",
+    "{} {} : {} pod(s) ({}) × {}": "{} {}: {} pod(s) ({}) × {}",
+    "{} (il manque {})": "{} ({} missing)", "il manque {}": "{} missing",
+    "photo du {} à {}": "snapshot of {} at {}",
+    "Non comparés (lecture refusée d'un côté)": "Not compared (read refused on one side)",
+})
+EN.update({"({} ; besoin calculé {} + marge {})": "({}; calculated need {} + margin {})", "baisse": "decrease", "hausse": "increase"})
+
+# --------------------------------------------------------------------------- noyau : colonnes et textes sans accent (relevés à part)
+EN.update({
+    "Disponibles": "Available", "Actuels": "Current", "Planification": "Schedule", "Suspendu": "Suspended", "Actifs": "Active",
+    "IP externe": "External IP", "Classe": "Class", "Chemin": "Path", "Cible": "Target", "Raison": "Reason", "Nb": "Count",
+    "Provisionneur": "Provisioner", "Charges de travail": "Workloads", "Stockage": "Storage", "Configuration": "Configuration",
+    "Autre": "Other", "Espace DevOps": "DevOps space", "Infrastructure (Terraform)": "Infrastructure (Terraform)",
+    "Oui": "Yes", "Non": "No", "Types": "Types", "Ports": "Ports", "Zone": "Zone", "Volume": "Volume", "Événement": "Event",
+    "Pod {} : image introuvable": "Pod {}: image not found", "Image : {}": "Image: {}",
+    "Pod {} : plante en boucle": "Pod {}: crash looping", "Pod {} : en attente de place": "Pod {}: waiting for room",
+    "En attente depuis {}": "Pending for {}", "· consommation actuelle : {}": "· current consumption: {}",
+    "consommation actuelle : {}": "current consumption: {}",
+    "ConfigMap {} introuvable": "ConfigMap {} not found", "Secret {} introuvable": "Secret {} not found",
+    "(ConfigMap non lu)": "(ConfigMap not read)", "•••• (secret, jamais lu)": "•••• (secret, never read)",
+    "Secret {} (jamais lu)": "Secret {} (never read)", "Secret {} ({} fichier{}, jamais lus)": "Secret {} ({} file{}, never read)",
+    "ConfigMap {} ({}{})": "ConfigMap {} ({}{})", "ConfigMap {} › {}": "ConfigMap {} › {}", "Secret {} › {}": "Secret {} › {}",
+    "secrets externes (pilote {}, SecretProviderClass {})": "external secrets (driver {}, SecretProviderClass {})",
+    "pilote CSI {}": "CSI driver {}", "partage NFS {}:{}": "NFS share {}:{}", "Injection": "Injection", "agent Vault": "Vault agent",
+    "· lecture seule": "· read-only", "lecture seule": "read-only",
+    "Configuration de {} {} — namespace {} ({})": "Configuration of {} {} — namespace {} ({})",
+    "d’initialisation": "init", "Variables ({})": "Variables ({})", "(envFrom)": "(envFrom)",
+    "{} objet{} l'utilise{}.": "{0} object{1} use{2} it.", "1 objet l'utilise.": "1 object uses it.",
+    "demande CPU": "CPU request", "Vault : {}": "Vault: {}",
+    "Comparaison de deux environnements": "Comparison of two environments",
+    "A : {} — namespace {} ({})": "A: {} — namespace {} ({})", "B : {} — namespace {} ({})": "B: {} — namespace {} ({})",
+    "Exposition (Routes / Ingress → Services → Pods)": "Exposure (Routes / Ingress → Services → Pods)",
+    "Charges de travail (→ ReplicaSets → Pods → configuration)": "Workloads (→ ReplicaSets → Pods → configuration)",
+    "(… {} lignes)": "(… {} lines)", "- Console : {}": "- Console: {}", "Note : {}": "Note: {}", "Qui contacter :": "Who to contact:",
+    "Cluster injoignable : {}": "Cluster unreachable: {}", "HTTP {} : {}": "HTTP {}: {}",
+    "certificat de l'entreprise illisible ({}) : {}": "corporate certificate unreadable ({}): {}",
+    "Conteneur {} : sans": "Container {}: no", "Pipelines": "Pipelines", "Nouvelle version": "New version",
+    "Ressource": "Resource", "Niveau": "Level", "Options": "Options", "Containers": "Containers",
+})
+EN.update({
+    "{} objet{}": "{} object{}", "{} en cours": "{} running", "{} en attente": "{} pending", "{} en erreur": "{} failed",
+    "{} terminé{}": "{} completed", "En cours ({})": "Running ({})", "En attente ({})": "Pending ({})",
+    "En erreur ({})": "Failed ({})", "Terminés ({})": "Completed ({})",
+    "de {}": "from {}", "{} pods de {}": "{} pods from {}", "{} pods de {} · {}": "{} pods from {} · {}", "{} pods · {}": "{} pods · {}",
+})
+EN.update({f"de {k} {{}}": f"from {k} {{}}" for k in ("ReplicaSet", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob",
+                                                     "DeploymentConfig", "ReplicationController", "Pod")})
+EN.update({"{} complet{}": "{} complete", "{} complets": "{} complete", "{} route(s) / ingress": "{} route(s) / ingress"})
+
 
 # ======================================================================================
 # Qt (uniquement QtCore, QtGui et QtWidgets)
@@ -4295,11 +5465,91 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QDesktopServices, QFont, QFo
                            QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,  # noqa: E402
                                QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout,
+                               QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout,
                                QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QPushButton, QScrollArea, QSplitter, QSplitterHandle,
                                QStackedWidget, QTabBar, QTabWidget, QTextEdit, QToolButton, QToolTip, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
+
+
+def _tr_all(args, only=None):
+    """Arguments d'un appel Qt : chaque texte (ou liste de textes) aux positions « only » (toutes si None) traduit."""
+    out = []
+    for i, a in enumerate(args):
+        if only is None or i in only:
+            if isinstance(a, str):
+                a = tr(a)
+            elif isinstance(a, (list, tuple)) and a and all(isinstance(x, str) for x in a):
+                a = type(a)(tr(x) for x in a)
+        out.append(a)
+    return tuple(out)
+
+
+def _tr_first_text(args):
+    """Premier texte seulement (QComboBox.addItem(texte, donnée) : la donnée n'est jamais traduite)."""
+    out, done = [], False
+    for a in args:
+        if not done and isinstance(a, str):
+            a, done = tr(a), True
+        out.append(a)
+    return tuple(out)
+
+
+def _hook(cls, name, only=None, first=False):
+    orig = cls.__dict__.get(name) or getattr(cls, name)
+
+    def call(self, *a, **k):
+        return orig(self, *(_tr_first_text(a) if first else _tr_all(a, only)), **k)
+    call.__name__ = name
+    setattr(cls, name, call)
+
+
+def _hook_static(cls, name, only):
+    orig = getattr(cls, name)
+
+    def call(*a, **k):
+        return orig(*_tr_all(a, only), **k)
+    setattr(cls, name, staticmethod(call))
+
+
+def installer_traduction():
+    """Fait passer par tr() chaque texte donné à Qt pour être affiché (étiquettes, boutons, menus, infobulles,
+    colonnes, onglets, fenêtres de message…). Les textes du programme restent en français dans le code ; les
+    données (logs, YAML) ne passent jamais par ici. Une seule fois ; sans effet visible en français."""
+    if getattr(installer_traduction, "done", False):
+        return
+    installer_traduction.done = True
+    for cls in (QLabel, QPushButton, QCheckBox, QToolButton, QAction, QMenu, QTreeWidgetItem):
+        _hook(cls, "__init__")
+    from PySide6.QtWidgets import QAbstractButton, QGroupBox, QListWidgetItem, QMenuBar, QRadioButton, QStatusBar
+    _hook(QMenuBar, "addMenu")
+    for cls in (QRadioButton, QGroupBox, QListWidgetItem):
+        _hook(cls, "__init__")
+    for cls, names in ((QLabel, ("setText",)), (QAbstractButton, ("setText",)), (QAction, ("setText", "setToolTip", "setStatusTip", "setIconText")),
+                       (QMenu, ("setTitle", "addAction", "addMenu", "addSection")), (QGroupBox, ("setTitle",)),
+                       (QWidget, ("setToolTip", "setWindowTitle", "setStatusTip", "setWhatsThis")),
+                       (QLineEdit, ("setPlaceholderText",)), (QPlainTextEdit, ("setPlaceholderText",)),
+                       (QTextEdit, ("setPlaceholderText",)), (QTabWidget, ("addTab", "insertTab")),
+                       (QTabBar, ("addTab", "insertTab")), (QComboBox, ("addItems",)), (QTreeWidget, ("setHeaderLabels",)),
+                       (QFormLayout, ("addRow", "insertRow")), (QDialogButtonBox, ("addButton",)),
+                       (QStatusBar, ("showMessage",)), (QMessageBox, ("__init__", "setText", "setInformativeText", "addButton")),
+                       (QListWidgetItem, ("setText",)), (QPainter, ("drawText",))):
+        for name in names:
+            _hook(cls, name)
+    _hook(QComboBox, "addItem", first=True)
+    _hook(QComboBox, "insertItem", first=True)
+    for cls, name, only in ((QTreeWidgetItem, "setText", {1}), (QTreeWidgetItem, "setToolTip", {1}),
+                            (QTabWidget, "setTabText", {1}), (QTabWidget, "setTabToolTip", {1}),
+                            (QTabBar, "setTabText", {1}), (QTabBar, "setTabToolTip", {1}), (QComboBox, "setItemText", {1})):
+        _hook(cls, name, only)
+    for cls, name, only in ((QMessageBox, "information", {1, 2}), (QMessageBox, "warning", {1, 2}),
+                            (QMessageBox, "critical", {1, 2}), (QMessageBox, "question", {1, 2}),
+                            (QMessageBox, "about", {1, 2}), (QInputDialog, "getText", {1, 2}),
+                            (QInputDialog, "getItem", {1, 2}), (QInputDialog, "getInt", {1, 2}),
+                            (QInputDialog, "getMultiLineText", {1, 2}), (QFileDialog, "getOpenFileName", {1, 3}),
+                            (QFileDialog, "getSaveFileName", {1, 3}), (QFileDialog, "getExistingDirectory", {1}),
+                            (QToolTip, "showText", {1})):
+        _hook_static(cls, name, only)
 
 
 # ======================================================================================
@@ -4379,13 +5629,16 @@ class _Relay(QObject):
 
 
 class ErrText(str):
-    """Message d'erreur passé à l'interface ; garde le code HTTP (401 = session expirée, 403 = refusé)."""
+    """Message d'erreur passé à l'interface ; garde le code HTTP (401 = session expirée, 403 = refusé) et, pour
+    un choix de compte IBM Cloud, la liste des comptes proposés."""
     status = None
+    accounts = None
 
 
 def err_text(exc):
     e = ErrText(str(exc))
     e.status = getattr(exc, "status", None)
+    e.accounts = getattr(exc, "accounts", None)
     return e
 
 
@@ -4555,6 +5808,21 @@ QPushButton:default { background: @accent; color: white; border: 1px solid #0054
 QPushButton:default:hover { background: #1A6FC2; }
 QPushButton:disabled { color: @disabled; }
 QPushButton#small { padding: 2px 8px; min-width: 0; }
+QPushButton:default:disabled { background: #EDEDED; color: @disabled; border: 1px solid #D4D4D4; }
+QLabel#fieldLabel { font-weight: 600; }
+QLabel#fieldError { color: @err; }
+QLabel#chip { background: #EEF1F5; color: @text2; border-radius: 8px; padding: 1px 8px; font-size: 11px; }
+QLabel#okNote { background: #E8F1FB; color: #0B4A8B; border-radius: 4px; padding: 5px 8px; }
+QFrame#optPanel { background: @chrome; border: 1px solid @border; border-radius: 6px; }
+QFrame#sepLine { background: @line; border: none; max-height: 1px; min-height: 1px; }
+QToolButton#disclosure { font-weight: 600; padding: 2px 4px 2px 0; }
+QToolButton#disclosure:checked { background: transparent; }
+QPushButton#segL, QPushButton#segM, QPushButton#segR { min-width: 0; padding: 4px 12px; border-radius: 0; }
+QPushButton#segM, QPushButton#segR { border-left: none; }
+QPushButton#segL { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+QPushButton#segR { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+QPushButton#segL:checked, QPushButton#segM:checked, QPushButton#segR:checked {
+    background: @accent; color: white; border: 1px solid #0054A3; }
 QFrame#healthPanel { background: @body; border: 1px solid @border; border-radius: 8px; }
 QFrame#healthRow { background: transparent; border-top: 1px solid @line; }
 QLabel#healthTitle { font-size: 15px; font-weight: 600; }
@@ -5437,7 +6705,7 @@ class _Draw:
         fm = self._fm.get(font)
         if fm is None:
             fm = self._fm[font] = QFontMetricsF(self.fonts[font])
-        return fm.horizontalAdvance(str(text))
+        return fm.horizontalAdvance(tr(str(text)))          # mesuré dans la langue où il sera écrit
 
     def rect(self, x0, y0, x1, y1, fill, outline=None, radius=0):
         if not self.p:
@@ -5466,6 +6734,7 @@ class _Draw:
             return
         f = self.fonts[font]
         fm = QFontMetricsF(f)
+        text = tr(str(text))                  # traduit avant d'être raccourci (sinon « Rendable sans… » resterait)
         if max_w is not None:
             text = fm.elidedText(str(text), Qt.TextElideMode.ElideRight, max(10.0, max_w))
         w, h = fm.horizontalAdvance(str(text)), fm.height()
@@ -5993,7 +7262,7 @@ class ChangesView(QWidget):
         self.period.currentIndexChanged.connect(lambda _i: self._render())
         bar.addWidget(labeled("Période :", self.period))
         self.snap_btn = QPushButton("Prendre une photo")
-        self.snap_btn.setToolTip("Enregistre sur ce Mac la définition des objets du namespace (sans aucune valeur "
+        self.snap_btn.setToolTip("Enregistre sur cet ordinateur la définition des objets du namespace (sans aucune valeur "
                                  "de secret), pour la comparer plus tard. Idéal juste avant une livraison.")
         self.snap_btn.clicked.connect(lambda: self.on_snapshot())
         self.photos = QComboBox()
@@ -6001,7 +7270,7 @@ class ChangesView(QWidget):
         self.cmp_btn = QPushButton("Comparer avec maintenant")
         self.cmp_btn.clicked.connect(lambda: self.on_compare(self.photos.currentData()))
         self.del_btn = QPushButton("Supprimer…")
-        self.del_btn.setToolTip("Effacer cette photo de ce Mac (une confirmation est demandée).")
+        self.del_btn.setToolTip("Effacer cette photo de cet ordinateur (une confirmation est demandée).")
         self.del_btn.clicked.connect(lambda: self.on_delete(self.photos.currentData(), self.photos.currentText()))
         bar.addWidget(self.snap_btn)
         bar.addWidget(self.photos)
@@ -6691,7 +7960,7 @@ class ReportHighlighter(QSyntaxHighlighter):
         self.side_b = QTextCharFormat()
         self.side_b.setForeground(QColor("#CA5010"))
 
-    _HEAD = re.compile(r"^(Vault$|Conteneur |Seulement dans |Résumé |(" + "|".join(sorted(
+    _HEAD = re.compile(r"^(Vault$|Conteneur |Container |Seulement dans |Only in |Résumé |Summary |(" + "|".join(sorted(
         {r["kind"] for r in CATALOG}, key=len, reverse=True)) + r") \S)")
 
     def highlightBlock(self, line):
@@ -6716,6 +7985,9 @@ class ReportTab(TextTab):
     def refresh(self):
         if self.render:
             self.set_text(self.render())
+
+    def set_text(self, text):
+        super().set_text(tr_report(text))      # rapport dans la langue choisie (les données ne changent pas)
 
 
 class YamlTab(TextTab):
@@ -7221,6 +8493,11 @@ class LinkDialog(QDialog):
         return dlg.value() if dlg.exec() == QDialog.DialogCode.Accepted else None
 
 
+def folder_text(d):
+    """Nom d'un dossier d'application dans l'arbre et les menus : « AUID - nom » (2.23), le nom seul sans AUID."""
+    return f"{d['code']} - {d['name']}" if d.get("code") else d["name"]
+
+
 def split_namespaces(text):
     return [n for n in re.split(r"[\s,;]+", (text or "").strip().lower()) if n]
 
@@ -7236,132 +8513,732 @@ def open_passcode_page(parent, iam_url):
         QMessageBox.information(parent, APP_NAME, f"Adresse copiée : colle-la dans ton navigateur.\n\n{url}")
 
 
+def dialog_buttons(dialog, layout, ok_text, cancel_text="Annuler"):
+    """Boutons du bas : « ok_text » est le bouton par défaut (Entrée), « Annuler » ne l'est jamais.
+    La boîte est mise dans la fenêtre AVANT de choisir le bouton par défaut : sinon, sur Mac (Annuler à gauche,
+    donc avant dans l'ordre de tabulation), Qt faisait d'« Annuler » le bouton bleu et Entrée annulait (2.20)."""
+    bb = QDialogButtonBox(dialog)
+    layout.addWidget(bb)
+    ok = bb.addButton(ok_text, QDialogButtonBox.ButtonRole.AcceptRole)
+    cancel = bb.addButton(cancel_text, QDialogButtonBox.ButtonRole.RejectRole)
+    cancel.setAutoDefault(False)
+    ok.setAutoDefault(True)
+    ok.setDefault(True)
+    bb.rejected.connect(dialog.reject)
+    return bb, ok
+
+
+_OC_FLAG = re.compile(r"^(--?[a-z][a-z-]*)(?:=(.*))?$")
+_OC_TAKES_VALUE = ("--server", "-s", "--token", "-u", "--username", "-p", "--password")
+
+
+def _unquote(v):
+    v = (v or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1]
+    return v.strip()
+
+
+def parse_oc_login(text):
+    """Commande « oc login » collée (bouton « Copy login command » de la console OpenShift, ou
+    « oc login -u passcode -p <code> --server=… ») → {"server": …, "code": …} ; {} si c'en est une sans rien
+    d'utilisable (elle est alors effacée du champ) ; None si ce n'en est pas une.
+    Seuls le serveur et le jeton (ou le code, ou la clé API) sont repris. Les autres options sont ignorées,
+    en particulier --insecure-skip-tls-verify : les certificats restent toujours vérifiés. Un vrai mot de passe
+    (-u <utilisateur> -p <mot de passe>) n'est jamais repris."""
+    text = (text or "").strip()
+    if not re.search(r"(^|\s)(oc|kubectl)\s+login(\s|$)|--token[=\s]|--server[=\s]", text):
+        return None
+    words = [_unquote(w) for w in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", text)]
+    out, user, password, i = {}, "", "", 0
+    while i < len(words):
+        m = _OC_FLAG.match(words[i])
+        if m:
+            flag, val = m.group(1), m.group(2)
+            if flag in _OC_TAKES_VALUE and val is None and i + 1 < len(words) and not words[i + 1].startswith("-"):
+                i += 1
+                val = words[i]
+            val = _unquote(val)
+            if flag in ("--server", "-s"):
+                out["server"] = val
+            elif flag == "--token":
+                out["code"] = val
+            elif flag in ("-u", "--username"):
+                user = val.lower()
+            elif flag in ("-p", "--password"):
+                password = val
+        elif words[i].lower().startswith("https://") and "server" not in out:
+            out["server"] = words[i]
+        i += 1
+    if password and user in ("passcode", "apikey") and "code" not in out:
+        out["code"] = password
+    return {k: v for k, v in out.items() if v and not re.search(r"\s", v)}
+
+
+def code_kind(code):
+    """Ce qui a été collé dans le champ du code (affiché à côté du libellé)."""
+    code = (code or "").strip()
+    if not code:
+        return ""
+    if code.startswith("sha256~"):
+        return "Jeton OpenShift"
+    return "Clé API" if is_api_key(code) else "Code à usage unique"
+
+
+def server_label(server):
+    """Nom court d'un serveur : « c100-e · eu-fr2 · 31234 » (IBM Cloud), « moncluster » (api.moncluster.…)."""
+    server = (server or "").strip()
+    try:
+        u = urlsplit(server if "://" in server else "https://" + server)
+        host, port = (u.hostname or "").lower(), u.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    labels = host.split(".")
+    if re.fullmatch(r"[\d.]+", host) or ":" in host:
+        base = host
+    elif labels[0] == "api" and len(labels) > 2:
+        base = labels[1]
+    elif "containers" in labels[1:]:
+        region = [x for x in labels[1:labels.index("containers", 1)] if x != "private"]
+        base = " · ".join([labels[0]] + region[-1:])
+    else:
+        base = labels[0]
+    if port and port not in (443, 6443):
+        base += f" · {port}"
+    return base
+
+
+def parse_iks_command(text):
+    """Commande collée de la documentation d'équipe : « ibmcloud ks cluster config --cluster <nom> » ou
+    « kubectl config set-context <nom>/<identifiant> --namespace=<ns> » → {"cluster": …, "namespace": …} ;
+    None si ce n'en est pas une. Seuls un nom de cluster et un namespace valides sont repris."""
+    text = (text or "").strip()
+    if not re.search(r"ibmcloud\s+(ks|cs)\s+cluster\s+config|kubectl\s+config\s+set-context", text):
+        return None
+    words = [_unquote(w) for w in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", text)]
+    out, i = {}, 0
+    while i < len(words):
+        w = words[i]
+        m = re.match(r"^(--cluster|-c|--namespace|-n)(?:=(.*))?$", w)
+        if m:
+            val = m.group(2)
+            if val is None and i + 1 < len(words) and not words[i + 1].startswith("-"):
+                i += 1
+                val = words[i]
+            val = _unquote(val)
+            if m.group(1) in ("--cluster", "-c") and CLUSTER_RE.match(val):
+                out["cluster"] = val
+            elif m.group(1) in ("--namespace", "-n") and NS_RE.match(val.lower()):
+                out["namespace"] = val.lower()
+        elif w == "set-context" and i + 1 < len(words) and not words[i + 1].startswith("-"):
+            ctx = words[i + 1].split("/")[0]
+            if CLUSTER_RE.match(ctx):
+                out["cluster"] = ctx
+            i += 1
+        i += 1
+    return out
+
+
+def auto_connection_name(server="", namespaces=(), taken=(), kind="cluster", clusters=()):
+    """Nom donné quand le champ « Nom » reste vide : cluster IKS, sinon premier namespace indiqué, sinon d'après
+    le serveur ; « (2) », « (3) »… si le nom est déjà pris (une connexion du même nom serait remplacée)."""
+    nss = [n for n in namespaces if n]
+    cls = [c for c in clusters if c]
+    if kind == "ibm":
+        base = tr("Compte IBM Cloud")                # nom enregistré : dans la langue de l'interface
+    elif kind == "iks" and cls:
+        base = cls[0] + (f" +{len(cls) - 1}" if len(cls) > 1 else "")
+    elif nss:
+        base = nss[0] + (f" +{len(nss) - 1}" if len(nss) > 1 else "")
+    else:
+        base = server_label(server) or tr("Cluster Kubernetes" if kind == "iks" else "Connexion")
+    base = base.replace(SEP, ":")[:60]
+    used = {t.casefold() for t in taken} | {DEMO_NAME.casefold()}
+    name, i = base, 2
+    while name.casefold() in used:
+        name, i = f"{base} ({i})", i + 1
+    return name
+
+
+KIND_LABELS = (("cluster", "Cluster OpenShift"), ("iks", "Cluster Kubernetes (IKS)"), ("ibm", "Compte IBM Cloud"))
+NS_HINT_OPT = "À remplir seulement si le cluster refuse de lister tes projets. Plusieurs : séparés par des virgules."
+NS_HINT_IKS = ("Souvent indispensable : un cluster Kubernetes refuse en général de lister ses namespaces. "
+               "Plusieurs : séparés par des virgules.")
+
+
 class LoginDialog(QDialog):
-    """Connexion par code à usage unique. Les champs n'apparaissent que s'ils sont demandés :
-    nom, serveur, namespaces (connexion directe), code, points d'accès IBM (compte IBM Cloud)."""
+    """Fenêtre de connexion (2.20, IKS en 2.21) : seuls les champs obligatoires sont visibles ; le reste est rangé
+    dans « Options facultatives », fermées par défaut, avec une ligne qui résume ce qui sera utilisé.
+    Trois types (choose_kind) : « cluster » OpenShift (serveur + code, comme « oc login »), « iks » Kubernetes
+    (nom du cluster + code, comme « ibmcloud ks cluster config »), « ibm » compte entier (code). Un champ n'existe
+    que s'il est demandé : nom, serveur, clusters, namespaces, console, compte, réseau IBM (IAM, Containers).
+    taken : noms déjà utilisés par d'autres connexions (refusés, et évités par le nom automatique)."""
 
     def __init__(self, parent, title, intro="", iam_url=IAM_DEFAULT, name=None, server=None, namespaces=None,
-                 code_required=True, cs_url=None, code_hint=None, console=None):
+                 code_required=True, cs_url=None, code_hint=None, console=None, choose_kind=None, taken=(),
+                 clusters=None, account=None, account_name=""):
         super().__init__(parent)
         self.setWindowTitle(APP_NAME)
-        self.setMinimumWidth(580)
+        self.setMinimumWidth(560)
         self.code_required = code_required
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 16)
+        self.taken = [t for t in taken if t]
+        self.iam_url = (iam_url or IAM_DEFAULT).strip().rstrip("/")
+        self.account0, self.account_name = (account or "").strip().lower(), account_name or ""
+        self.result_data = None
+        self.err = {}
+        self._filling = False
+        self.name = self.server = self.namespaces = self.iam = self.cs = self.console = None
+        self.cluster = self.account = None
+        self.opt_btn = self.opt_panel = self.summary = self.net_btns = self.kind_btns = None
+        self._net = None
+        self._kind = choose_kind if choose_kind in dict(KIND_LABELS) else None
+        self._fixed = "cluster" if server is not None else "iks" if clusters is not None else \
+            "ibm" if cs_url is not None else "code"
+        lay = self._lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(10)
         t = QLabel(title)
         t.setTextFormat(Qt.TextFormat.PlainText)
         t.setObjectName("h2")
         t.setWordWrap(True)
         lay.addWidget(t)
-        if intro:
+        if intro:                            # message du moment (code expiré, refusé…) : avant tout le reste
             lay.addWidget(_hint(intro))
-        form = QFormLayout()
-        form.setHorizontalSpacing(14)
-        self.name = self.server = self.namespaces = self.iam = self.cs = self.console = None
-        if name is not None:
-            self.name = QLineEdit(name)
-            form.addRow("Nom", self.name)
+        self.subtitle = _hint("")
+        lay.addWidget(self.subtitle)
+        if self._kind:
+            seg, self.kind_btns = self._segmented(list(KIND_LABELS), self._kind, self._set_kind)
+            row = QHBoxLayout()
+            row.addWidget(seg)
+            row.addStretch(1)
+            lay.addLayout(row)
+            self.kind_note = _hint("")
+            lay.addWidget(self.kind_note)
+        self.note = QLabel()                 # « Commande reconnue : … remplis »
+        self.note.setObjectName("okNote")
+        self.note.setTextFormat(Qt.TextFormat.PlainText)
+        self.note.setWordWrap(True)
+        self.note.hide()
+        lay.addWidget(self.note)
         if server is not None:
             self.server = QLineEdit(server)
-            self.server.setPlaceholderText("https://c100-e.eu-de.containers.cloud.ibm.com:31234")
-            form.addRow("Serveur", self.server)
-        if namespaces is not None:
-            self.namespaces = QLineEdit(namespaces)
-            self.namespaces.setPlaceholderText("mon-namespace (plusieurs : séparés par des virgules)")
-            form.addRow("Namespace(s)", self.namespaces)
-        row = QHBoxLayout()
+            self.server.setPlaceholderText("https://…:31234   — ou colle la commande « oc login »")
+            self.server_box = self._block(lay, "server", "Serveur", self.server, hint=(
+                "« Master URL » de la console IBM Cloud, ou la commande « Copy login command » de la console "
+                "OpenShift collée telle quelle."))
+            self.server.textChanged.connect(lambda txt: self._typed("server", txt))
+        if clusters is not None:
+            self.cluster = QLineEdit(clusters)
+            self.cluster.setPlaceholderText("nom ou ID, ex. ku00ei000006   — ou colle « ibmcloud ks cluster config »")
+            self.cluster_box = self._block(lay, "cluster", "Cluster", self.cluster, hint=(
+                "Comme dans « ibmcloud ks cluster config --cluster <nom> ». Plusieurs : séparés par des virgules."))
+            self.cluster.textChanged.connect(lambda txt: self._typed("cluster", txt))
         self.code = QLineEdit()
         self.code.setEchoMode(QLineEdit.EchoMode.Password)
-        self.code.setPlaceholderText("code à usage unique" + ("" if code_required else " (facultatif ici)"))
-        row.addWidget(self.code, 1)
-        self.iam_url = iam_url or IAM_DEFAULT
+        self.code.setPlaceholderText("code à usage unique, jeton sha256~… ou clé API"
+                                     + ("" if code_required else " (facultatif ici)"))
+        self.chip = QLabel()
+        self.chip.setObjectName("chip")
+        self.chip.hide()
         get = QPushButton("Obtenir un code…")
         get.setAutoDefault(False)
         get.clicked.connect(lambda: open_passcode_page(self, self._iam_value()))
-        row.addWidget(get)
-        form.addRow("Code", row)
-        lay.addLayout(form)
-        lay.addWidget(_hint(code_hint or (
-            f"Le code s'obtient sur {passcode_url(self.iam_url)} (connexion avec ton compte d'entreprise) : il ne "
-            "sert qu'une fois et expire vite. Tu peux aussi coller un jeton OpenShift (sha256~…) copié depuis la "
-            "console, ou une clé API si tu en as une. Rien de tout cela n'est enregistré.")))
-        if cs_url is not None or (server is not None and name is not None):
-            adv = QGroupBox("Avancé")
-            af = QFormLayout(adv)
-            self.iam = QLineEdit(self.iam_url)
-            af.addRow("Point d'accès IAM", self.iam)
-            if cs_url is not None:
-                self.cs = QLineEdit(cs_url)
-                af.addRow("Point d'accès Containers", self.cs)
+        code_row = QWidget()
+        cr = QHBoxLayout(code_row)
+        cr.setContentsMargins(0, 0, 0, 0)
+        cr.addWidget(self.code, 1)
+        cr.addWidget(get)
+        self.code_box = self._block(lay, "code", "Code", code_row, chip=self.chip, hint=code_hint or (
+            "Le code ne sert qu'une fois. Rien de ce que tu tapes ici n'est enregistré."))
+        self.code.textChanged.connect(lambda txt: self._typed("code", txt))
+        if namespaces is not None:
+            self.namespaces = QLineEdit(namespaces)
+            self.ns_box = self._block(None, "namespaces", "Namespace(s)", self.namespaces, hint=NS_HINT_OPT)
+            self.namespaces.textChanged.connect(lambda _t: self._typed("namespaces"))
+
+        has_net = cs_url is not None or (server is not None and name is not None)
+        self._ol = None
+        if name is not None or namespaces is not None or console is not None or account is not None or has_net:
+            sep = QFrame()
+            sep.setObjectName("sepLine")
+            lay.addWidget(sep)
+            self.opt_btn = QToolButton()
+            self.opt_btn.setObjectName("disclosure")
+            self.opt_btn.setText("Options facultatives")
+            self.opt_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.opt_btn.setArrowType(Qt.ArrowType.RightArrow)
+            self.opt_btn.setCheckable(True)
+            lay.addWidget(self.opt_btn)
+            self.summary = _hint("")
+            self.summary.setIndent(20)
+            lay.addWidget(self.summary)
+            self.opt_panel = QFrame()
+            self.opt_panel.setObjectName("optPanel")
+            ol = self._ol = QVBoxLayout(self.opt_panel)
+            ol.setContentsMargins(14, 12, 14, 12)
+            ol.setSpacing(10)
+            if name is not None:
+                self.name = QLineEdit(name)
+                self.name_box = self._block(ol, "name", "Nom", self.name,
+                                            hint="Le nom affiché dans la liste. Vide : donné automatiquement.")
+                self.name.textChanged.connect(lambda _t: self._typed("name"))
+            if namespaces is not None:
+                ol.addWidget(self.ns_box)
+            if account is not None:
+                self.account = QLineEdit(self.account0)
+                self.account.setPlaceholderText("vide : choisi à la connexion s'il y en a plusieurs")
+                self.account_box = self._block(ol, "account", "Compte IBM Cloud", self.account, hint=(
+                    f"Compte retenu : {self.account_name}." if self.account_name and self.account0 else
+                    "Comme « Select an account » de « ibmcloud login --sso » ; identifiant de 32 caractères."))
+                self.account.textChanged.connect(lambda _t: self._typed("account"))
+            if has_net:
+                cs0 = (cs_url or CS_DEFAULT).strip().rstrip("/")
+                if self.iam_url == IAM_DEFAULT and (cs_url is None or cs0 == CS_DEFAULT):
+                    net = "public"
+                elif self.iam_url == IAM_PRIVATE and (cs_url is None or cs0 == CS_PRIVATE):
+                    net = "prive"
+                else:
+                    net = "autre"
+                self._net = net
+                box = QWidget()
+                bl = QVBoxLayout(box)
+                bl.setContentsMargins(0, 0, 0, 0)
+                bl.setSpacing(6)
+                seg, self.net_btns = self._segmented(
+                    [("public", "Public"), ("prive", "Réseau privé IBM"), ("autre", "Autre…")], net,
+                    self._net_changed)
+                row = QHBoxLayout()
+                row.addWidget(seg)
+                row.addStretch(1)
+                bl.addLayout(row)
+                self.net_other = QWidget()
+                nf = QFormLayout(self.net_other)
+                nf.setContentsMargins(0, 0, 0, 0)
+                self.iam = QLineEdit(self.iam_url)
+                self.iam.setPlaceholderText(IAM_DEFAULT)
+                nf.addRow("IAM", self.iam)
+                self.iam.textChanged.connect(lambda _t: self._typed("net"))
+                if cs_url is not None:
+                    self.cs = QLineEdit(cs0)
+                    self.cs.setPlaceholderText(CS_DEFAULT)
+                    self.cs_label = QLabel("Containers")
+                    nf.addRow(self.cs_label, self.cs)
+                    self.cs.textChanged.connect(lambda _t: self._typed("net"))
+                bl.addWidget(self.net_other)
+                self.net_hint = _hint("")
+                bl.addWidget(self.net_hint)
+                self.net_box = self._block(ol, "net", "Point d'accès IAM" if self._mode() in ("cluster", "code")
+                                           else "Réseau IBM Cloud", box)
             if console is not None:
                 self.console = QLineEdit(console)
-                self.console.setPlaceholderText("trouvée toute seule à la connexion (comme oc whoami --show-console)")
-                af.addRow("Console web", self.console)
-            af.addRow("", _hint("Réseau privé IBM : https://private.iam.cloud.ibm.com"
-                                + (" · https://private.containers.cloud.ibm.com" if cs_url is not None else "")))
-            lay.addWidget(adv)
-        bb = QDialogButtonBox()
-        ok = bb.addButton("Se connecter" if code_required else "Enregistrer", QDialogButtonBox.ButtonRole.AcceptRole)
-        ok.setDefault(True)
-        bb.addButton("Annuler", QDialogButtonBox.ButtonRole.RejectRole)
-        bb.accepted.connect(self._ok)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
-        first = next(w for w in (self.server if server == "" else None, self.namespaces if namespaces == "" else None,
-                                 self.code) if w is not None)
-        first.setFocus()
-        self.result_data = None
+                self.console.setPlaceholderText("vide : trouvée toute seule (comme oc whoami --show-console)")
+                self.console_box = self._block(ol, "console", "Console web", self.console)
+                self.console.textChanged.connect(lambda _t: self._typed("console"))
+            lay.addWidget(self.opt_panel)
+            self.opt_btn.toggled.connect(self._show_options)
+        elif namespaces is not None:
+            lay.addWidget(self.ns_box)
+
+        self.bb, self.ok = dialog_buttons(self, lay, "Se connecter" if code_required else "Enregistrer")
+        self.bb.accepted.connect(self._ok)
+        self._place_namespaces()
+        if self.kind_btns:
+            self._set_kind(self._kind, initial=True)
+        if self.net_btns:
+            self._net_changed(self._net)
+        opened = (not code_required and name is not None) or (self.net_btns and self._net == "autre") or (
+            self.namespaces is not None and self._mode() != "iks" and "namespace" in (intro or "").lower())
+        if self.opt_btn is not None:
+            self.opt_btn.setChecked(bool(opened))
+            self._show_options(bool(opened), resize=False)
+        self._refresh()
+        first = {"cluster": self.server, "iks": self.cluster}.get(self._mode())
+        (first if first is not None and not first.text() else self.code).setFocus()
+
+    # ---------------------------------------------------------------- construction
+    def _block(self, layout, key, label, field, hint=None, chip=None):
+        """Libellé (+ étiquette), champ, message d'erreur (caché), aide : un bloc qu'on peut masquer d'un coup."""
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        lab = QLabel(label)
+        lab.setObjectName("fieldLabel")
+        head.addWidget(lab)
+        if chip is not None:
+            head.addWidget(chip)
+        head.addStretch(1)
+        v.addLayout(head)
+        v.addWidget(field)
+        err = QLabel()
+        err.setObjectName("fieldError")
+        err.setTextFormat(Qt.TextFormat.PlainText)
+        err.setWordWrap(True)
+        err.hide()
+        v.addWidget(err)
+        box.hint = _hint(hint or "")
+        box.hint.setVisible(bool(hint))
+        v.addWidget(box.hint)
+        if layout is not None:
+            layout.addWidget(box)
+        self.err[key] = err
+        box.label = lab
+        return box
+
+    def _segmented(self, choices, current, on_change):
+        box = QWidget()
+        h = QHBoxLayout(box)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        btns = {}
+        for i, (key, text) in enumerate(choices):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setObjectName("segL" if i == 0 else "segR" if i == len(choices) - 1 else "segM")
+            b.setChecked(key == current)
+            b.clicked.connect(lambda _c=False, k=key: (self._check(btns, k), on_change(k)))
+            h.addWidget(b)
+            btns[key] = b
+        return box, btns
+
+    @staticmethod
+    def _check(btns, key):
+        for k, b in btns.items():
+            b.setChecked(k == key)
+
+    def _place_namespaces(self):
+        """Namespaces : sous le code pour un cluster Kubernetes (souvent indispensables), dans les options sinon."""
+        if self.namespaces is None:
+            return
+        iks = self._mode() == "iks"
+        self.ns_box.hint.setText(NS_HINT_IKS if iks else NS_HINT_OPT)
+        self.namespaces.setPlaceholderText("ex. ns005i000165, ns005i000166" if iks
+                                           else "vide : tes projets sont listés tout seuls")
+        if self._ol is None or self.ns_box.parentWidget() is (self if iks else self.opt_panel):
+            return
+        self.ns_box.setParent(None)
+        if iks:
+            self._lay.insertWidget(self._lay.indexOf(self.code_box) + 1, self.ns_box)
+        else:
+            self._ol.insertWidget(1 if self.name is not None else 0, self.ns_box)
+        self.ns_box.show()
+
+    # ---------------------------------------------------------------- état
+    def _mode(self):
+        return self._kind if self.kind_btns else self._fixed
+
+    def _is_ibm(self):
+        """Connexion qui passe par IBM Cloud (compte entier ou cluster Kubernetes) plutôt que par le serveur."""
+        return self._mode() in ("ibm", "iks")
 
     def _iam_value(self):
-        return ((self.iam.text().strip() if self.iam is not None else "") or self.iam_url).rstrip("/")
+        if not self.net_btns:
+            return self.iam_url
+        if self._net == "public":
+            return IAM_DEFAULT
+        if self._net == "prive":
+            return IAM_PRIVATE
+        return (self.iam.text().strip() or IAM_DEFAULT).rstrip("/")
 
-    def _https(self, label, url):
-        u = urlsplit(url)
-        if u.scheme != "https" or not u.hostname:
-            QMessageBox.warning(self, APP_NAME, f"{label} : l'adresse doit commencer par https://")
-            return False
-        return True
+    def _cs_value(self):
+        if self._net == "public":
+            return CS_DEFAULT
+        if self._net == "prive":
+            return CS_PRIVATE
+        return (self.cs.text().strip() or CS_DEFAULT).rstrip("/")
 
-    def _ok(self):
-        r = {"code": self.code.text().strip()}
-        outside = []
-        if self.name is not None:
-            r["name"] = self.name.text().strip().replace(SEP, ":")
-            if not r["name"] or r["name"] == DEMO_NAME:
-                QMessageBox.warning(self, APP_NAME, "Donne un nom à la connexion (autre que « Démonstration »).")
+    def _clusters(self):
+        return [c for c in re.split(r"[\s,;]+", self.cluster.text().strip()) if c] if self.cluster is not None else []
+
+    def _auto_name(self):
+        srv = self.server.text() if self.server is not None else ""
+        nss = [n for n in split_namespaces(self.namespaces.text()) if NS_RE.match(n)] \
+            if self.namespaces is not None else []
+        mode = self._mode()
+        return auto_connection_name(srv, nss, self.taken, mode if mode in ("ibm", "iks") else "cluster",
+                                    [c for c in self._clusters() if CLUSTER_RE.match(c)])
+
+    def _set_kind(self, kind, initial=False):
+        self._kind = kind
+        if self.kind_btns:
+            self._check(self.kind_btns, kind)
+        self.kind_note.setText({"ibm": "Liste les clusters du compte, si tes droits IBM le permettent (sinon, choisis "
+                                       "le type du cluster)."}.get(kind, ""))
+        self.kind_note.setVisible(kind == "ibm")
+        for attr, kinds in (("server_box", ("cluster",)), ("cluster_box", ("iks",)), ("console_box", ("cluster",)),
+                            ("account_box", ("iks", "ibm"))):
+            if hasattr(self, attr):
+                getattr(self, attr).setVisible(kind in kinds)
+        if self.namespaces is not None:
+            self._place_namespaces()
+            self.ns_box.setVisible(kind != "ibm")
+        if self.net_btns:
+            self.net_box.label.setText("Réseau IBM Cloud" if kind != "cluster" else "Point d'accès IAM")
+            self._net_changed(self._net)
+        if not initial:
+            self.note.hide()
+            self._clear_errors()
+            self._refresh()
+            self._fit()
+            first = {"cluster": self.server, "iks": self.cluster}.get(kind)
+            (first if first is not None else self.code).setFocus()
+
+    def _net_changed(self, key):
+        self._net = key
+        ibm = self._is_ibm()
+        self.net_other.setVisible(key == "autre")
+        if self.cs is not None:
+            self.cs.setVisible(ibm)
+            self.cs_label.setVisible(ibm)
+        if key == "autre":
+            self.net_hint.setText("")
+        elif ibm and self.cs is not None:
+            self.net_hint.setText(f"{self._iam_value()} · {self._cs_value()}")
+        else:
+            self.net_hint.setText(self._iam_value())
+        self.net_hint.setVisible(key != "autre")
+        self._typed("net")
+
+    def _show_options(self, on, resize=True):
+        self.opt_panel.setVisible(on)
+        self.summary.setVisible(not on)
+        self.opt_btn.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+        if resize:
+            self._fit()
+
+    def _fit(self):
+        """Hauteur ajustée au contenu (les options ouvertes agrandissent la fenêtre, fermées la réduisent)."""
+        lay = self.layout()
+        lay.activate()
+        h = lay.totalHeightForWidth(self.width()) if lay.hasHeightForWidth() else self.sizeHint().height()
+        self.resize(self.width(), max(h, lay.totalMinimumSize().height()))
+
+    def _typed(self, key, text=None):
+        """Un champ a changé : commande collée reconnue, étiquette du code, erreur effacée, résumé."""
+        if self._filling:
+            return
+        if key in ("server", "code", "cluster"):
+            cmd = parse_oc_login(text)
+            if cmd is not None and (key != "cluster" or self.server is not None):
+                self._apply_command(cmd, key)
                 return
-        if self.server is not None:
+            iks = parse_iks_command(text) if key != "code" else None
+            if iks is not None and (key == "cluster" or self.cluster is not None):
+                self._apply_iks(iks, key)
+                return
+            if key in ("server", "cluster"):
+                self.note.hide()
+        self._clear_errors(key)
+        self._refresh()
+
+    def _apply_command(self, cmd, source):
+        """Commande « oc login » collée : le serveur et le jeton vont chacun dans leur champ ; le champ où elle a été
+        collée est toujours réécrit (le jeton ne reste pas affiché en clair, et setText efface l'historique)."""
+        self._filling = True
+        try:
+            if cmd.get("server") and self.kind_btns and self._kind != "cluster":
+                self._set_kind("cluster")
+            if source == "cluster":
+                self.cluster.setText("")
+            if self.server is not None and (cmd.get("server") or source == "server"):
+                self.server.setText(cmd.get("server", ""))
+            if cmd.get("code") or source == "code":
+                self.code.setText(cmd.get("code", ""))
+        finally:
+            self._filling = False
+        got = [w for w, k in (("serveur", "server"), ("jeton" if cmd.get("code", "").startswith("sha256~")
+                                                        else "code", "code")) if cmd.get(k)]
+        if self.server is None:
+            got = [g for g in got if g != "serveur"]
+        self._noted("✓  Commande « oc login » reconnue : " + " et ".join(got) + (
+            " remplis." if len(got) > 1 else " rempli.") if got else
+            "Commande « oc login » reconnue, mais sans serveur ni jeton utilisable : rien n'a été repris.")
+        if cmd.get("code") and self.ok.isEnabled():
+            self.ok.setFocus()
+
+    def _apply_iks(self, cmd, source):
+        """« ibmcloud ks cluster config --cluster … » ou « kubectl config set-context …/… --namespace=… » collé :
+        le cluster (et le namespace) vont dans leur champ ; le champ où la commande a été collée est réécrit."""
+        self._filling = True
+        try:
+            if self.kind_btns and self._kind != "iks":
+                self._set_kind("iks")
+            if source == "server":
+                self.server.setText("")
+            if cmd.get("cluster") or source == "cluster":
+                self.cluster.setText(cmd.get("cluster", ""))
+            if cmd.get("namespace") and self.namespaces is not None:
+                have = split_namespaces(self.namespaces.text())
+                if cmd["namespace"] not in have:
+                    self.namespaces.setText(", ".join(have + [cmd["namespace"]]))
+        finally:
+            self._filling = False
+        got = ([f"cluster {cmd['cluster']}"] if cmd.get("cluster") else []) + (
+            [f"namespace {cmd['namespace']}"] if cmd.get("namespace") and self.namespaces is not None else [])
+        self._noted("✓  Commande reconnue : " + " et ".join(got) + (" remplis." if len(got) > 1 else " rempli.")
+                    if got else "Commande reconnue, mais sans nom de cluster valable : rien n'a été repris.")
+        (self.code if cmd.get("cluster") else self.cluster).setFocus()
+
+    def _noted(self, text):
+        self.note.setText(text)
+        self.note.show()
+        for k in ("server", "cluster", "code", "namespaces"):
+            self._clear_errors(k)
+        self._refresh()
+        self._fit()
+
+    def _refresh(self):
+        kind = code_kind(self.code.text())
+        self.chip.setText(kind)
+        self.chip.setVisible(bool(kind))
+        mode = self._mode()
+        ibm = self._is_ibm()
+        need = ["le serveur"] if mode == "cluster" else ["le cluster"] if mode == "iks" else []
+        if self.code_required:
+            need.append("le code")
+        text = ""
+        if self.opt_btn is not None:
+            if len(need) == 2:
+                text = f"Seuls {need[0]} et le code sont obligatoires."
+            elif need == ["le code"]:
+                text = "Seul le code est obligatoire."
+            elif need:
+                text = f"Seul {need[0]} est obligatoire. Avec un code, la connexion s'ouvre tout de suite."
+        self.subtitle.setText(text)
+        self.subtitle.setVisible(bool(text))
+        empty = (mode == "cluster" and self.server is not None and not self.server.text().strip() and not (
+            self.namespaces is not None and self.namespaces.text().strip())) or (mode == "iks" and not self._clusters())
+        what = "le cluster" if mode == "iks" else "le serveur"
+        if self.name is not None:
+            self.name.setPlaceholderText(f"donné d'après {what} une fois saisi" if empty
+                                         else f"{self._auto_name()}   (automatique)")
+        if self.summary is not None:
+            parts = []
+            if self.name is not None:
+                parts.append("nom : " + (" ".join(self.name.text().split()) or (
+                    f"d'après {what}" if empty else self._auto_name())))
+            if self.namespaces is not None and mode in ("cluster", "code"):
+                nss = split_namespaces(self.namespaces.text())
+                parts.append("namespaces : " + (", ".join(nss) if nss else "tes projets"))
+            if self.account is not None and ibm:
+                acct = self.account.text().strip().lower()
+                parts.append("compte : " + ((self.account_name if acct == self.account0 and self.account_name
+                                             else acct) or "choisi à la connexion"))
+            if self.net_btns:
+                where = {"public": "public", "prive": "réseau privé IBM"}.get(self._net) or self._iam_value()
+                parts.append(("réseau : " if ibm else "IAM : ") + where)
+            if self.console is not None and mode == "cluster":
+                parts.append("console : " + (self.console.text().strip() or "trouvée toute seule"))
+            self.summary.setText(" · ".join(parts))
+        ready = (mode != "cluster" or self.server is None or bool(self.server.text().strip())) and (
+            mode != "iks" or bool(self._clusters())) and (not self.code_required or bool(self.code.text().strip()))
+        self.ok.setEnabled(ready)
+
+    def _clear_errors(self, key=None):
+        for k, lab in self.err.items():
+            if key is None or k == key:
+                lab.clear()
+                lab.hide()
+
+    # ---------------------------------------------------------------- validation
+    @staticmethod
+    def _bad_https(url):
+        try:
+            u = urlsplit(url)
+            u.port
+        except ValueError:
+            return True
+        return u.scheme != "https" or not u.hostname or "@" in u.netloc or bool(re.search(r"\s", url))
+
+    def _validate(self):
+        """Champs relus et nettoyés → (résultat, erreurs par champ)."""
+        mode = self._mode()
+        ibm = self._is_ibm()
+        r, errs = {"code": self.code.text().strip()}, {}
+        if self.name is not None:
+            nm = " ".join(self.name.text().split()).replace(SEP, ":")
+            if nm.casefold() == DEMO_NAME.casefold():
+                errs["name"] = f"« {DEMO_NAME} » est réservé : choisis un autre nom."
+            elif nm and nm.casefold() in {t.casefold() for t in self.taken}:
+                errs["name"] = "Une autre connexion porte déjà ce nom : choisis-en un autre."
+            r["name"] = nm or self._auto_name()
+        if self.server is not None and mode == "cluster":
             srv = self.server.text().strip().rstrip("/")
             if srv and "://" not in srv:
                 srv = "https://" + srv
-            if not self._https("Serveur", srv):
-                return
+            if not srv:
+                errs["server"] = "Indique l'adresse du serveur."
+            elif self._bad_https(srv):
+                errs["server"] = "L'adresse doit commencer par https:// (ex. https://c100-e.eu-de.containers." \
+                                 "cloud.ibm.com:31234)."
             r["server"] = srv
-            outside.append(srv)
-        if self.namespaces is not None:
+        if self.cluster is not None and mode == "iks":
+            cls = self._clusters()
+            bad = [c for c in cls if not CLUSTER_RE.match(c)]
+            if not cls:
+                errs["cluster"] = "Indique le nom ou l'ID du cluster (ex. ku00ei000006)."
+            elif bad:
+                errs["cluster"] = "Nom de cluster invalide : " + ", ".join(bad[:3]) + \
+                                  " (lettres, chiffres, points, tirets et soulignés seulement)."
+            r["clusters"] = cls
+        if self.namespaces is not None and mode != "ibm":
             nss = split_namespaces(self.namespaces.text())
             bad = [n for n in nss if not NS_RE.match(n) or len(n) > 63]
             if bad:
-                QMessageBox.warning(self, APP_NAME, "Nom de namespace invalide : " + ", ".join(bad))
-                return
+                errs["namespaces"] = "Nom de namespace invalide : " + ", ".join(bad) + \
+                                     " (minuscules, chiffres et tirets seulement)."
             r["namespaces"] = nss
-        if self.iam is not None:
+        if self.account is not None and ibm:
+            acct = self.account.text().strip().lower()
+            if acct and not ACCOUNT_RE.match(acct):
+                errs["account"] = "Identifiant de compte invalide : 32 caractères (chiffres et lettres a à f), " \
+                                  "ou vide pour le choisir à la connexion."
+            r["account"] = acct
+            r["accountName"] = self.account_name if acct and acct == self.account0 else ""
+        if self.net_btns:
             r["iamUrl"] = self._iam_value()
-            if not self._https("Point d'accès IAM", r["iamUrl"]):
-                return
-            outside.append(r["iamUrl"])
-        if self.console is not None:
+            if self._bad_https(r["iamUrl"]):
+                errs["net"] = "Point d'accès IAM : l'adresse doit commencer par https://"
+            if self.cs is not None and ibm:
+                r["csUrl"] = self._cs_value()
+                if self._bad_https(r["csUrl"]):
+                    errs["net"] = "Point d'accès Containers : l'adresse doit commencer par https://"
+        if self.console is not None and mode == "cluster":
             r["console"] = self.console.text().strip().rstrip("/")
-            if r["console"] and not self._https("Console web", r["console"]):
-                return
-        if self.cs is not None:
-            r["csUrl"] = self.cs.text().strip().rstrip("/") or CS_DEFAULT
-            if not self._https("Point d'accès Containers", r["csUrl"]):
-                return
-            outside.append(r["csUrl"])
+            if r["console"] and self._bad_https(r["console"]):
+                errs["console"] = "L'adresse de la console doit commencer par https://"
         if self.code_required and not r["code"]:
-            QMessageBox.warning(self, APP_NAME, "Saisis le code à usage unique (bouton « Obtenir un code… »).")
+            errs["code"] = "Saisis le code (bouton « Obtenir un code… »)."
+        if ibm and self.kind_btns:
+            r["kind"] = "ibm"
+        return r, errs
+
+    def _ok(self):
+        r, errs = self._validate()
+        self._clear_errors()
+        for k, msg in errs.items():
+            self.err[k].setText(msg)
+            self.err[k].show()
+        if errs:
+            order = ("server", "cluster", "code", "namespaces", "name", "account", "net", "console")
+            first = next(k for k in order if k in errs)
+            in_options = first in ("name", "account", "net", "console") or (
+                first == "namespaces" and self._mode() != "iks")
+            if in_options and self.opt_btn is not None and not self.opt_btn.isChecked():
+                self.opt_btn.setChecked(True)
+            widget = {"server": self.server, "cluster": self.cluster, "code": self.code, "name": self.name,
+                      "namespaces": self.namespaces, "account": self.account,
+                      "net": self.iam if self._net == "autre" else None, "console": self.console}.get(first)
+            if widget is not None:
+                widget.setFocus()
+            self._fit()
             return
+        outside = [r[k] for k in ("server", "iamUrl", "csUrl") if r.get(k)]
         outside = [u for u in outside if not NET.permitted(urlsplit(u).hostname or "")]
         if outside and not confirm(self, APP_NAME, "Ces adresses ne sont pas chez IBM Cloud :\n\n  "
                                    + "\n  ".join(outside) + "\n\nTes codes de connexion leur seront envoyés. "
@@ -7395,6 +9272,11 @@ class SettingsDialog(QDialog):
         self.mac = QCheckBox("Faire confiance aux certificats du Mac (trousseau Système, dont ceux de l'entreprise)")
         self.mac.setChecked(bool(self.s.get("useMacCerts", True)))
         nl.addWidget(self.mac)
+        if not IS_MAC:                 # Windows : le magasin de certificats de Windows est toujours utilisé
+            self.mac.hide()
+            if IS_WIN:
+                nl.addWidget(_hint("Les certificats de Windows (dont ceux installés par l'entreprise) sont toujours "
+                                   "utilisés."))
         row = QHBoxLayout()
         self.ca = QLineEdit(self.s.get("caFile", ""))
         self.ca.setPlaceholderText("Certificat racine de l'entreprise (.pem), si le proxy en ajoute un")
@@ -7406,7 +9288,8 @@ class SettingsDialog(QDialog):
         nl.addLayout(row)
         row = QHBoxLayout()
         self.proxy_mode = QComboBox()
-        self.proxy_mode.addItems(["Automatique (réglages du Mac)", "Aucun", "Adresse :"])
+        self.proxy_mode.addItems(["Automatique (réglages de Windows)" if IS_WIN else "Automatique (réglages du Mac)",
+                                  "Aucun", "Adresse :"])
         self.proxy_url = QLineEdit()
         self.proxy_url.setPlaceholderText("http://proxy.entreprise:8080")
         mode = self.s.get("proxy", "auto")
@@ -7446,13 +9329,18 @@ class SettingsDialog(QDialog):
         lf.addRow("Lignes affichées par défaut", self.tail)
         tabs.addTab(logs, "Logs")
 
-        bb = QDialogButtonBox()
-        ok = bb.addButton("Enregistrer", QDialogButtonBox.ButtonRole.AcceptRole)
-        ok.setDefault(True)
-        bb.addButton("Annuler", QDialogButtonBox.ButtonRole.RejectRole)
+        lang = QWidget()
+        gf = QFormLayout(lang)
+        self.lang = QComboBox()
+        self.lang.addItem("English", "en")      # noms des langues jamais traduits
+        self.lang.addItem("Français", "fr")
+        self.lang.setCurrentIndex(1 if self.s.get("language") == "fr" else 0)
+        gf.addRow("Langue de l'interface :", self.lang)
+        gf.addRow("", _hint(f"Le changement de langue s'applique au prochain lancement de {APP_NAME}."))
+        tabs.addTab(lang, "Langue")
+
+        bb, _ok_btn = dialog_buttons(self, lay, "Enregistrer")
         bb.accepted.connect(self._ok)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
 
     def _pick_ca(self):
         path, _f = QFileDialog.getOpenFileName(self, "Certificat racine", os.path.expanduser("~"),
@@ -7476,7 +9364,7 @@ class SettingsDialog(QDialog):
             if d and "." in d and re.match(r"^[a-z0-9.-]+$", d) and d not in doms:
                 doms.append(d)
         self.s.update(useMacCerts=self.mac.isChecked(), caFile=ca, proxy=proxy, extraDomains=doms,
-                      logTail=int(self.tail.currentText()))
+                      logTail=int(self.tail.currentText()), language=self.lang.currentData() or "en")
         self.accept()
 
 
@@ -7546,7 +9434,7 @@ class PaaSWindow(QMainWindow):
     def _build_actions(self):
         A = self._action
         mac = IS_MAC
-        self.act_add = A("Nouvelle connexion à un cluster…", self.add_connection, ["Ctrl+N"], "plus")
+        self.act_add = A("Nouvelle connexion…", self.add_connection, ["Ctrl+N"], "plus")
         self.act_add_ibm = A("Ajouter un compte IBM Cloud…", self.add_account)
         self.act_edit = A("Modifier la connexion sélectionnée…", self.edit_account)
         self.act_remove = A("Retirer la connexion sélectionnée", self.remove_account)
@@ -7661,7 +9549,7 @@ class PaaSWindow(QMainWindow):
         cons.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         btn("terminal", "Terminal", self.act_terminal, "Ouvre le terminal du pod dans la console OpenShift")
         sep()
-        fav = btn("fav", "Favori", self.act_fav, "Ajouter ou retirer l'endroit affiché des favoris (Cmd+D)")
+        fav = btn("fav", "Favori", self.act_fav, f"Ajouter ou retirer l'endroit affiché des favoris ({KEY_CMD}D)")
         fav.setCheckable(True)
         lay.addStretch(1)
         ro = QLabel("Lecture seule")
@@ -8045,8 +9933,7 @@ class PaaSWindow(QMainWindow):
             return
         secret = SESSION_SECRETS.get(name)
         if secret:
-            self.accounts[name] = IbmAccount(name, apikey=secret, iam_url=meta.get("iamUrl"),
-                                             cs_url=meta.get("csUrl"))
+            self.accounts[name] = self._ibm_session(meta, apikey=secret)
         iid = f"A{SEP}{name}"
         if iid not in self.nav_items:
             self._nav_add(None, iid, name, "account", index=index,
@@ -8060,42 +9947,71 @@ class PaaSWindow(QMainWindow):
         meta = self.account_meta.get(name)
         if not meta:
             return None
-        r = ask_login(self, title=f"Compte IBM Cloud « {name} »",
-                      intro=(notice.rstrip(".") + ".\n\n" if notice else "") +
-                      "Comme « ibmcloud login --sso » : un code à usage unique suffit (pas de clé API).",
+        iks = bool(meta.get("clusters"))
+        r = ask_login(self, title=f"{'Cluster Kubernetes' if iks else 'Compte IBM Cloud'} « {name} »",
+                      intro=(notice.rstrip(".") + ". " if notice else "") + (
+                          "Comme « ibmcloud login --sso » puis « ibmcloud ks cluster config » : un code suffit."
+                          if iks else "Comme « ibmcloud login --sso » : un code à usage unique suffit."),
                       iam_url=meta.get("iamUrl"))
         if not r or not r.get("code"):
             return None
         return self._open_ibm(meta, r["code"])
 
+    @staticmethod
+    def _ibm_session(meta, apikey=None, passcode=None):
+        acc = IbmAccount(meta["name"], apikey=apikey, passcode=passcode, iam_url=meta.get("iamUrl"),
+                         cs_url=meta.get("csUrl"), account=meta.get("account"), only=meta.get("clusters"))
+        acc.account_name = meta.get("accountName", "")
+        return acc
+
+    def _choose_account(self, name, choices):
+        """Comme « Select an account » de « ibmcloud login --sso » : le compte choisi est retenu pour cette
+        connexion (son identifiant n'est pas un secret) ; la session est gardée, pas besoin d'un nouveau code."""
+        labels = [f"{n}  ({g})" for g, n in choices]
+        item, ok = QInputDialog.getItem(self, APP_NAME, f"« {name} » : ton code donne accès à plusieurs comptes "
+                                        "IBM Cloud. Lequel utiliser ?", labels, 0, False)
+        if not ok or item not in labels:
+            return None
+        guid, acc_name = choices[labels.index(item)]
+        meta = self.account_meta.get(name)
+        if meta is not None:
+            new = clean_account(dict(meta, account=guid, accountName=acc_name))
+            self.account_meta[name] = new
+            self.config.data["accounts"] = [new if a["name"] == name else a for a in self.config.accounts]
+            self._save()
+        acc = self.accounts.get(name)
+        if acc is not None and hasattr(acc, "choose_account"):
+            acc.choose_account(guid, acc_name)
+        return guid
+
     def _open_ibm(self, meta, code):
         name = meta["name"]
         if is_api_key(code):
             SESSION_SECRETS[name] = code
-            acc = IbmAccount(name, apikey=code, iam_url=meta.get("iamUrl"), cs_url=meta.get("csUrl"))
+            acc = self._ibm_session(meta, apikey=code)
         else:
-            acc = IbmAccount(name, passcode=code, iam_url=meta.get("iamUrl"), cs_url=meta.get("csUrl"))
+            acc = self._ibm_session(meta, passcode=code)
         self.accounts[name] = acc
         self._nav_set_placeholder(f"A{SEP}{name}", "Chargement…")
         return acc
 
-    def add_connection(self):
-        """Connexion directe à un cluster OpenShift : serveur + namespace(s) + code à usage unique."""
-        r = ask_login(self, title="Nouvelle connexion à un cluster OpenShift",
-                      intro="Comme « oc login -u passcode -p <code> --server=<serveur> », puis « oc project "
-                            "<namespace> ». L'adresse du serveur figure dans la console IBM Cloud (« Master URL ») "
-                            "ou dans la commande de connexion de la console OpenShift.",
-                      name="", server="", namespaces="", iam_url=IAM_DEFAULT, console="")
+    def _names(self):
+        return [a["name"] for a in self.config.accounts]
+
+    def add_connection(self, *_args, kind="cluster"):
+        """Nouvelle connexion, type choisi en haut de la fenêtre : cluster OpenShift (serveur + code, comme
+        « oc login »), cluster Kubernetes IKS (nom du cluster + code, comme « ibmcloud ks cluster config ») ou
+        compte IBM Cloud entier (code, comme « ibmcloud login --sso »). Le reste est facultatif."""
+        r = ask_login(self, title="Nouvelle connexion", name="", server="", namespaces="", console="",
+                      clusters="", account="", iam_url=IAM_DEFAULT, cs_url=CS_DEFAULT, choose_kind=kind,
+                      taken=self._names())
         if r:
+            if r.get("kind") == "ibm" or not r.get("server"):
+                r = dict(r, kind="ibm")
             self._store_meta(r, None, r.get("code"))
 
-    def add_account(self):
-        r = ask_login(self, title="Nouveau compte IBM Cloud",
-                      intro="Liste les clusters du compte, si tes droits IBM le permettent. Sinon, utilise plutôt "
-                            "« Nouvelle connexion à un cluster » (serveur + namespace).",
-                      name="Mon compte IBM Cloud", iam_url=IAM_DEFAULT, cs_url=CS_DEFAULT)
-        if r:
-            self._store_meta(dict(r, kind="ibm"), None, r.get("code"))
+    def add_account(self, *_args):
+        self.add_connection(kind="ibm")
 
     def _store_meta(self, r, old_name, code=None):
         meta = clean_account(r)
@@ -8153,10 +10069,16 @@ class PaaSWindow(QMainWindow):
         if self._is_direct(meta):
             r = ask_login(self, title=f"Connexion « {name} »", name=name, server=meta["server"],
                           namespaces=", ".join(meta.get("namespaces", [])), iam_url=meta.get("iamUrl"),
-                          code_required=False, console=meta.get("console", ""))
+                          code_required=False, console=meta.get("console", ""),
+                          taken=[n for n in self._names() if n != name])
         else:
-            r = ask_login(self, title=f"Compte IBM Cloud « {name} »", name=name, iam_url=meta.get("iamUrl"),
-                          cs_url=meta.get("csUrl"), code_required=False)
+            iks = bool(meta.get("clusters"))
+            r = ask_login(self, title=f"{'Cluster Kubernetes' if iks else 'Compte IBM Cloud'} « {name} »",
+                          name=name, iam_url=meta.get("iamUrl"), cs_url=meta.get("csUrl"), code_required=False,
+                          clusters=", ".join(meta.get("clusters", [])) if iks else None,
+                          namespaces=", ".join(meta.get("namespaces", [])) if iks else None,
+                          account=meta.get("account", ""), account_name=meta.get("accountName", ""),
+                          taken=[n for n in self._names() if n != name])
             if r:
                 r["kind"] = "ibm"
         if r:
@@ -8518,6 +10440,15 @@ class PaaSWindow(QMainWindow):
 
             def err(e):
                 self._listing.discard(name)
+                if getattr(e, "accounts", None):         # plusieurs comptes IBM Cloud : comme « Select an account »
+                    if self._choose_account(name, e.accounts):
+                        QTimer.singleShot(0, lambda: self._expand(iid))
+                        return
+                    self.accounts.pop(name, None)            # aucun compte choisi : la session est abandonnée
+                    self._nav_set_placeholder(iid, "Code à saisir (clic pour se connecter)")
+                    self.nav_items[iid].setExpanded(False)
+                    self.flash("Aucun compte IBM Cloud choisi : connexion annulée.", 8000)
+                    return
                 if getattr(e, "status", None) in (400, 401) and name != DEMO_NAME:
                     self.accounts.pop(name, None)            # code refusé ou session finie : on en redemande un
                     self._nav_set_placeholder(iid, "Code à saisir (clic pour se connecter)")
@@ -8532,7 +10463,7 @@ class PaaSWindow(QMainWindow):
                 if self.loc.get("view") == "account" and self.loc.get("acc") == name:
                     buttons = [("Réessayer", self.refresh)]
                     if getattr(e, "status", None) == 403:
-                        buttons = [("Nouvelle connexion à un cluster…", self.add_connection)]
+                        buttons = [("Nouvelle connexion…", self.add_connection)]
                     self._show_message("Clusters indisponibles", str(e), "err", buttons)
             self.bg(acc.list_clusters, lambda cls: (self._listing.discard(name), self._fill_clusters(name, cls)), err)
         elif t == "C":
@@ -8589,7 +10520,7 @@ class PaaSWindow(QMainWindow):
             cluster = self.clusters.get(key, cluster)
         meta = self.account_meta.get(acc, {})
         declared = meta.get("namespaces", []) if self._is_direct(meta) else \
-            self.config.cluster_pref(cid).get("namespaces", [])
+            (self.config.cluster_pref(cid).get("namespaces") or meta.get("namespaces", []))
         self.flash(f"Connexion à {cluster['name']}…", 30000)
         self._nav_set_placeholder(ciid, "Connexion…")
 
@@ -8646,8 +10577,7 @@ class PaaSWindow(QMainWindow):
         notice = self._notice.pop((acc, cid), "")
         lead = (notice.rstrip(".") + ".\n\n") if notice else ""
         if self._is_direct(meta):
-            r = ask_login(self, title=f"Connexion à « {acc} »",
-                          intro=lead + "Comme « oc login -u passcode -p <code> --server=<serveur> ».",
+            r = ask_login(self, title=f"Connexion à « {acc} »", intro=lead.strip(),
                           server=meta["server"], namespaces=", ".join(meta.get("namespaces", [])),
                           iam_url=meta.get("iamUrl"))
             if r and (r["server"] != meta["server"] or r["namespaces"] != meta.get("namespaces", [])):
@@ -8661,9 +10591,7 @@ class PaaSWindow(QMainWindow):
         prefs = self.config.cluster_pref(cid)
         account = self.accounts.get(acc)
         r = ask_login(self, title=f"Cluster « {cluster['name']} »",
-                      intro=lead + "Comme « oc login -u passcode » : il faut un nouveau code (chacun ne sert qu'une "
-                            "fois). "
-                            "Indique tes namespaces si le cluster ne te laisse pas les lister.",
+                      intro=lead + "Il faut un nouveau code : chacun ne sert qu'une fois.",
                       namespaces=", ".join(prefs.get("namespaces", [])),
                       iam_url=getattr(account, "iam_url", IAM_DEFAULT))
         if r and r.get("namespaces") != prefs.get("namespaces", []):
@@ -8829,11 +10757,15 @@ class PaaSWindow(QMainWindow):
                         props = [("Serveur", meta["server"]), ("Namespaces", ", ".join(meta.get("namespaces", [])))]
                     else:
                         on = a in self.accounts
-                        vals = [a, "Compte IBM Cloud", meta.get("csUrl", ""), "", "session ouverte" if on
-                                else "code à saisir"]
-                        icon, lvl = "account", "ok" if on else "off"
-                        props = [("Point d'accès IAM", meta.get("iamUrl", "")),
-                                 ("Point d'accès Containers", meta.get("csUrl", ""))]
+                        iks = ", ".join(meta.get("clusters", []))
+                        vals = [a, "Cluster Kubernetes" if iks else "Compte IBM Cloud", iks or meta.get("csUrl", ""),
+                                ", ".join(meta.get("namespaces", [])), "session ouverte" if on else "code à saisir"]
+                        icon, lvl = "kubernetes" if iks else "account", "ok" if on else "off"
+                        props = ([("Cluster(s)", iks), ("Namespaces", ", ".join(meta.get("namespaces", [])))]
+                                 if iks else []) + [
+                            ("Compte", meta.get("accountName") or meta.get("account") or "choisi à la connexion"),
+                            ("Point d'accès IAM", meta.get("iamUrl", "")),
+                            ("Point d'accès Containers", meta.get("csUrl", ""))]
                     rows.append({"id": a, "values": vals, "icon": icon, "level": lvl, "props": props,
                                  "kind_label": vals[1]})
                 self.listview.configure_columns([("Nom", 240, "w"), ("Type", 150, "w"), ("Adresse", 360, "w"),
@@ -8842,12 +10774,13 @@ class PaaSWindow(QMainWindow):
                 self._show(self.listview)
             else:
                 self._show_message(f"Bienvenue dans {APP_NAME}",
-                                   "Ajoute une connexion à un cluster OpenShift : adresse du serveur, namespace et "
-                                   "code à usage unique (comme « oc login -u passcode »). Pas besoin de clé API.\n\n"
+                                   "Ajoute une connexion : un cluster OpenShift (adresse du serveur et code, comme "
+                                   "« oc login -u passcode ») ou un cluster Kubernetes IKS (nom du cluster et code, "
+                                   "comme « ibmcloud ks cluster config »). Pas besoin de clé API.\n\n"
                                    "Si tes droits IBM Cloud permettent de lister les clusters, tu peux aussi ajouter "
                                    "le compte IBM Cloud entier. Pour essayer sans rien connecter : Aide › Mode "
                                    "démonstration.",
-                                   "welcome", [("Nouvelle connexion à un cluster…", self.add_connection),
+                                   "welcome", [("Nouvelle connexion…", self.add_connection),
                                                ("Ajouter un compte IBM Cloud…", self.add_account)])
             return
         if v == "account":
@@ -9111,7 +11044,7 @@ class PaaSWindow(QMainWindow):
         if not rep_:
             return
         cl = self.clusters.get((self.loc.get("acc"), self.loc.get("cid")), {})
-        QApplication.clipboard().setText(greenops_terraform(rep_, self.loc.get("ns", ""), cl.get("name", "")))
+        QApplication.clipboard().setText(tr_report(greenops_terraform(rep_, self.loc.get("ns", ""), cl.get("name", ""))))
         self.flash("Texte copié : colle-le dans la demande de modification Terraform.")
 
     def _load_changes(self, seq, kube, loc):
@@ -9140,7 +11073,7 @@ class PaaSWindow(QMainWindow):
             return
         self._health_console(e)
 
-    # ---- photos d'un namespace (enregistrées sur ce Mac, jamais de valeur de secret)
+    # ---- photos d'un namespace (enregistrées sur cet ordinateur, jamais de valeur de secret)
     def _photo_dir(self):
         return os.path.join(self.config.dir, "photos")
 
@@ -9204,7 +11137,7 @@ class PaaSWindow(QMainWindow):
         if not path or not os.path.realpath(path).startswith(folder + os.sep) or not path.endswith(".json"):
             return
         if not confirm(self, "Supprimer la photo", f"Supprimer la {label or 'photo'} ?\n\nLe fichier est effacé de "
-                       "ce Mac ; les autres photos sont gardées.", "Supprimer"):
+                       "cet ordinateur ; les autres photos sont gardées.", "Supprimer"):
             return
         try:
             os.remove(path)
@@ -9229,7 +11162,7 @@ class PaaSWindow(QMainWindow):
                                   cl.get("name", ""))
 
         def ok(report):
-            tab = TextTab(self, report, f"comparaison_{loc['ns']}.txt", yaml_highlight=False)
+            tab = TextTab(self, tr_report(report), f"comparaison_{loc['ns']}.txt", yaml_highlight=False)
             self._add_tab(tab, f"Comparaison · {loc['ns']}", "history")
         self.bg(work, ok, lambda e: QMessageBox.warning(self, APP_NAME, f"Comparaison impossible :\n\n{e}"))
 
@@ -9502,7 +11435,7 @@ class PaaSWindow(QMainWindow):
                         lambda: self.compare_locs((pair[0]["loc"], self._side_label(pair[0])),
                                                   (pair[1]["loc"], self._side_label(pair[1]))))
         elif self.loc["view"] == "folder" and sel:
-            a = m.addAction(Icons.get("compare"), "Comparer : sélectionne deux namespaces (⌘+clic)")
+            a = m.addAction(Icons.get("compare"), f"Comparer : sélectionne deux namespaces ({KEY_CMD}clic)")
             a.setEnabled(False)
         if objs:
             kinds = {r["res"]["kind"] for r in objs}
@@ -9576,9 +11509,9 @@ class PaaSWindow(QMainWindow):
             m.addAction(Glyphs.get("copy"), "Copier l'adresse", lambda: self._copy(ln.get("url", "")))
             m.addAction("Modifier le lien…", lambda: self.edit_link(k, j))
             n_links = len(self.config.data["folders"][k].get("links", []))
-            up = m.addAction(Glyphs.get("chevup"), "Monter\t⌥↑", lambda: self.move_link(k, j, j - 1))
+            up = m.addAction(Glyphs.get("chevup"), f"Monter\t{KEY_ALT}↑", lambda: self.move_link(k, j, j - 1))
             up.setEnabled(j > 0)
-            down = m.addAction(Glyphs.get("chevdown"), "Descendre\t⌥↓", lambda: self.move_link(k, j, j + 1))
+            down = m.addAction(Glyphs.get("chevdown"), f"Descendre\t{KEY_ALT}↓", lambda: self.move_link(k, j, j + 1))
             down.setEnabled(j < n_links - 1)
             m.addAction("Retirer le lien…", lambda: self.remove_link(k, j))
         if kind == "FOLD":
@@ -9587,11 +11520,11 @@ class PaaSWindow(QMainWindow):
             m.addAction(Icons.get("lk_gitlabci"), "Ajouter les pipelines GitLab CI…",
                         lambda: self.add_link(k, kind="gitlabci"))
             m.addAction("Renommer le dossier…", lambda: self.rename_folder(k))
-            m.addAction("Code AP…", lambda: self.set_folder_code(k))
+            m.addAction("AUID…", lambda: self.set_folder_code(k))
             n_folders = len(self.config.data.get("folders", []))
-            up = m.addAction(Glyphs.get("chevup"), "Monter\t⌥↑", lambda: self.move_folder(k, k - 1))
+            up = m.addAction(Glyphs.get("chevup"), f"Monter\t{KEY_ALT}↑", lambda: self.move_folder(k, k - 1))
             up.setEnabled(k > 0)
-            down = m.addAction(Glyphs.get("chevdown"), "Descendre\t⌥↓", lambda: self.move_folder(k, k + 1))
+            down = m.addAction(Glyphs.get("chevdown"), f"Descendre\t{KEY_ALT}↓", lambda: self.move_folder(k, k + 1))
             down.setEnabled(k < n_folders - 1)
             m.addAction("Supprimer le dossier…", lambda: self.delete_folder(k))
         if kind == "FAV":
@@ -9607,9 +11540,9 @@ class PaaSWindow(QMainWindow):
             self._folder_menu(m, lambda n: self.move_favorite(i, n), fav.get("folder", ""),
                               lambda: self.new_folder(fav_index=i))
             sib = self._fav_siblings(i)
-            up = m.addAction(Glyphs.get("chevup"), "Monter\t⌥↑", lambda: self.move_favorite_order(i, -1))
+            up = m.addAction(Glyphs.get("chevup"), f"Monter\t{KEY_ALT}↑", lambda: self.move_favorite_order(i, -1))
             up.setEnabled(sib.index(i) > 0)
-            down = m.addAction(Glyphs.get("chevdown"), "Descendre\t⌥↓", lambda: self.move_favorite_order(i, 1))
+            down = m.addAction(Glyphs.get("chevdown"), f"Descendre\t{KEY_ALT}↓", lambda: self.move_favorite_order(i, 1))
             down.setEnabled(sib.index(i) < len(sib) - 1)
             m.addAction(Glyphs.get("star"), "Retirer des favoris", lambda: self.remove_favorite(i))
             if fav.get("ns"):
@@ -9959,8 +11892,8 @@ class PaaSWindow(QMainWindow):
 
         def link(f):
             return console_link(base, res=CATALOG_BY_KEY[f["res"]], ns=data.get("ns"), name=f["name"]) if base else ""
-        QApplication.clipboard().setText(health_report(data.get("health", []), data.get("ns", ""),
-                                                       data.get("cluster", ""), link, data.get("contacts")))
+        QApplication.clipboard().setText(tr_report(health_report(data.get("health", []), data.get("ns", ""),
+                                                       data.get("cluster", ""), link, data.get("contacts"))))
         self.flash("Résumé copié : colle-le dans le ticket.")
 
     def open_yaml(self, res, ns, name, obj=None):
@@ -10243,14 +12176,14 @@ class PaaSWindow(QMainWindow):
         names = [d["name"] for d in folders]
         for k, d in enumerate(folders):
             fiid = f"FOLD{SEP}{k}"
-            fit = self._nav_add("FAVS", fiid, d["name"] + (f"  · {d['code']}" if d.get("code") else ""), "folder")
+            fit = self._nav_add("FAVS", fiid, folder_text(d), "folder")
             fit.setData(0, FOLDER_ROLE, d["name"])
             fit.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDropEnabled
                          | Qt.ItemFlag.ItemIsDragEnabled)
             members = self._fav_members(d["name"])
-            fit.setToolTip(0, "Dossier d'application" + (f" · code AP {d['code']}" if d.get("code") else "") +
+            fit.setToolTip(0, "Dossier d'application" + (f" · AUID {d['code']}" if d.get("code") else "") +
                            f" · {len(members)} favori{'s' if len(members) > 1 else ''}\n"
-                           "Glisser sur un autre dossier (ou ⌥↑ / ⌥↓) pour changer l'ordre")
+                           f"Glisser sur un autre dossier (ou {KEY_ALT}↑ / {KEY_ALT}↓) pour changer l'ordre")
             for i in members:
                 self._fav_item(fiid, i, favs[i])
             for j, ln in enumerate(d.get("links", [])):
@@ -10259,7 +12192,7 @@ class PaaSWindow(QMainWindow):
                                     LINK_TYPE[kind][1])
                 lit.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsDragEnabled)
                 lit.setToolTip(0, f"{LINK_TYPE[kind][0]} · {ln.get('url', '')}\n"
-                                  "Glisser sur un autre lien du dossier (ou ⌥↑ / ⌥↓) pour changer l'ordre")
+                                  f"Glisser sur un autre lien du dossier (ou {KEY_ALT}↑ / {KEY_ALT}↓) pour changer l'ordre")
             fit.setExpanded(d["name"] == open_folder or (not first and d["name"] not in closed))
         for i, f in enumerate(favs):
             if f.get("folder", "") not in names:
@@ -10297,7 +12230,7 @@ class PaaSWindow(QMainWindow):
         cl = self.clusters.get((f.get("acc"), f.get("cid")), {})
         it.setToolTip(0, " › ".join(x for x in (f.get("acc"), cl.get("name") if cl.get("name") != f.get("acc")
                                                 else "", f.get("ns")) if x) +
-                      "\nGlisser sur un autre favori du dossier (ou ⌥↑ / ⌥↓) pour changer l'ordre")
+                      f"\nGlisser sur un autre favori du dossier (ou {KEY_ALT}↑ / {KEY_ALT}↓) pour changer l'ordre")
         return it
 
     # ------------------------------------------------------------------ dossiers d'application
@@ -10474,7 +12407,7 @@ class PaaSWindow(QMainWindow):
         folders = self.config.data.get("folders", [])
         if not 0 <= k < len(folders):
             return
-        code, ok = QInputDialog.getText(self, "Code AP", f"Code AP de « {folders[k]['name']} » (facultatif) :",
+        code, ok = QInputDialog.getText(self, "AUID", f"AUID de « {folders[k]['name']} » (facultatif) :",
                                         QLineEdit.EchoMode.Normal, folders[k].get("code", ""))
         if ok:
             folders[k]["code"] = " ".join((code or "").split())[:30]
@@ -10558,7 +12491,7 @@ class PaaSWindow(QMainWindow):
     def _folder_menu(self, m, on_pick, current=None, new=None):
         sub = m.addMenu(Icons.get("folder"), "Ranger dans le dossier")
         for d in self.config.data.get("folders", []):
-            a = sub.addAction(d["name"] + (f"  · {d['code']}" if d.get("code") else ""),
+            a = sub.addAction(folder_text(d),
                               lambda n=d["name"]: on_pick(n))
             a.setCheckable(True)
             a.setChecked(d["name"] == current)
@@ -10774,10 +12707,14 @@ class PaaSWindow(QMainWindow):
         d = SettingsDialog(self, self.config.settings)
         if d.exec() != QDialog.DialogCode.Accepted:
             return
+        before = self.config.settings.get("language", "en")
         self.config.settings.update(d.s)
         self._save()
         NET.configure(self.config.settings)
         self.flash("Paramètres enregistrés.")
+        if d.s.get("language", "en") != before:     # dans les deux langues : celle d'avant et la nouvelle
+            QMessageBox.information(self, APP_NAME, f"Restart {APP_NAME} to apply the new language.\n"
+                                                    f"Relance {APP_NAME} pour appliquer la nouvelle langue.")
 
     def show_shortcuts(self):
         k = (lambda s: QKeySequence(s).toString(QKeySequence.SequenceFormat.NativeText))
@@ -10787,9 +12724,9 @@ class PaaSWindow(QMainWindow):
                  (k("Ctrl+Shift+O"), "Ouvrir dans la console OpenShift (pour modifier)"),
                  (k("Ctrl+T"), "Terminal du pod (console OpenShift)"),
                  (k("Ctrl+D"), "Ajouter / retirer des favoris"),
-                 (f"{k('Ctrl+P')} ou {k('Ctrl+K')}", "Rechercher un namespace, un favori, un dossier ou un lien"),
+                 (f"{k('Ctrl+P')} / {k('Ctrl+K')}", "Rechercher un namespace, un favori, un dossier ou un lien"),
                  (k("Ctrl+F"), "Rechercher dans la vue (liste, revue, changements, logs)"), (f"{k('Ctrl+[')} / {k('Ctrl+]')}", "Précédent / Suivant"),
-                 (f"{k('Ctrl+Up')} ou {k('Backspace')}", "Dossier parent"), (k("Ctrl+W"), "Fermer l'onglet"),
+                 (f"{k('Ctrl+Up')} / {k('Backspace')}", "Dossier parent"), (k("Ctrl+W"), "Fermer l'onglet"),
                  (k("Meta+Tab") if IS_MAC else k("Ctrl+Tab"), "Onglet suivant"),
                  (k("Ctrl+Alt+P"), "Volet des détails")]
         QMessageBox.information(self, "Raccourcis clavier", "\n".join(f"{a}\t{b}" for a, b in lines))
@@ -10803,7 +12740,7 @@ class PaaSWindow(QMainWindow):
                 "\n\nAdresses contactées depuis le lancement :\n  " +
                 ("\n  ".join(opened) if opened else "(aucune)") +
                 "\n\nCertificats : " + ("ceux du Mac et ceux de Python" if NET.use_mac and NET.mac_pem
-                                        else "ceux de Python") +
+                                        else "ceux de Windows et ceux de Python" if IS_WIN else "ceux de Python") +
                 (f" + {short_path(os.path.expanduser(NET.ca_file))}" if NET.ca_file else "") +
                 "\nProxy : " + {"auto": "automatique", "none": "aucun"}.get(NET.proxy, NET.proxy))
         QMessageBox.information(self, "Verrou réseau", text)
@@ -10863,11 +12800,13 @@ def main():
     installer_verrou()
     config = Config()
     NET.configure(config.settings, mac_pem)
+    set_language(config.settings.get("language", "en"))
+    installer_traduction()
     app = QApplication(sys.argv[:1])
     from PySide6.QtCore import QLibraryInfo, QTranslator
-    tr = QTranslator(app)
-    if tr.load("qtbase_fr", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
-        app.installTranslator(tr)
+    qt_tr = QTranslator(app)                  # boutons et menus standard de Qt dans la même langue
+    if language() == "fr" and qt_tr.load("qtbase_fr", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(qt_tr)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(VERSION)
     app.setOrganizationName(ORG_NAME)

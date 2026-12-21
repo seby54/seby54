@@ -50,8 +50,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "AAP Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "1.3"           # à augmenter à chaque modification
-VERSION_DATE = "06/12/2026"
+VERSION = "1.4"           # à augmenter à chaque modification
+VERSION_DATE = "21/12/2026"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -501,6 +501,8 @@ PAGE_SIZE = 200          # éléments par page (maximum accepté par AAP)
 FOLLOW_EVERY_MS = 3000   # suivi d'un job en cours : nouveaux événements toutes les 3 s, état toutes les 6 s
 MAX_EVENTS_AUTO = 3000   # log chargée d'office jusqu'à ce nombre d'événements (15 requêtes) ; ensuite, à la demande
 MAX_SEARCH_REQUESTS = 100  # recherche : au-delà, il faut réduire la période
+MAX_TEAMS_READ = 50       # droits d'un utilisateur : une requête par équipe, au plus ce nombre d'équipes lues
+MAX_USERS_FOUND = 50      # recherche d'utilisateurs : premiers résultats affichés
 
 
 class Throttle:
@@ -972,6 +974,7 @@ class AapClient:
         self.lock_reason = ""
         self.me = {}
         self.throttle = Throttle()
+        self.sent = 0                       # requêtes envoyées depuis la connexion (affichage seulement)
         self._lock = threading.Lock()
         self._cache = {}
         self._key_locks = {}
@@ -1071,6 +1074,8 @@ class AapClient:
         while True:
             try:
                 with self.throttle.slot():               # débit et nombre de requêtes simultanées limités
+                    with self._lock:
+                        self.sent += 1
                     status, hdrs, raw = self._send(method, url, headers, data, timeout=timeout)
             except NetError as exc:
                 raise AapError(f"AAP injoignable : {exc}") from None
@@ -1281,11 +1286,317 @@ class AapClient:
             return names
         return self._cached(("inv", inv_id), fetch, ttl=600)
 
+    # ---- utilisateurs et droits (1.4) : lecture seule
+    def find_users(self, text, limit=MAX_USERS_FOUND):
+        """Utilisateurs dont l'identifiant, le nom ou l'e-mail contient le texte (une requête)."""
+        js = self.request("GET", "/users/", {"search": text, "order_by": "username", "page_size": limit})
+        return list(js.get("results") or []), int(js.get("count") or 0)
+
+    def user(self, uid):
+        return self.request("GET", f"/users/{int(uid)}/")
+
+    def user_access(self, uid):
+        """Équipes et rôles d'un utilisateur, et rôles de chacune de ses équipes : 2 requêtes + 1 par équipe
+        (au plus MAX_TEAMS_READ équipes). Une équipe dont AAP refuse les rôles est notée None, sans tout arrêter."""
+        uid = int(uid)
+
+        def fetch():
+            teams = self.pages(f"/users/{uid}/teams/", {"order_by": "name"})
+            roles = self.pages(f"/users/{uid}/roles/", {"order_by": "id"})
+            team_roles = {}
+            for t in teams[:MAX_TEAMS_READ]:
+                try:
+                    team_roles[str(t.get("id"))] = self.pages(f"/teams/{int(t.get('id'))}/roles/", {"order_by": "id"})
+                except AuthError:
+                    raise
+                except AapError:
+                    team_roles[str(t.get("id"))] = None
+            return {"teams": teams, "roles": roles, "team_roles": team_roles}
+        return self._cached(("access", uid), fetch)
+
+    def access_list(self, rtype, rid):
+        """Qui a accès à une ressource (template, workflow, inventaire) : une requête (plus les pages)."""
+        path = RES_PATH.get(rtype)
+        if not path:
+            raise AapError(f"Type de ressource non pris en charge : {rtype}")
+        return self._cached(("acl", rtype, int(rid)), lambda: self.pages(f"/{path}/{int(rid)}/access_list/",
+                                                                       {"order_by": "username"}))
+
+    def org_resources(self, org_id, rtype, limit=1000):
+        """Ressources d'un type dans une organisation (« Détailler » une ligne d'organisation)."""
+        path = RES_PATH.get(rtype)
+        if not path:
+            raise AapError(f"Type de ressource non pris en charge : {rtype}")
+        return self._cached(("orgres", int(org_id), rtype), lambda: self.pages(
+            f"/organizations/{int(org_id)}/{path}/", {"order_by": "name"}, limit=limit))
+
+    def ui_url(self, rtype, rid):
+        """Page d'un objet dans l'interface web d'AAP (2.4 : /#/… ; 2.5+ : chemins de la passerelle)."""
+        if rid is None:
+            return ""
+        rid = int(rid)
+        if self.gateway:
+            paths = {"job_template": f"/execution/templates/job-template/{rid}/details",
+                     "workflow_job_template": f"/execution/templates/workflow-job-template/{rid}/details",
+                     "inventory": f"/execution/infrastructure/inventories/inventory/{rid}/details",
+                     "project": f"/execution/projects/{rid}/details",
+                     "credential": f"/execution/infrastructure/credentials/{rid}/details",
+                     "user": f"/access/users/{rid}/details", "team": f"/access/teams/{rid}/details",
+                     "organization": f"/access/organizations/{rid}/details"}
+        else:
+            paths = {"job_template": f"/#/templates/job_template/{rid}/details",
+                     "workflow_job_template": f"/#/templates/workflow_job_template/{rid}/details",
+                     "inventory": f"/#/inventories/inventory/{rid}/details",
+                     "project": f"/#/projects/{rid}/details", "credential": f"/#/credentials/{rid}/details",
+                     "user": f"/#/users/{rid}/details", "team": f"/#/teams/{rid}/details",
+                     "organization": f"/#/organizations/{rid}/details"}
+        p = paths.get(rtype)
+        return self.base + p if p else ""
+
     def ui_job_url(self, kind, jid):
         sub = "workflow" if kind == "workflow" else "playbook"
         if self.gateway:
             return f"{self.base}/execution/jobs/{sub}/{jid}/output"
         return f"{self.base}/#/jobs/{sub}/{jid}/output"
+
+
+# ======================================================================================
+# Droits d'un utilisateur (1.4) : calcul sur le Mac à partir des rôles lus dans AAP (sans Qt)
+# ======================================================================================
+# Un droit vient de quatre endroits : directement sur la ressource, d'une équipe, d'un rôle sur toute une
+# organisation (« Exécution » = tous les job templates et workflows de l'organisation), ou du compte lui-même
+# (superutilisateur, auditeur système). AAP 2.4 n'affiche que le premier sur la page d'un utilisateur.
+
+RES_TYPES = ("inventory", "job_template", "workflow_job_template")      # types montrés d'office
+RES_LABEL = {"job_template": "Job template", "workflow_job_template": "Workflow", "inventory": "Inventaire",
+             "project": "Projet", "credential": "Identifiant", "execution_environment": "Environnement d'exécution",
+             "notification_template": "Notification", "instance_group": "Groupe d'instances",
+             "credential_type": "Type d'identifiant", "organization": "Organisation", "team": "Équipe"}
+RES_PATH = {"job_template": "job_templates", "workflow_job_template": "workflow_job_templates",
+            "inventory": "inventories", "project": "projects", "credential": "credentials",
+            "execution_environment": "execution_environments", "notification_template": "notification_templates"}
+RIGHT_LABEL = {"admin": "Admin", "execute": "Exécution", "read": "Lecture", "use": "Utilisation",
+               "update": "Mise à jour", "adhoc": "Ad hoc", "approve": "Approbation", "member": "Membre",
+               "auditor": "Auditeur", "jobtemplateadmin": "Admin des job templates",
+               "workflowadmin": "Admin des workflows", "inventoryadmin": "Admin des inventaires",
+               "projectadmin": "Admin des projets", "credentialadmin": "Admin des identifiants",
+               "notificationadmin": "Admin des notifications",
+               "executionenvironmentadmin": "Admin des environnements d'exécution",
+               "systemadministrator": "Superutilisateur", "systemauditor": "Auditeur système"}
+RIGHT_ORDER = ("admin", "execute", "update", "adhoc", "use", "approve", "read")
+_IMPLIES_DEFAULT = {"admin": {"admin", "use", "update", "read"}, "use": {"use", "read"},
+                    "update": {"update", "read"}, "read": {"read"}}
+IMPLIES = {      # ce qu'un rôle sur une ressource donne aussi (comme les rôles parents d'AAP)
+    "job_template": {"admin": {"admin", "execute", "read"}, "execute": {"execute", "read"}, "read": {"read"}},
+    "workflow_job_template": {"admin": {"admin", "execute", "approve", "read"}, "execute": {"execute", "read"},
+                              "approve": {"approve", "read"}, "read": {"read"}},
+    "inventory": {"admin": {"admin", "update", "adhoc", "use", "read"}, "update": {"update", "read"},
+                  "adhoc": {"adhoc", "use", "read"}, "use": {"use", "read"}, "read": {"read"}},
+}
+ORG_GRANTS = {   # rôle sur une organisation -> droit sur toutes ses ressources de chaque type
+    "admin": {"job_template": "admin", "workflow_job_template": "admin", "inventory": "admin", "project": "admin",
+              "credential": "admin", "notification_template": "admin", "execution_environment": "admin"},
+    "execute": {"job_template": "execute", "workflow_job_template": "execute"},
+    "jobtemplateadmin": {"job_template": "admin"},
+    "workflowadmin": {"workflow_job_template": "admin"},
+    "inventoryadmin": {"inventory": "admin"},
+    "projectadmin": {"project": "admin"},
+    "credentialadmin": {"credential": "admin"},
+    "notificationadmin": {"notification_template": "admin"},
+    "executionenvironmentadmin": {"execution_environment": "admin"},
+    "auditor": {"job_template": "read", "workflow_job_template": "read", "inventory": "read", "project": "read",
+                "credential": "read"},
+    "approve": {"workflow_job_template": "approve"},
+}
+
+
+def role_key(name):
+    """« Ad Hoc » -> « adhoc », « Job Template Admin » -> « jobtemplateadmin »."""
+    return re.sub(r"[^a-z]", "", str(name or "").lower())
+
+
+def field_key(field):
+    """Champ de rôle d'AAP (descendant_roles) -> clé : « approval_role » -> « approve »."""
+    k = re.sub(r"_role$", "", str(field or "")).replace("_", "")
+    return {"approval": "approve"}.get(k, k)
+
+
+def implied(rtype, right):
+    return set((IMPLIES.get(rtype) or _IMPLIES_DEFAULT).get(right) or {right})
+
+
+def type_label(rtype, display=""):
+    return RES_LABEL.get(rtype) or display or rtype or "?"
+
+
+def right_label(key):
+    return RIGHT_LABEL.get(key) or key
+
+
+def rights_text(rtype, rights):
+    """Le droit le plus fort, sans répéter ce qu'il donne déjà : {admin, execute, read} -> « Admin »."""
+    keep = [r for r in rights if not any(o != r and r in implied(rtype, o) for o in rights)]
+    keep.sort(key=lambda r: RIGHT_ORDER.index(r) if r in RIGHT_ORDER else len(RIGHT_ORDER))
+    text = ", ".join(right_label(r) for r in keep)
+    return text[:1] + text[1:].lower() if text else ""
+
+
+def user_full_name(u):
+    return " ".join(x for x in (str(u.get("first_name") or "").strip(), str(u.get("last_name") or "").strip()) if x)
+
+
+def user_source(u):
+    if u.get("ldap_dn"):
+        return "annuaire LDAP"
+    if u.get("external_account"):
+        return "compte externe (SSO)"
+    return "compte local"
+
+
+def user_rights(user, access):
+    """Équipes, organisations et droits effectifs d'un utilisateur, avec leur origine.
+    access : {"teams": [...], "roles": [...], "team_roles": {id: [...] | None}} (AapClient.user_access)."""
+    teams = access.get("teams") or []
+    team_info = OrderedDict()
+    for t in teams:
+        sf = t.get("summary_fields") or {}
+        team_info[t.get("id")] = {"id": t.get("id"), "name": str(t.get("name") or ""), "role": "membre",
+                                  "org": str((sf.get("organization") or {}).get("name") or ""),
+                                  "visible": True}
+    orgs = OrderedDict()
+    rows = OrderedDict()
+
+    def add(rtype, rid, name, right, origin, display="", org=None):
+        key = (rtype, "org", org[0]) if org else (rtype, rid)
+        row = rows.get(key)
+        if row is None:
+            row = rows[key] = {"type": rtype, "type_label": type_label(rtype, display), "id": None if org else rid,
+                               "name": f"Tous ceux de l'organisation « {org[1]} »" if org else name,
+                               "org": org, "wildcard": bool(org), "rights": set(), "origins": []}
+        row["rights"] |= implied(rtype, right)
+        item = (origin, right_label(right))
+        if item not in row["origins"]:
+            row["origins"].append(item)
+
+    def take(role, team=None):
+        sf = role.get("summary_fields") or {}
+        rtype, rid = sf.get("resource_type") or "", sf.get("resource_id")
+        rname = str(sf.get("resource_name") or "")
+        k = role_key(role.get("name"))
+        if not rtype:                                    # rôle système : vu par is_superuser / is_system_auditor
+            return
+        if rtype == "team":
+            if team is None and k in ("member", "admin"):
+                info = team_info.get(rid)
+                if info is None:
+                    info = team_info[rid] = {"id": rid, "name": rname, "role": "membre", "org": "", "visible": True}
+                if k == "admin":
+                    info["role"] = "admin"
+            return
+        if rtype == "organization":
+            if team is None:
+                o = orgs.setdefault(rid, {"id": rid, "name": rname, "roles": []})
+                if k not in o["roles"]:
+                    o["roles"].append(k)
+            what = right_label(k).lower()
+            origin = (f"Organisation « {rname} » ({what})" if team is None
+                      else f"Équipe « {team} » ({what} sur l'organisation)")
+            for t, right in ORG_GRANTS.get(k, {}).items():
+                add(t, None, "", right, origin, org=(rid, rname))
+            return
+        add(rtype, rid, rname, k, "Direct" if team is None else f"Équipe « {team} »",
+            sf.get("resource_type_display_name") or "")
+
+    for r in access.get("roles") or []:
+        take(r)
+    hidden = []
+    for tid, info in team_info.items():
+        troles = (access.get("team_roles") or {}).get(str(tid), "absent")
+        if troles is None:
+            info["visible"] = False
+            hidden.append(info["name"])
+        elif troles != "absent":
+            for r in troles:
+                take(r, team=info["name"])
+    unread = [info["name"] for tid, info in team_info.items()
+              if str(tid) not in (access.get("team_roles") or {})]
+    order = {t: i for i, t in enumerate(RES_TYPES)}
+    out = sorted(rows.values(), key=lambda r: (order.get(r["type"], 9), r["type_label"], not r["wildcard"],
+                                               r["name"].casefold()))
+    for r in out:
+        r["right"] = rights_text(r["type"], r["rights"])
+        r["from"] = " + ".join(o for o, _r in r["origins"])
+    return {"user": user, "teams": list(team_info.values()), "orgs": list(orgs.values()), "rows": out,
+            "hidden_teams": hidden, "unread_teams": unread,
+            "superuser": bool(user.get("is_superuser")), "auditor": bool(user.get("is_system_auditor"))}
+
+
+def org_roles_text(o):
+    return ", ".join(right_label(k).lower() for k in o.get("roles") or []) or "membre"
+
+
+def access_rows(rtype, items):
+    """Lignes de « Qui a accès ? » à partir d'access_list : utilisateur, droit effectif, origines."""
+    valid = set().union(*(IMPLIES.get(rtype) or _IMPLIES_DEFAULT).values())
+    out = []
+    for u in items or []:
+        sf = u.get("summary_fields") or {}
+        rights, origins = set(), []
+        for kind in ("direct_access", "indirect_access"):
+            for e in sf.get(kind) or []:
+                role = e.get("role") or {}
+                k = role_key(role.get("name"))
+                desc = {field_key(d) for d in e.get("descendant_roles") or []} & valid
+                if k == "systemadministrator" or (u.get("is_superuser") and not role.get("resource_type")
+                                                   and not role.get("team_name")):
+                    label, eff = "Superutilisateur", implied(rtype, "admin")
+                elif k == "systemauditor":
+                    label, eff = "Auditeur système", implied(rtype, "read")
+                elif role.get("team_name"):
+                    label = f"Équipe « {role.get('team_name')} »"
+                    if role.get("resource_type") == "organization":
+                        label += f" ({right_label(k).lower()} sur l'organisation)"
+                    eff = desc or implied(rtype, ORG_GRANTS.get(k, {}).get(rtype, k)
+                                          if role.get("resource_type") == "organization" else k)
+                elif role.get("resource_type") == "organization":
+                    label = f"Organisation « {role.get('resource_name') or ''} » ({right_label(k).lower()})"
+                    eff = desc or implied(rtype, ORG_GRANTS.get(k, {}).get(rtype, k))
+                else:
+                    label = "Direct" if kind == "direct_access" else "Indirect"
+                    eff = desc or implied(rtype, k)
+                eff &= valid
+                if not eff:
+                    continue
+                rights |= eff
+                if label not in origins:
+                    origins.append(label)
+        if rights:
+            out.append({"user": u, "id": u.get("id"), "username": str(u.get("username") or ""),
+                        "name": user_full_name(u), "rights": rights, "right": rights_text(rtype, rights),
+                        "from": " + ".join(origins)})
+    out.sort(key=lambda r: r["username"].casefold())
+    return out
+
+
+def user_rights_text(res, types=None, now=None):
+    """Fiche texte (« Copier ») : identité, organisations, équipes, droits filtrés. Rien de secret."""
+    u = res["user"]
+    lines = [f"Droits AAP de {u.get('username')}" + (f" ({user_full_name(u)})" if user_full_name(u) else ""),
+             f"Relevé du {fmt_time(iso_utc(now or now_utc()), with_year=True)} (AAP Explorer {VERSION})"]
+    if res["superuser"]:
+        lines.append("Superutilisateur : tous les droits sur tout AAP.")
+    elif res["auditor"]:
+        lines.append("Auditeur système : lecture de tout AAP.")
+    if res["orgs"]:
+        lines.append("Organisations : " + " ; ".join(f"{o['name']} ({org_roles_text(o)})" for o in res["orgs"]))
+    if res["teams"]:
+        lines.append("Équipes : " + " ; ".join(f"{t['name']} ({t['role']})" for t in res["teams"]))
+    lines.append("")
+    lines.append("Type\tNom\tDroit\tVient de")
+    for r in res["rows"]:
+        if types is None or r["type"] in types:
+            lines.append(f"{r['type_label']}\t{r['name']}\t{r['right']}\t{r['from']}")
+    return "\n".join(lines) + "\n"
 
 
 # ======================================================================================
@@ -1991,6 +2302,7 @@ class FakeAap:
         self._events = {}
         self._next_id = 48000
         self._build(days)
+        self._build_rbac()
 
     # ---------------------------------------------------------------- données
     def _survey(self, tid):
@@ -2049,6 +2361,181 @@ class FakeAap:
             sched = "Patch du mardi" if tid == 12 and t.weekday() == 1 else ""
             self._make_job(tid, self._random_vars(tid), t, user=None if sched else rng.choice(DEMO_USERS),
                            schedule=sched)
+
+    # ---------------------------------------------------------------- utilisateurs, équipes, rôles (1.4)
+    ROLE_NAMES = {"admin_role": "Admin", "execute_role": "Execute", "read_role": "Read", "use_role": "Use",
+                  "update_role": "Update", "adhoc_role": "Ad Hoc", "approval_role": "Approve",
+                  "member_role": "Member", "auditor_role": "Auditor", "job_template_admin_role": "Job Template Admin",
+                  "inventory_admin_role": "Inventory Admin", "workflow_admin_role": "Workflow Admin",
+                  "project_admin_role": "Project Admin"}
+
+    def _build_rbac(self):
+        """De quoi montrer chaque origine d'un droit : direct, équipe, organisation, superutilisateur, auditeur."""
+        names = {"a.martin": ("Alice", "Martin"), "b.durand": ("Bruno", "Durand"), "c.petit": ("Claire", "Petit"),
+                 DEMO_LOGIN: ("Compte", "de démonstration"), "d.leroy": ("David", "Leroy"),
+                 "e.roux": ("Emma", "Roux"), "f.admin": ("Franck", "Admin")}
+        self.user_ids.update({"d.leroy": 10, "e.roux": 11, "f.admin": 12})
+        self.people = {}
+        for login, uid in self.user_ids.items():
+            first, last = names.get(login, ("", ""))
+            self.people[uid] = {
+                "id": uid, "type": "user", "username": login, "first_name": first, "last_name": last,
+                "email": f"{login}@exemple.fr", "is_superuser": login == "f.admin",
+                "is_system_auditor": login == DEMO_LOGIN,
+                "ldap_dn": "" if login in (DEMO_LOGIN, "f.admin") else f"uid={login},ou=people,dc=exemple,dc=fr",
+                "external_account": None, "created": iso_utc(self.now - _dt.timedelta(days=400 + uid)),
+                "last_login": iso_utc(self.now - _dt.timedelta(days=uid % 6, hours=uid))}
+        self.me = dict(self.people[7])
+        self.orgs = {1: "APS", 2: "Réseau"}
+        self.teams = {31: ("APS Run", 1), 32: ("APS Release", 1), 33: ("Supervision", 2)}
+        self.inventories[3] = {"id": 3, "name": "RESEAU-Equipements"}
+        self.res = {("inventory", 1): ("PROD-Linux", 1), ("inventory", 2): ("HPROD-Linux", 1),
+                    ("inventory", 3): ("RESEAU-Equipements", 2), ("project", 41): ("Playbooks APS", 1),
+                    ("credential", 51): ("Compte Linux APS", 1)}
+        for tid, t in self.templates.items():
+            self.res[("job_template", tid)] = (t["name"], 1)
+        for tid, t in self.wtemplates.items():
+            self.res[("workflow_job_template", tid)] = (t["name"], 1)
+        for oid, name in self.orgs.items():
+            self.res[("organization", oid)] = (name, oid)
+        for tid, (name, oid) in self.teams.items():
+            self.res[("team", tid)] = (name, oid)
+        self.roles = {}
+        self._role_ids = {}
+        R = self._role
+        self.user_grants = {
+            3: [R("organization", 1, "member_role"), R("team", 31, "member_role"), R("team", 32, "admin_role"),
+                R("job_template", 13, "admin_role"), R("inventory", 2, "admin_role"),
+                R("credential", 51, "use_role")],
+            4: [R("organization", 1, "member_role"), R("organization", 1, "auditor_role"),
+                R("team", 31, "member_role")],
+            5: [R("organization", 2, "member_role"), R("organization", 2, "inventory_admin_role"),
+                R("team", 33, "member_role"), R("job_template", 14, "execute_role")],
+            7: [R("organization", 1, "member_role"), R("team", 31, "member_role"), R("job_template", 15, "read_role")],
+            10: [R("organization", 1, "member_role"), R("organization", 1, "execute_role"),
+                 R("team", 32, "member_role")],
+            11: [R("organization", 1, "admin_role")],
+            12: [],
+        }
+        self.team_grants = {
+            31: [R("job_template", 11, "execute_role"), R("job_template", 12, "execute_role"),
+                 R("inventory", 1, "use_role"), R("workflow_job_template", 21, "execute_role")],
+            32: [R("workflow_job_template", 21, "approval_role"), R("inventory", 2, "adhoc_role"),
+                 R("project", 41, "use_role")],
+            33: [R("inventory", 1, "read_role"), R("job_template", 14, "execute_role")],
+        }
+
+    def _role(self, rtype, rid, field):
+        key = (rtype, rid, field)
+        if key not in self._role_ids:
+            n = 900 + len(self._role_ids)
+            self._role_ids[key] = n
+            name, _org = self.res[(rtype, rid)]
+            self.roles[n] = {"id": n, "type": "role", "url": f"{self.prefix}/roles/{n}/",
+                             "name": self.ROLE_NAMES[field], "description": "", "_field": field,
+                             "summary_fields": {"resource_name": name, "resource_type": rtype,
+                                                "resource_type_display_name": RES_LABEL.get(rtype, rtype),
+                                                "resource_id": rid}}
+        return self._role_ids[key]
+
+    def _role_view(self, n):
+        return {k: v for k, v in self.roles[n].items() if not k.startswith("_")}
+
+    def _user_teams(self, uid):
+        out = []
+        for n in self.user_grants.get(uid, []):
+            sf = self.roles[n]["summary_fields"]
+            if sf["resource_type"] == "team" and self.roles[n]["_field"] in ("member_role", "admin_role"):
+                out.append(sf["resource_id"])
+        return sorted(set(out))
+
+    def _team_view(self, tid):
+        name, oid = self.teams[tid]
+        return {"id": tid, "type": "team", "name": name, "organization": oid,
+                "summary_fields": {"organization": {"id": oid, "name": self.orgs[oid]}}}
+
+    def _descendants(self, rtype, right):
+        return sorted("approval_role" if r == "approve" else f"{r}_role" for r in implied(rtype, right))
+
+    def _access_list(self, rtype, rid):
+        """Comme /<ressource>/<id>/access_list/ d'AAP : accès direct et indirect de chaque utilisateur."""
+        _name, org = self.res[(rtype, rid)]
+        out = []
+        for uid, u in sorted(self.people.items()):
+            direct, indirect = [], []
+            if u["is_superuser"]:
+                indirect.append({"role": {"id": 1, "name": "System Administrator", "description": ""},
+                                 "descendant_roles": self._descendants(rtype, "admin")})
+            if u["is_system_auditor"]:
+                indirect.append({"role": {"id": 2, "name": "System Auditor", "description": ""},
+                                 "descendant_roles": self._descendants(rtype, "read")})
+            sources = [(n, None) for n in self.user_grants.get(uid, [])]
+            for tid in self._user_teams(uid):
+                sources += [(n, tid) for n in self.team_grants.get(tid, [])]
+            for n, tid in sources:
+                role = self.roles[n]
+                sf = role["summary_fields"]
+                right = field_key(role["_field"])
+                if (sf["resource_type"], sf["resource_id"]) == (rtype, rid):
+                    eff = right
+                elif sf["resource_type"] == "organization" and sf["resource_id"] == org:
+                    eff = ORG_GRANTS.get(role_key(role["name"]), {}).get(rtype)
+                    if not eff:
+                        continue
+                else:
+                    continue
+                entry = {"id": n, "name": role["name"], "description": "", "resource_name": sf["resource_name"],
+                         "resource_type": sf["resource_type"]}
+                if tid is not None:
+                    entry.update({"team_id": tid, "team_name": self.teams[tid][0],
+                                  "team_organization_name": self.orgs[self.teams[tid][1]]})
+                item = {"role": entry, "descendant_roles": self._descendants(rtype, eff)}
+                (direct if tid is None and sf["resource_type"] == rtype else indirect).append(item)
+            if direct or indirect:
+                v = {k: u[k] for k in ("id", "type", "username", "first_name", "last_name", "is_superuser",
+                                       "is_system_auditor")}
+                v["summary_fields"] = {"direct_access": direct, "indirect_access": indirect}
+                out.append(v)
+        return out
+
+    def _rbac_get(self, path, coll, oid, sub, q):
+        """Routes /users/, /teams/, /organizations/…/<ressources>/ et access_list ; None si ce n'en est pas une."""
+        if coll == "users":
+            if oid is None:
+                term = ((q.get("search") or [""])[0] or "").casefold()
+                found = [u for u in self.people.values()
+                         if not term or any(term in str(u[k]).casefold()
+                                            for k in ("username", "first_name", "last_name", "email"))]
+                return self._page(path, q, sorted(found, key=lambda u: u["username"]))
+            u = self.people.get(oid)
+            if u is None:
+                return self._json(404, {"detail": "Introuvable."})
+            if sub is None:
+                return self._json(200, u)
+            if sub == "teams":
+                return self._page(path, q, [self._team_view(t) for t in self._user_teams(oid)])
+            if sub == "roles":
+                return self._page(path, q, [self._role_view(n) for n in self.user_grants.get(oid, [])])
+        if coll == "teams":
+            if oid is None:
+                return self._page(path, q, [self._team_view(t) for t in sorted(self.teams)])
+            if oid not in self.teams:
+                return self._json(404, {"detail": "Introuvable."})
+            if sub == "roles":
+                return self._page(path, q, [self._role_view(n) for n in self.team_grants.get(oid, [])])
+        if coll == "organizations" and oid in self.orgs and sub:
+            rtype = {v: k for k, v in RES_PATH.items()}.get(sub)
+            if rtype:
+                items = [{"id": rid, "type": rtype, "name": name, "organization": org}
+                         for (t, rid), (name, org) in sorted(self.res.items(), key=lambda x: x[1][0])
+                         if t == rtype and org == oid]
+                return self._page(path, q, items)
+        if sub == "access_list" and coll in ("job_templates", "workflow_job_templates", "inventories"):
+            rtype = {v: k for k, v in RES_PATH.items()}[coll]
+            if (rtype, oid) not in self.res:
+                return self._json(404, {"detail": "Introuvable."})
+            return self._page(path, q, self._access_list(rtype, oid))
+        return None
 
     def _random_vars(self, tid, code=None):
         rng = self.rng
@@ -2585,6 +3072,9 @@ class FakeAap:
             return self._post(coll, oid, sub, payload)
         if coll == "me":
             return self._json(200, {"count": 1, "next": None, "previous": None, "results": [self.me]})
+        hit = self._rbac_get(path, coll, oid, sub, q)
+        if hit is not None:
+            return hit
         if coll in ("job_templates", "workflow_job_templates"):
             src = self.templates if coll == "job_templates" else self.wtemplates
             if oid is None:
@@ -2740,14 +3230,14 @@ class FakeAap:
 
 from PySide6.QtCore import (QByteArray, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize,  # noqa: E402
                             Qt, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase,  # noqa: E402
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics,  # noqa: E402
                            QGuiApplication, QIcon, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
                            QStandardItem, QStandardItemModel,
                            QPolygonF, QShortcut, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
                            QTextOption)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter,  # noqa: E402
                                QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
-                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout, QLineEdit, QListWidget,
+                               QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLayout, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                                QRadioButton, QScrollArea, QSpinBox, QSplitter, QSystemTrayIcon,
                                QTabWidget, QTextEdit, QToolButton, QTreeWidget, QTreeWidgetItem,
@@ -3110,6 +3600,12 @@ QPushButton#tile {
 QPushButton#tile:hover { background: @hover; border-color: #BDD3EA; }
 QLabel#section { font-size: 15px; font-weight: 600; padding-top: 6px; }
 QLabel#empty { color: @text2; padding: 14px; }
+QLabel#teamChip { background: #EEE9F8; color: #4B2E83; border-radius: 4px; padding: 2px 8px; }
+QLabel#orgChip { background: #E6ECF4; color: #34495E; border-radius: 4px; padding: 2px 8px; }
+QLabel#fieldKey { color: @text2; min-width: 92px; }
+QFrame#warnTip { background: #FFF4CE; border: 1px solid #F0D58C; border-radius: 4px; }
+QFrame#infoTip { background: #EEF4FB; border: 1px solid #D3DDEA; border-radius: 4px; }
+QLabel#avatar { background: #E6ECF4; color: #0B3D73; border-radius: 19px; font-weight: 600; }
 """
 
 
@@ -3275,6 +3771,11 @@ def _(p, c):
     p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(c)); p.drawEllipse(QPointF(8, 8), 2.6, 2.6)
 
 
+@_icon("user")
+def _(p, c):
+    _pen(p, c, 1.2); p.drawEllipse(QRectF(5.1, 1.9, 5.8, 5.8)); p.drawArc(QRectF(2.4, 9.2, 11.2, 9.6), 0, 180 * 16)
+
+
 @_icon("vm")
 def _(p, c):
     _pen(p, c, 1.2); p.drawRoundedRect(QRectF(2.2, 2.4, 11.6, 4.6), 1.0, 1.0)
@@ -3332,6 +3833,9 @@ SHAPES = {
     "off": [("c", 8, 8, 4.2, "#a6a6a6")],
     "run": [("o", 8, 8, 4.6, 1.6, "#257de0"), ("c", 8, 8, 2.0, "#257de0")],
     "other": [("c", 8, 8, 3.0, "#c8c8c8")],
+    "inventory": [("r", 2.5, 2, 13.5, 5.6, "#2e8b57"), ("r", 2.5, 6.6, 13.5, 10.2, "#2e8b57"),
+                  ("r", 2.5, 11.2, 13.5, 14.8, "#2e8b57"), ("c", 4.6, 3.8, 0.8, _W), ("c", 4.6, 8.4, 0.8, _W),
+                  ("c", 4.6, 13.0, 0.8, _W)],
 }
 JOB_ICON = {"successful": "ok", "failed": "err", "error": "err", "canceled": "off", "running": "run",
             "pending": "run", "waiting": "run", "new": "run"}
@@ -6153,7 +6657,8 @@ class HomeView(QWidget):
         for title, desc, icon, slot in (
                 ("Rechercher des jobs", "par template et par variables d'entrée", "search", win.show_search),
                 ("Lancer un template", "questionnaire en formulaire, à blanc d'abord", "play", win.pick_and_launch),
-                ("Ouvrir un job", "par son numéro", "number", win.ask_job_number)):
+                ("Ouvrir un job", "par son numéro", "number", win.ask_job_number),
+                ("Droits d'un utilisateur", "équipes, inventaires, templates", "user", win.show_users)):
             b = QPushButton(Glyphs.get(icon, C["accent"]), f"  {title}\n  {desc}")
             b.setObjectName("tile")
             b.setIconSize(QSize(22, 22))
@@ -6639,6 +7144,8 @@ class SearchView(QWidget):
         t = it.data(TPL_ROLE)
         m = QMenu(self)
         m.addAction(Glyphs.get("play"), "Lancer…", lambda: self.win.open_launch(t))
+        rtype = "workflow_job_template" if t["kind"] == "workflow" else "job_template"
+        m.addAction(Glyphs.get("user"), "Qui a accès ?", lambda: self.win.who_has_access(rtype, t["id"], t["name"]))
         popup(m, self.tlist.viewport().mapToGlobal(pos))
 
     def _load_surveys(self):
@@ -7603,6 +8110,582 @@ class TemplatePicker(QDialog):
 
 
 # ======================================================================================
+# Droits d'un utilisateur (1.4) : onglet « Utilisateurs », « Qui a accès ? » — lecture seule
+# ======================================================================================
+
+ROWREF_ROLE = Qt.ItemDataRole.UserRole + 9
+TYPE_ICON = {"job_template": "jobtpl", "workflow_job_template": "workflow", "inventory": "inventory"}
+FILTERS = (("all", "Tous"), ("inventory", "Inventaires"), ("job_template", "Job templates"),
+           ("workflow_job_template", "Workflows"))
+
+
+def limited_view_text(me):
+    """Avertissement quand le compte connecté ne voit pas tout : AAP filtre ce qu'il renvoie."""
+    if (me or {}).get("is_superuser") or (me or {}).get("is_system_auditor"):
+        return ""
+    return ("Vue limitée à ce que ton compte peut voir dans AAP (tu n'es ni administrateur ni auditeur système) : "
+            "des droits peuvent manquer.")
+
+
+def tip_frame(name="infoTip"):
+    box = QFrame()
+    box.setObjectName(name)
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(10, 6, 10, 6)
+    lay.setSpacing(2)
+    lab = plain_label("", None, True)
+    lay.addWidget(lab)
+    box.label = lab
+    box.hide()
+    return box
+
+
+def set_tip(box, text):
+    box.label.setText(text)
+    box.setVisible(bool(text))
+
+
+class UsersView(QWidget):
+    """Recherche d'un utilisateur ; ses organisations, ses équipes et ses droits effectifs avec leur origine."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.current = None             # utilisateur affiché (objet AAP)
+        self.res = None                 # résultat de user_rights
+        self._token = 0
+        self.kind = "all"
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        lay.addWidget(split)
+        # --- gauche : recherche
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(10, 10, 6, 10)
+        ll.setSpacing(6)
+        row = QHBoxLayout()
+        row.addWidget(plain_label("Utilisateurs", "h2"))
+        self.spin = Spinner(16, tip="Recherche dans AAP…")
+        row.addWidget(self.spin)
+        row.addStretch(1)
+        ll.addLayout(row)
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("Identifiant, nom ou e-mail, puis Entrée")
+        self.query.setClearButtonEnabled(True)
+        self.query.returnPressed.connect(self.search)
+        ll.addWidget(self.query)
+        self.found = QListWidget()
+        self.found.setObjectName("tpls")
+        self.found.currentItemChanged.connect(lambda it, _old: it is not None and self.show_user(it.data(ROWREF_ROLE)))
+        ll.addWidget(self.found, 1)
+        self.found_info = plain_label("Une requête par recherche, au plus "
+                                      f"{MAX_USERS_FOUND} résultats.", "sub", True)
+        ll.addWidget(self.found_info)
+        left.setMinimumWidth(250)
+        split.addWidget(left)
+        # --- droite : fiche
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(12, 10, 12, 8)
+        rl.setSpacing(8)
+        self.empty = plain_label("Cherche un utilisateur à gauche (une partie de son identifiant, de son nom ou de "
+                                 "son e-mail), puis choisis-le dans la liste.", "empty", True)
+        rl.addWidget(self.empty)
+        self.sheet = QWidget()
+        sl = QVBoxLayout(self.sheet)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(8)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.avatar = plain_label("", "avatar")
+        self.avatar.setFixedSize(38, 38)
+        self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head.addWidget(self.avatar)
+        who = QVBoxLayout()
+        who.setSpacing(0)
+        self.title = plain_label("", "h2")
+        self.title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        who.addWidget(self.title)
+        self.subtitle = plain_label("", "sub", True)
+        self.subtitle.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        who.addWidget(self.subtitle)
+        head.addLayout(who, 1)
+        self.uspin = Spinner(16, tip="Lecture des équipes et des rôles…")
+        head.addWidget(self.uspin)
+        self.copy_btn = tool_button("Copier", "copy", self.copy, "Copier la fiche (texte, colonnes séparées par des "
+                                                                  "tabulations) pour un ticket ou un mail")
+        head.addWidget(self.copy_btn)
+        head.addWidget(tool_button("Dans AAP", "external", self.open_in_aap, "Ouvrir cet utilisateur dans AAP"))
+        head.addWidget(tool_button("", "refresh", self.reload, "Relire ses équipes et ses rôles"))
+        sl.addLayout(head)
+        self.flags = tip_frame("warnTip")
+        sl.addWidget(self.flags)
+        self.limits = tip_frame("infoTip")
+        sl.addWidget(self.limits)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        grid.addWidget(plain_label("Organisations", "fieldKey"), 0, 0, Qt.AlignmentFlag.AlignTop)
+        self.orgs_box = QWidget()
+        self.orgs = FlowLayout(6, 4)
+        self.orgs_box.setLayout(self.orgs)
+        grid.addWidget(self.orgs_box, 0, 1)
+        grid.addWidget(plain_label("Équipes", "fieldKey"), 1, 0, Qt.AlignmentFlag.AlignTop)
+        self.teams_box = QWidget()
+        self.teams = FlowLayout(6, 4)
+        self.teams_box.setLayout(self.teams)
+        grid.addWidget(self.teams_box, 1, 1)
+        grid.setColumnStretch(1, 1)
+        sl.addLayout(grid)
+        frow = QHBoxLayout()
+        frow.setSpacing(4)
+        self.kind_btns = {}
+        for key, text in FILTERS:
+            b = QToolButton()
+            b.setObjectName("mode")
+            b.setCheckable(True)
+            b.setChecked(key == "all")
+            b.clicked.connect(lambda _c=False, k=key: self.set_kind(k))
+            frow.addWidget(b)
+            self.kind_btns[key] = b
+        frow.addSpacing(8)
+        self.others = QCheckBox("Autres types")
+        self.others.setToolTip("Projets, identifiants, environnements d'exécution, notifications…")
+        self.others.toggled.connect(lambda _on: self.apply_filter())
+        frow.addWidget(self.others)
+        frow.addStretch(1)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filtrer (nom, équipe…)")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.setMaximumWidth(240)
+        self.filter.textChanged.connect(lambda _t: self.apply_filter())
+        frow.addWidget(self.filter)
+        self.filter_row = QWidget()
+        self.filter_row.setLayout(frow)
+        frow.setContentsMargins(0, 4, 0, 0)
+        sl.addWidget(self.filter_row)
+        self.table = QTreeWidget()
+        self.table.setObjectName("list")
+        self.table.setRootIsDecorated(False)
+        self.table.setUniformRowHeights(True)
+        self.table.setSortingEnabled(True)
+        self.table.setColumnCount(4)
+        self.table.setHeaderLabels(["Type", "Nom", "Droit", "Vient de"])
+        self.table.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.header().setStretchLastSection(True)
+        for i, w in enumerate((130, 300, 170)):
+            self.table.setColumnWidth(i, w)
+        self.table.currentItemChanged.connect(lambda it, _old: self._show_detail(it))
+        self.table.itemDoubleClicked.connect(lambda it, _c: self._activate(it))
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._menu)
+        sl.addWidget(self.table, 1)
+        self.filler = QWidget()                 # superutilisateur : pas de tableau, le reste garde sa taille
+        sl.addWidget(self.filler, 1)
+        self.filler.hide()
+        self.detail = plain_label("", "sub", True)
+        self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        sl.addWidget(self.detail)
+        self.foot = plain_label("", "sub", True)
+        sl.addWidget(self.foot)
+        rl.addWidget(self.sheet, 1)
+        self.sheet.hide()
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        split.setSizes([280, 1000])
+
+    @property
+    def client(self):
+        return self.win.client
+
+    @client.setter
+    def client(self, _value):                   # _use_client pose « client » sur chaque onglet : on suit la fenêtre
+        pass
+
+    # ---------------------------------------------------------------- recherche
+    def reset(self):
+        self._token += 1
+        self.current, self.res = None, None
+        self.found.clear()
+        self.found_info.setText(f"Une requête par recherche, au plus {MAX_USERS_FOUND} résultats.")
+        self.sheet.hide()
+        self.empty.show()
+
+    def search(self):
+        text = self.query.text().strip()
+        if not self.win.connected():
+            self.win.ask_login()
+            return
+        if len(text) < 2:
+            self.found_info.setText("Tape au moins 2 caractères.")
+            return
+        self.found_info.setText("Recherche…")
+        run_async(lambda: self.client.find_users(text), self._found, spinner=self.spin)
+
+    def _found(self, res, err):
+        if err:
+            self.found_info.setText(f"Recherche impossible : {err}")
+            self.win.handle_error(err)
+            return
+        users, total = res
+        self.found.blockSignals(True)
+        self.found.clear()
+        for u in users:
+            full = user_full_name(u)
+            it = QListWidgetItem(Glyphs.get("user"), str(u.get("username") or "") + (f"  —  {full}" if full else ""))
+            it.setData(ROWREF_ROLE, u)
+            it.setToolTip(str(u.get("email") or ""))
+            self.found.addItem(it)
+        self.found.blockSignals(False)
+        if not users:
+            self.found_info.setText("Aucun utilisateur ne correspond (ou ton compte ne peut pas le voir).")
+        elif total > len(users):
+            self.found_info.setText(f"{len(users)} premiers sur {fr_int(total)} : précise la recherche.")
+        else:
+            self.found_info.setText(plural(len(users), "utilisateur") + " · clic : ses droits")
+        if len(users) == 1:
+            self.found.setCurrentRow(0)
+
+    # ---------------------------------------------------------------- fiche
+    def show_user(self, u):
+        if not u or not self.win.connected():
+            return
+        self.current = u
+        self.res = None
+        self._token += 1
+        tok = self._token
+        self.empty.hide()
+        self.sheet.show()
+        full = user_full_name(u)
+        self.title.setText(full or str(u.get("username") or ""))
+        initials = "".join(w[:1] for w in (full or str(u.get("username") or "?")).replace(".", " ").split()[:2])
+        self.avatar.setText(initials.upper())
+        bits = [str(u.get("username") or "")]
+        if u.get("email"):
+            bits.append(str(u["email"]))
+        bits.append(user_source(u))
+        if u.get("last_login"):
+            bits.append("vu le " + fmt_time(u["last_login"], with_year=True))
+        self.subtitle.setText(" · ".join(bits))
+        set_tip(self.flags, "")
+        set_tip(self.limits, limited_view_text(self.client.me))
+        drop_layout_items(self.orgs)
+        drop_layout_items(self.teams)
+        self.table.clear()
+        self.detail.setText("")
+        self.foot.setText("Lecture des équipes et des rôles…")
+        c = self.client
+        uid = u.get("id")
+
+        def fetch():
+            before = c.sent
+            acc = c.user_access(uid)
+            return acc, c.sent - before
+        run_async(fetch, lambda res, err: tok == self._token and self._loaded(u, res, err), spinner=self.uspin)
+
+    def reload(self):
+        if self.current is None or not self.win.connected():
+            return
+        self.client.forget()
+        self.show_user(self.current)
+
+    def _loaded(self, u, res, err):
+        if err:
+            self.foot.setText(f"Droits non lus : {err}")
+            self.win.handle_error(err)
+            return
+        acc, n = res
+        self.res = r = user_rights(u, acc)
+        if r["superuser"]:
+            set_tip(self.flags, "Superutilisateur : tous les droits sur tout AAP, quelles que soient ses équipes.")
+        elif r["auditor"]:
+            set_tip(self.flags, "Auditeur système : peut tout voir dans AAP (lecture). Les droits ci-dessous "
+                                "s'y ajoutent.")
+        notes = [limited_view_text(self.client.me)]
+        if r["hidden_teams"]:
+            notes.append("AAP refuse de montrer les droits de " + ", ".join(f"« {t} »" for t in r["hidden_teams"])
+                         + " : ils manquent ici.")
+        if r["unread_teams"]:
+            notes.append(f"Plus de {MAX_TEAMS_READ} équipes : les droits de "
+                         + plural(len(r["unread_teams"]), "équipe") + " n'ont pas été lus.")
+        set_tip(self.limits, "\n".join(x for x in notes if x))
+        drop_layout_items(self.orgs)
+        for o in r["orgs"]:
+            lab = plain_label(f"{o['name']} · {org_roles_text(o)}", "orgChip")
+            self.orgs.addWidget(lab)
+        if not r["orgs"]:
+            self.orgs.addWidget(plain_label("aucune", "sub"))
+        drop_layout_items(self.teams)
+        for t in r["teams"]:
+            lab = plain_label(f"{t['name']} · {t['role']}", "teamChip")
+            lab.setToolTip(f"Organisation : {t['org']}" if t["org"] else "")
+            self.teams.addWidget(lab)
+        if not r["teams"]:
+            self.teams.addWidget(plain_label("aucune", "sub"))
+        self.filter_row.setVisible(not r["superuser"])
+        self.table.setVisible(not r["superuser"])
+        self.filler.setVisible(r["superuser"])
+        self.table.setSortingEnabled(False)
+        self.table.clear()
+        for i, row in enumerate(r["rows"]):
+            it = SortItem([row["type_label"], row["name"], row["right"], row["from"]])
+            it.setIcon(0, Icons.get(TYPE_ICON.get(row["type"], "other")))
+            it.setData(0, ROWREF_ROLE, i)
+            it.setData(0, SORT_ROLE, (RES_TYPES.index(row["type"]) if row["type"] in RES_TYPES else 9,
+                                      row["type_label"]))
+            if row["wildcard"]:
+                it.setForeground(1, QColor(C["text2"]))
+            self.table.addTopLevelItem(it)
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(0, Qt.SortOrder.AscendingOrder)
+        self.apply_filter()
+        self.foot.setText((plural(n, "requête") if n else "Déjà en mémoire (aucune requête)")
+                          + " · lecture seule : rien n'est modifié dans AAP · double-clic : ouvrir dans AAP · "
+                            "clic droit : qui a accès ?")
+
+    def set_kind(self, key):
+        self.kind = key
+        for k, b in self.kind_btns.items():
+            b.setChecked(k == key)
+        self.apply_filter()
+
+    def _types_shown(self):
+        if self.kind != "all":
+            return {self.kind}
+        return None if self.others.isChecked() else set(RES_TYPES)
+
+    def apply_filter(self):
+        rows = self.res["rows"] if self.res else []
+        base = [r for r in rows if r["type"] in RES_TYPES or self.others.isChecked()]
+        bold = QFont(self.font())
+        bold.setBold(True)
+        fm = QFontMetrics(bold)
+        for key, text in FILTERS:
+            n = len(base) if key == "all" else sum(1 for r in rows if r["type"] == key)
+            b = self.kind_btns[key]
+            b.setText(f"{text} {n}")
+            b.setMinimumWidth(fm.horizontalAdvance(b.text()) + 22)     # jamais « Inv…s 2 »
+        types = self._types_shown()
+        terms = fold_name(self.filter.text()).split()
+        shown = 0
+        for i in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(i)
+            row = rows[it.data(0, ROWREF_ROLE)]
+            hay = fold_name(" ".join((row["name"], row["from"], row["right"])))
+            ok = (types is None or row["type"] in types) and all(t in hay for t in terms)
+            it.setHidden(not ok)
+            shown += ok
+        if self.res and not self.res["superuser"] and not rows:
+            self.detail.setText("Aucun droit visible sur les inventaires, job templates ou workflows.")
+        elif self.res and not self.res["superuser"] and not shown:
+            self.detail.setText("Rien ne correspond au filtre.")
+
+    def _row(self, it):
+        if it is None or self.res is None:
+            return None
+        i = it.data(0, ROWREF_ROLE)
+        return self.res["rows"][i] if i is not None and i < len(self.res["rows"]) else None
+
+    def _show_detail(self, it):
+        row = self._row(it)
+        if row is None:
+            return
+        lines = [f"{row['type_label']} « {row['name']} » : {row['right'].lower()}"]
+        lines += [f"  • {o} : {r.lower()}" for o, r in row["origins"]]
+        self.detail.setText("\n".join(lines))
+
+    def _activate(self, it):
+        row = self._row(it)
+        if row is None:
+            return
+        if row["wildcard"]:
+            self.win.org_resources(row["org"][0], row["org"][1], row["type"])
+        else:
+            url = self.client.ui_url(row["type"], row["id"])
+            if url:
+                self.win.open_url(url)
+
+    def _menu(self, pos):
+        it = self.table.itemAt(pos)
+        row = self._row(it)
+        if row is None:
+            return
+        m = QMenu(self)
+        if row["wildcard"]:
+            if row["type"] in RES_PATH:
+                m.addAction(Glyphs.get("search"), f"Voir les {row['type_label'].lower()}s de l'organisation…",
+                            lambda: self.win.org_resources(row["org"][0], row["org"][1], row["type"]))
+            m.addAction(Glyphs.get("external"), "Ouvrir l'organisation dans AAP",
+                        lambda: self.win.open_url(self.client.ui_url("organization", row["org"][0])))
+        else:
+            if row["type"] in RES_TYPES:
+                m.addAction(Glyphs.get("user"), "Qui a accès ?",
+                            lambda: self.win.who_has_access(row["type"], row["id"], row["name"]))
+            if self.client.ui_url(row["type"], row["id"]):
+                m.addAction(Glyphs.get("external"), "Ouvrir dans AAP",
+                            lambda: self.win.open_url(self.client.ui_url(row["type"], row["id"])))
+        m.addAction(Glyphs.get("copy"), "Copier le nom", lambda: copy_text(row["name"]))
+        popup(m, self.table.viewport().mapToGlobal(pos))
+
+    def copy(self):
+        if self.res is None:
+            return
+        copy_text(user_rights_text(self.res, self._types_shown()))
+        self.win.flash("Fiche copiée (texte, colonnes séparées par des tabulations).", 5000)
+
+    def open_in_aap(self):
+        if self.current is not None and self.win.connected():
+            self.win.open_url(self.client.ui_url("user", self.current.get("id")))
+
+
+class AccessDialog(QDialog):
+    """« Qui a accès ? » : les utilisateurs d'une ressource, leur droit le plus fort et son origine (access_list)."""
+
+    def __init__(self, win, rtype, rid, name):
+        super().__init__(win)
+        self.win, self.rtype, self.rid, self.name = win, rtype, int(rid), name
+        self.rows = []
+        self.setWindowTitle(f"Qui a accès à « {name} » ?")
+        self.resize(940, 560)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        title = plain_label(f"{type_label(rtype)} « {name} »", "h2")
+        title.setWordWrap(True)
+        head.addWidget(title, 1)
+        self.spin = Spinner(16, tip="Lecture des accès…")
+        head.addWidget(self.spin)
+        lay.addLayout(head)
+        self.limits = tip_frame("infoTip")
+        set_tip(self.limits, limited_view_text(win.client.me if win.client else {}))
+        lay.addWidget(self.limits)
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filtrer (identifiant, nom, équipe…)")
+        self.filter.setClearButtonEnabled(True)
+        self.filter.textChanged.connect(lambda _t: self._apply())
+        lay.addWidget(self.filter)
+        self.table = QTreeWidget()
+        self.table.setObjectName("list")
+        self.table.setRootIsDecorated(False)
+        self.table.setUniformRowHeights(True)
+        self.table.setSortingEnabled(True)
+        self.table.setColumnCount(4)
+        self.table.setHeaderLabels(["Utilisateur", "Nom", "Droit", "Vient de"])
+        for i, w in enumerate((110, 190, 160)):
+            self.table.setColumnWidth(i, w)
+        self.table.itemDoubleClicked.connect(lambda it, _c: self._open_user(it))
+        lay.addWidget(self.table, 1)
+        self.info = plain_label("Lecture…", "sub", True)
+        lay.addWidget(self.info)
+        bb = QDialogButtonBox()
+        cp = bb.addButton("Copier", QDialogButtonBox.ButtonRole.ActionRole)
+        cp.setAutoDefault(False)
+        cp.clicked.connect(self.copy)
+        web = bb.addButton("Dans AAP", QDialogButtonBox.ButtonRole.ActionRole)
+        web.setAutoDefault(False)
+        web.clicked.connect(lambda: win.open_url(win.client.ui_url(rtype, self.rid)))
+        close = bb.addButton("Fermer", QDialogButtonBox.ButtonRole.RejectRole)
+        close.setDefault(True)
+        bb.rejected.connect(self.close)
+        lay.addWidget(bb)
+        c = win.client
+        run_async(lambda: access_rows(rtype, c.access_list(rtype, self.rid)), self._loaded, spinner=self.spin)
+
+    def _loaded(self, rows, err):
+        if err:
+            self.info.setText(f"Accès non lus : {err}")
+            self.win.handle_error(err)
+            return
+        self.rows = rows
+        self.table.setSortingEnabled(False)
+        for i, r in enumerate(rows):
+            it = SortItem([r["username"], r["name"], r["right"], r["from"]])
+            it.setIcon(0, Glyphs.get("user"))
+            it.setData(0, ROWREF_ROLE, i)
+            self.table.addTopLevelItem(it)
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(0, Qt.SortOrder.AscendingOrder)
+        self._apply()
+
+    def _apply(self):
+        terms = fold_name(self.filter.text()).split()
+        shown = 0
+        for i in range(self.table.topLevelItemCount()):
+            it = self.table.topLevelItem(i)
+            r = self.rows[it.data(0, ROWREF_ROLE)]
+            ok = all(t in fold_name(" ".join((r["username"], r["name"], r["from"], r["right"]))) for t in terms)
+            it.setHidden(not ok)
+            shown += ok
+        n = len(self.rows)
+        self.info.setText((f"{shown} sur {plural(n, 'utilisateur')}" if terms else plural(n, "utilisateur"))
+                          + " · droit le plus fort, et d'où il vient · double-clic : tous ses droits")
+
+    def _open_user(self, it):
+        r = self.rows[it.data(0, ROWREF_ROLE)] if it is not None else None
+        if r:
+            self.win.show_user_rights(r["user"])
+
+    def copy(self):
+        lines = [f"Qui a accès à {type_label(self.rtype).lower()} « {self.name} » (AAP Explorer {VERSION})",
+                 "Utilisateur\tNom\tDroit\tVient de"]
+        lines += [f"{r['username']}\t{r['name']}\t{r['right']}\t{r['from']}" for r in self.rows]
+        copy_text("\n".join(lines) + "\n")
+        self.info.setText("Liste copiée (texte, colonnes séparées par des tabulations).")
+
+
+class OrgResourcesDialog(QDialog):
+    """« Détailler » une ligne d'organisation : les ressources de ce type dans l'organisation (une requête)."""
+
+    def __init__(self, win, org_id, org_name, rtype):
+        super().__init__(win)
+        self.win, self.rtype, self.items = win, rtype, []
+        label = type_label(rtype).lower() + "s"
+        self.setWindowTitle(f"{label[:1].upper() + label[1:]} de l'organisation « {org_name} »")
+        self.resize(520, 520)
+        lay = QVBoxLayout(self)
+        head = QHBoxLayout()
+        head.addWidget(plain_label(f"Organisation « {org_name} » : {label}", "h2"), 1)
+        self.spin = Spinner(16, tip="Lecture…")
+        head.addWidget(self.spin)
+        lay.addLayout(head)
+        self.list = QListWidget()
+        self.list.setObjectName("tpls")
+        self.list.itemDoubleClicked.connect(self._open)
+        lay.addWidget(self.list, 1)
+        self.info = plain_label("Lecture…", "sub", True)
+        lay.addWidget(self.info)
+        bb = QDialogButtonBox()
+        close = bb.addButton("Fermer", QDialogButtonBox.ButtonRole.RejectRole)
+        close.setDefault(True)
+        bb.rejected.connect(self.close)
+        lay.addWidget(bb)
+        c = win.client
+        run_async(lambda: c.org_resources(org_id, rtype), self._loaded, spinner=self.spin)
+
+    def _loaded(self, items, err):
+        if err:
+            self.info.setText(f"Liste non lue : {err}")
+            self.win.handle_error(err)
+            return
+        self.items = items
+        for i, x in enumerate(items):
+            it = QListWidgetItem(Icons.get(TYPE_ICON.get(self.rtype, "other")), str(x.get("name") or ""))
+            it.setData(ROWREF_ROLE, i)
+            self.list.addItem(it)
+        self.info.setText(plural(len(items), "élément") + (" · double-clic : qui a accès ?" if self.rtype in RES_TYPES
+                                                           else " · double-clic : ouvrir dans AAP"))
+
+    def _open(self, it):
+        x = self.items[it.data(ROWREF_ROLE)]
+        if self.rtype in RES_TYPES:
+            self.win.who_has_access(self.rtype, x.get("id"), str(x.get("name") or ""))
+        else:
+            self.win.open_url(self.win.client.ui_url(self.rtype, x.get("id")))
+
+
+# ======================================================================================
 # Fenêtre principale
 # ======================================================================================
 
@@ -7635,9 +8718,12 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._tab_changed)
         self.home = HomeView(self)
         self.search_view = SearchView(self)
+        self.users_view = UsersView(self)
+        self._dialogs = []                      # fenêtres « Qui a accès ? » / « Détailler » ouvertes
         self.tabs.addTab(self.home, Glyphs.get("home"), "Mes jobs")
         self.tabs.addTab(self.search_view, Glyphs.get("search"), "Recherche")
-        for i in (0, 1):
+        self.tabs.addTab(self.users_view, Glyphs.get("user"), "Utilisateurs")
+        for i in (0, 1, 2):
             self.tabs.tabBar().setTabButton(i, self.tabs.tabBar().ButtonPosition.RightSide, None)
             self.tabs.tabBar().setTabButton(i, self.tabs.tabBar().ButtonPosition.LeftSide, None)
         cl.addWidget(self.tabs, 1)
@@ -7667,6 +8753,7 @@ class MainWindow(QMainWindow):
         self.act_quit = self._act("Quitter", self.close, "Ctrl+Q")
         self.act_home = self._act("Mes jobs", lambda: self.tabs.setCurrentWidget(self.home), "Ctrl+1", "home")
         self.act_search = self._act("Rechercher des jobs", self.show_search, "Ctrl+2", "search")
+        self.act_users = self._act("Droits d'un utilisateur…", self.show_users, "Ctrl+3", "user")
         self.act_launch = self._act("Lancer un template…", self.pick_and_launch, "Ctrl+L", "play")
         self.act_number = self._act("Ouvrir un job par son numéro…", self.ask_job_number, "Ctrl+O", "number")
         self.act_refresh = self._act("Actualiser", self.refresh, "Ctrl+R", "refresh")
@@ -7679,6 +8766,7 @@ class MainWindow(QMainWindow):
         for title, acts in (("Fichier", [self.act_login, self.act_settings, None, self.act_close, None, self.act_quit]),
                             ("Jobs", [self.act_home, self.act_search, None, self.act_launch, self.act_number, None,
                                       self.act_refresh]),
+                            ("Droits", [self.act_users]),
                             ("Aide", [self.act_keys, self.act_demo, None, self.act_about])):
             m = mb.addMenu(title)
             for a in acts:
@@ -7714,6 +8802,7 @@ class MainWindow(QMainWindow):
             lay.addSpacing(4)
         btn("Mes jobs", self.act_home)
         btn("Rechercher", self.act_search)
+        btn("Utilisateurs", self.act_users)
         sep()
         btn("Lancer…", self.act_launch)
         btn("N° de job…", self.act_number)
@@ -7871,6 +8960,7 @@ class MainWindow(QMainWindow):
                 w.client = client
         self.search_view.cache.clear()
         self.search_view.survey_specs.clear()
+        self.users_view.reset()
         self.setWindowTitle(APP_NAME + (" — démonstration" if client.demo else ""))
         self._set_badge()
         self.home.load()
@@ -7883,7 +8973,7 @@ class MainWindow(QMainWindow):
             self.search_view.load_templates()
 
     def close_tab(self, i):
-        if i < 2:
+        if i < 3:                                 # Mes jobs, Recherche, Utilisateurs : toujours là
             return
         w = self.tabs.widget(i)
         if w is None:
@@ -7907,7 +8997,7 @@ class MainWindow(QMainWindow):
         if not self.connected():
             self.ask_login()
             return
-        for i in range(2, self.tabs.count()):
+        for i in range(3, self.tabs.count()):
             w = self.tabs.widget(i)
             if getattr(w, "kind", None) == kind and getattr(w, "jid", None) == int(jid):
                 self.tabs.setCurrentIndex(i)
@@ -7918,6 +9008,58 @@ class MainWindow(QMainWindow):
         i = self.tabs.addTab(tab, Icons.get("run"), f"{'Workflow' if kind == 'workflow' else 'Job'} {jid}")
         self.tabs.setCurrentIndex(i)
         return tab
+
+    def show_users(self):
+        self.tabs.setCurrentWidget(self.users_view)
+        if not self.connected():
+            self.ask_login()
+            return
+        self.users_view.query.setFocus()
+        self.users_view.query.selectAll()
+
+    def show_user_rights(self, user):
+        """Fiche d'un utilisateur (depuis « Qui a accès ? »)."""
+        if not self.connected():
+            self.ask_login()
+            return
+        self.tabs.setCurrentWidget(self.users_view)
+        uv = self.users_view
+        uv.query.setText(str(user.get("username") or ""))
+        uv.found.blockSignals(True)
+        uv.found.clear()
+        full = user_full_name(user)
+        it = QListWidgetItem(Glyphs.get("user"), str(user.get("username") or "") + (f"  —  {full}" if full else ""))
+        it.setData(ROWREF_ROLE, user)
+        uv.found.addItem(it)
+        uv.found.setCurrentItem(it)
+        uv.found.blockSignals(False)
+        uv.found_info.setText("Ouvert depuis « Qui a accès ? »")
+        uv.show_user(user)
+        self.raise_()
+        self.activateWindow()
+
+    def _keep(self, dlg):
+        self._dialogs.append(dlg)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.destroyed.connect(lambda _o=None, d=dlg: d in self._dialogs and self._dialogs.remove(d))
+        dlg.show()
+        dlg.raise_()
+        return dlg
+
+    def who_has_access(self, rtype, rid, name):
+        if not self.connected():
+            self.ask_login()
+            return None
+        return self._keep(AccessDialog(self, rtype, rid, name))
+
+    def org_resources(self, org_id, org_name, rtype):
+        if not self.connected():
+            self.ask_login()
+            return None
+        if rtype not in RES_PATH:
+            inform(self, f"Pas de liste pour ce type ({type_label(rtype)}) : ouvre l'organisation dans AAP.")
+            return None
+        return self._keep(OrgResourcesDialog(self, org_id, org_name, rtype))
 
     def show_search(self):
         self.tabs.setCurrentWidget(self.search_view)
@@ -7933,6 +9075,8 @@ class MainWindow(QMainWindow):
             if self.connected():
                 self.client.forget()
             self.search_view.load_templates(force=True)
+        elif w is self.users_view:
+            self.users_view.reload()
         elif hasattr(w, "reload"):
             w.reload()
 
@@ -8122,7 +9266,8 @@ class MainWindow(QMainWindow):
     def show_keys(self):
         cmd = "⌘" if IS_MAC else "Ctrl+"
         inform(self, "Raccourcis clavier\n\n"
-                     f"{cmd}1 : mes jobs    {cmd}2 : recherche    {cmd}L : lancer un template\n"
+                     f"{cmd}1 : mes jobs    {cmd}2 : recherche    {cmd}3 : droits d'un utilisateur    "
+                     f"{cmd}L : lancer un template\n"
                      f"{cmd}O : ouvrir un job par son numéro    {cmd}R : actualiser    {cmd}W : fermer l'onglet\n\n"
                      "Dans un job :\n"
                      "  clic sur une ligne ok / changed / failed : ce que la tâche a renvoyé, à droite\n"
@@ -8153,10 +9298,12 @@ class MainWindow(QMainWindow):
             st["windowGeometry"] = bytes(self.saveGeometry().toBase64()).decode()
         except Exception:  # noqa: BLE001
             pass
-        for i in range(2, self.tabs.count()):
+        for i in range(3, self.tabs.count()):
             w = self.tabs.widget(i)
             if hasattr(w, "timer"):
                 w.timer.stop()
+        for d in list(self._dialogs):
+            d.close()
         self.save_settings()
         if self._tray is not None:
             self._tray.hide()

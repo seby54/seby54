@@ -68,8 +68,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 APP_NAME = "PaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "2.23"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
-VERSION_DATE = "18/12/2026"
+VERSION = "2.24"          # à augmenter à chaque modification (1.0.0 = version d'origine en Tkinter)
+VERSION_DATE = "21/12/2026"
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform.startswith("win")
 KEY_ALT = "⌥" if IS_MAC else "Alt+"           # touches dans les textes : ⌥↑ sur Mac, Alt+↑ sur Windows
@@ -263,6 +263,10 @@ CS_DEFAULT = "https://containers.cloud.ibm.com"
 IAM_PRIVATE = "https://private.iam.cloud.ibm.com"          # réseau privé IBM
 CS_PRIVATE = "https://private.containers.cloud.ibm.com"
 ACCOUNTS_DEFAULT = "https://accounts.cloud.ibm.com"   # liste des comptes (« Select an account »)
+# Types proposés par « Nouvelle connexion » (2.24 : OpenShift seul). « iks » (cluster Kubernetes) et « ibm »
+# (compte IBM Cloud entier) sont masqués, pas retirés : les connexions de ces types déjà enregistrées marchent
+# toujours, et les remettre ici réaffiche le choix du type, « Ajouter un compte IBM Cloud… » et les textes d'accueil.
+KINDS_SHOWN = ("cluster",)
 DEFAULT_DOMAINS = ("cloud.ibm.com",)
 DEFAULT_SETTINGS = {
     "showSystemNamespaces": False, "detailsPane": True, "logTail": 500, "navWidth": 290,
@@ -1023,8 +1027,11 @@ class IbmAccount:
         except CloudError as exc:
             if exc.status == 403:
                 raise CloudError("IBM Cloud refuse de lister les clusters de ce compte (HTTP 403 : droits "
-                                 "insuffisants). Ajoute le cluster à la main avec le bouton « Connexion » "
-                                 "(type « Cluster OpenShift » ou « Cluster Kubernetes (IKS) »).", 403) from None
+                                 "insuffisants). " + (
+                                     "Ajoute le cluster à la main avec le bouton « Connexion » (type « Cluster "
+                                     "OpenShift » ou « Cluster Kubernetes (IKS) »)." if "iks" in KINDS_SHOWN else
+                                     "Ajoute le cluster à la main avec le bouton « Connexion » (type « Cluster "
+                                     "OpenShift »)."), 403) from None
             raise
         return sorted((self._entry(c) for c in data), key=lambda x: (x["type"], x["name"] or ""))
 
@@ -4735,6 +4742,8 @@ EN.update({
         "IBM Cloud refuses to list the clusters of this account (HTTP 403: insufficient permissions).",
     "Ajoute le cluster à la main avec le bouton « Connexion » (type « Cluster OpenShift » ou « Cluster Kubernetes (IKS) »).":
         "Add the cluster by hand with the “Connection” button (type “OpenShift cluster” or “Kubernetes cluster (IKS)”).",
+    "Ajoute le cluster à la main avec le bouton « Connexion » (type « Cluster OpenShift »).":
+        "Add the cluster by hand with the “Connection” button (type “OpenShift cluster”).",
     "Ce cluster n'expose aucun point d'accès (public ou privé).": "This cluster exposes no endpoint (public or private).",
     "Session OpenShift expirée : reconnecte-toi avec un nouveau code à usage unique.":
         "OpenShift session expired: reconnect with a new one-time passcode.",
@@ -5120,6 +5129,10 @@ EN.update({
     "✓  Commande reconnue : {} remplis.": "✓  Command recognized: {} filled in.",
     "✓  Commande reconnue : {} rempli.": "✓  Command recognized: {} filled in.",
     "cluster {} et namespace {}": "cluster {} and namespace {}", "cluster {}": "cluster {}", "namespace {}": "namespace {}",
+    "Commande Kubernetes (IKS) reconnue : seuls les clusters OpenShift sont proposés.":
+        "Kubernetes (IKS) command recognized: only OpenShift clusters are offered.",
+    "Colle la commande « oc login » de la console OpenShift, ou l'adresse du serveur.":
+        "Paste the “oc login” command from the OpenShift console, or the server address.",
     "Commande reconnue, mais sans nom de cluster valable : rien n'a été repris.":
         "Command recognized, but without a valid cluster name: nothing was taken.",
     "donné d'après {} une fois saisi": "set from {} once entered", "{}   (automatique)": "{}   (automatic)",
@@ -5236,6 +5249,8 @@ EN.update({
     "Ajoute une connexion : un cluster OpenShift (adresse du serveur et code, comme « oc login -u passcode ») ou un cluster Kubernetes IKS (nom du cluster et code, comme « ibmcloud ks cluster config »).":
         "Add a connection: an OpenShift cluster (server address and passcode, like “oc login -u passcode”) or an IKS Kubernetes cluster (cluster name and passcode, like “ibmcloud ks cluster config”).",
     "Pas besoin de clé API.": "No API key needed.",
+    "Ajoute une connexion à un cluster OpenShift : l'adresse du serveur et un code, comme « oc login -u passcode ».":
+        "Add a connection to an OpenShift cluster: the server address and a passcode, like “oc login -u passcode”.",
     "Si tes droits IBM Cloud permettent de lister les clusters, tu peux aussi ajouter le compte IBM Cloud entier.":
         "If your IBM Cloud permissions allow listing clusters, you can also add the whole IBM Cloud account.",
     "Pour essayer sans rien connecter : Aide › Mode démonstration.": "To try without connecting anything: Help › Demo mode.",
@@ -8709,11 +8724,16 @@ class LoginDialog(QDialog):
         self.subtitle = _hint("")
         lay.addWidget(self.subtitle)
         if self._kind:
-            seg, self.kind_btns = self._segmented(list(KIND_LABELS), self._kind, self._set_kind)
-            row = QHBoxLayout()
-            row.addWidget(seg)
-            row.addStretch(1)
-            lay.addLayout(row)
+            shown = [kl for kl in KIND_LABELS if kl[0] in KINDS_SHOWN or kl[0] == self._kind]
+            seg, self.kind_btns = self._segmented(shown, self._kind, self._set_kind)
+            if len(shown) > 1:
+                row = QHBoxLayout()
+                row.addWidget(seg)
+                row.addStretch(1)
+                lay.addLayout(row)
+            else:                            # un seul type proposé (2.24) : rien à choisir, le sélecteur est masqué
+                seg.setParent(self)
+                seg.hide()
             self.kind_note = _hint("")
             lay.addWidget(self.kind_note)
         self.note = QLabel()                 # « Commande reconnue : … remplis »
@@ -9029,7 +9049,10 @@ class LoginDialog(QDialog):
                 return
             iks = parse_iks_command(text) if key != "code" else None
             if iks is not None and (key == "cluster" or self.cluster is not None):
-                self._apply_iks(iks, key)
+                if self._mode() == "iks" or (self.kind_btns and "iks" in self.kind_btns):
+                    self._apply_iks(iks, key)
+                else:
+                    self._iks_refused(key)
                 return
             if key in ("server", "cluster"):
                 self.note.hide()
@@ -9083,6 +9106,22 @@ class LoginDialog(QDialog):
         self._noted("✓  Commande reconnue : " + " et ".join(got) + (" remplis." if len(got) > 1 else " rempli.")
                     if got else "Commande reconnue, mais sans nom de cluster valable : rien n'a été repris.")
         (self.code if cmd.get("cluster") else self.cluster).setFocus()
+
+    def _iks_refused(self, source):
+        """Commande IKS collée alors que seuls les clusters OpenShift sont proposés (2.24) : le champ est vidé et
+        une erreur dit quoi coller à la place (on ne bascule pas vers un type masqué)."""
+        self._filling = True
+        try:
+            {"server": self.server, "cluster": self.cluster}[source].setText("")
+        finally:
+            self._filling = False
+        self.note.hide()
+        self._clear_errors()
+        self._refresh()
+        self.err[source].setText("Commande Kubernetes (IKS) reconnue : seuls les clusters OpenShift sont proposés. "
+                                 "Colle la commande « oc login » de la console OpenShift, ou l'adresse du serveur.")
+        self.err[source].show()
+        self._fit()
 
     def _noted(self, text):
         self.note.setText(text)
@@ -9436,6 +9475,7 @@ class PaaSWindow(QMainWindow):
         mac = IS_MAC
         self.act_add = A("Nouvelle connexion…", self.add_connection, ["Ctrl+N"], "plus")
         self.act_add_ibm = A("Ajouter un compte IBM Cloud…", self.add_account)
+        self.act_add_ibm.setVisible("ibm" in KINDS_SHOWN)         # masqué en 2.24 (voir KINDS_SHOWN)
         self.act_edit = A("Modifier la connexion sélectionnée…", self.edit_account)
         self.act_remove = A("Retirer la connexion sélectionnée", self.remove_account)
         self.act_forget = A("Fermer toutes les sessions", self.forget_secrets)
@@ -10001,7 +10041,8 @@ class PaaSWindow(QMainWindow):
     def add_connection(self, *_args, kind="cluster"):
         """Nouvelle connexion, type choisi en haut de la fenêtre : cluster OpenShift (serveur + code, comme
         « oc login »), cluster Kubernetes IKS (nom du cluster + code, comme « ibmcloud ks cluster config ») ou
-        compte IBM Cloud entier (code, comme « ibmcloud login --sso »). Le reste est facultatif."""
+        compte IBM Cloud entier (code, comme « ibmcloud login --sso »). Le reste est facultatif.
+        Depuis la 2.24, seuls les types de KINDS_SHOWN sont proposés (OpenShift seul : le choix du type est masqué)."""
         r = ask_login(self, title="Nouvelle connexion", name="", server="", namespaces="", console="",
                       clusters="", account="", iam_url=IAM_DEFAULT, cs_url=CS_DEFAULT, choose_kind=kind,
                       taken=self._names())
@@ -10772,7 +10813,7 @@ class PaaSWindow(QMainWindow):
                                                  ("Namespaces", 200, "w"), ("État", 120, "w")])
                 self.listview.set_rows(rows)
                 self._show(self.listview)
-            else:
+            elif "iks" in KINDS_SHOWN or "ibm" in KINDS_SHOWN:
                 self._show_message(f"Bienvenue dans {APP_NAME}",
                                    "Ajoute une connexion : un cluster OpenShift (adresse du serveur et code, comme "
                                    "« oc login -u passcode ») ou un cluster Kubernetes IKS (nom du cluster et code, "
@@ -10782,6 +10823,12 @@ class PaaSWindow(QMainWindow):
                                    "démonstration.",
                                    "welcome", [("Nouvelle connexion…", self.add_connection),
                                                ("Ajouter un compte IBM Cloud…", self.add_account)])
+            else:                                    # 2.24 : OpenShift seul (KINDS_SHOWN)
+                self._show_message(f"Bienvenue dans {APP_NAME}",
+                                   "Ajoute une connexion à un cluster OpenShift : l'adresse du serveur et un code, "
+                                   "comme « oc login -u passcode ». Pas besoin de clé API.\n\n"
+                                   "Pour essayer sans rien connecter : Aide › Mode démonstration.",
+                                   "welcome", [("Nouvelle connexion…", self.add_connection)])
             return
         if v == "account":
             acc = loc["acc"]

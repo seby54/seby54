@@ -47,12 +47,15 @@ jeton anti-CSRF propre à chaque session sur chaque appel ; contrôle de l'en-t�
 et de l'origine ; politique CSP stricte (aucun script en ligne). Pas de clé d'accès : une session ne permet rien
 sans jeton Vault valide ou, en connexion manuelle, sans compte de base valide, et ne voit jamais celle d'un autre.
 
-Pilotes et Flask (dans le venv, sans droits administrateur) :
-  ~/mac/explorer/venv/bin/pip install flask "psycopg[binary]" pymongo oracledb pymssql
+Pilotes et Flask (dans le venv, sans droits administrateur), avec le Python du venv :
+  Mac / Linux : ~/mac/explorer/venv/bin/python -m pip install flask "psycopg[binary]" pymongo oracledb pymssql
+  Windows     : venv\\Scripts\\python -m pip install flask "psycopg[binary]" pymongo oracledb pymssql
+  (les messages de l'outil donnent la commande exacte, avec le chemin du Python qui le fait tourner)
 Elasticsearch passe par http.client et Redis par un client RESP intégré (bibliothèque standard), sans pilote.
 
 Lancement local (le navigateur s'ouvre tout seul sur http://127.0.0.1:8765/) :
   ~/mac/explorer/venv/bin/python ~/mac/explorer/dbaasexplorer.py
+  venv\\Scripts\\python dbaasexplorer.py         (Windows : invite de commandes ou PowerShell)
   python dbaasexplorer.py --port 8765           port d'écoute (8765 par défaut, 0 = au hasard)
   python dbaasexplorer.py --sans-navigateur     n'ouvre pas le navigateur
   python dbaasexplorer.py --url-publique https://serveur.intra
@@ -78,12 +81,13 @@ Python 3.9+, Flask 2.2+, bibliothèque standard et les pilotes ci-dessus.
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "3.2"           # à augmenter à chaque modification
+VERSION = "3.3"           # à augmenter à chaque modification
 VERSION_DATE = "23/12/2026"
 
 import base64
 import datetime
 import decimal
+import fnmatch
 import hashlib
 import hmac
 import html
@@ -106,6 +110,29 @@ import threading
 import time
 import traceback
 import urllib.parse
+
+
+# Console : sous Windows, sortie redirigée (service, tâche planifiée) en cp1252, ou absente (pythonw) : les caractères
+# qu'elle ne sait pas écrire (☰, « », …) sont remplacés au lieu de faire tomber l'outil.
+for _nom_flux in ("stdout", "stderr"):
+    if getattr(sys, _nom_flux) is None:
+        setattr(sys, _nom_flux, open(os.devnull, "w", encoding="utf-8"))
+    try:
+        getattr(sys, _nom_flux).reconfigure(errors="replace")
+    except Exception:
+        pass
+
+
+def commande_pip(paquets):
+    """Commande d'installation avec le Python qui fait tourner l'outil (celui du venv), pour ce système."""
+    exe = sys.executable or "python"
+    if sys.platform != "win32":
+        maison = os.path.expanduser("~")
+        if maison and exe.startswith(maison + os.sep):
+            exe = "~" + exe[len(maison):]
+    if " " in exe:
+        exe = '"%s"' % exe
+    return "%s -m pip install %s" % (exe, paquets)
 
 
 # ======================================================================
@@ -185,8 +212,8 @@ def verifier_flask():
         import werkzeug     # noqa: F401
     except ImportError:
         sys.stderr.write(
-            _t("Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n"
-            "  ~/mac/explorer/venv/bin/pip install flask\n"))
+            _t("Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n  %s\n")
+            % commande_pip("flask"))
         return False
     return True
 
@@ -212,18 +239,18 @@ def ligne_de_commande_sans_flask():
 
 
 # ======================================================================
-# Textes en anglais : clé = texte français du code (généré, 681 textes)
+# Textes en anglais : clé = texte français du code (généré, 685 textes)
 # ======================================================================
 
 TRADUCTIONS_EN = {
     "%s %s du %s\nPython %s\nFlask %s · Werkzeug %s":
         "%s %s of %s\nPython %s\nFlask %s · Werkzeug %s",
-    "Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n  ~/mac/explorer/venv/bin/pip install flask\n":
-        "Flask is missing. Install it in the venv (no administrator rights needed):\n  ~/mac/explorer/venv/bin/pip install flask\n",
     "%s %s du %s":
         "%s %s of %s",
     "%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n  --sans-navigateur   n'ouvre pas le navigateur\n  --url-publique URL  serveur partagé derrière nginx : adresse par laquelle on passe,\n                      ex. https://serveur.intra ; répétable, ou variable DBAAS_URL_PUBLIQUE\n  --expiration MIN    minutes sans nouvelles du navigateur avant de fermer sa session\n                      (30 en serveur partagé, 480 en local)\n  --langue en|fr      langue par défaut des pages et de la console (anglais si absent) ;\n                      chacun la change dans la page. Variable DBAAS_LANGUE\n  --version           version":
         "%s %s\n  --port N            listening port on 127.0.0.1 (8765 by default, 0 = random)\n  --sans-navigateur   do not open the browser\n  --url-publique URL  shared server behind nginx: the address people use,\n                      e.g. https://server.intra ; repeatable, or variable DBAAS_URL_PUBLIQUE\n  --expiration MIN    minutes without news from the browser before its session is closed\n                      (30 on a shared server, 480 locally)\n  --langue en|fr      default language of the pages and the console (English if absent);\n                      everyone can change it in the page. Variable DBAAS_LANGUE\n  --version           version",
+    "Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n  %s\n":
+        "Flask is missing. Install it in the venv (no administrator rights needed):\n  %s\n",
     "Inconnu":
         "Unknown",
     "Compte saisi à la main":
@@ -268,8 +295,12 @@ TRADUCTIONS_EN = {
         "http.client (built in)",
     "client RESP (intégré)":
         "RESP client (built in)",
-    "Pilote %s absent pour %s.\nInstallez-le dans le venv (sans droits administrateur) :\n  ~/mac/explorer/venv/bin/pip install %s\npuis relancez l'outil.\n\nDétail : %s":
-        "Driver %s missing for %s.\nInstall it in the venv (no administrator rights needed):\n  ~/mac/explorer/venv/bin/pip install %s\nthen restart the tool.\n\nDetail: %s",
+    "Pilote %s absent pour %s.\nInstallez-le dans le venv (sans droits administrateur) :\n  %s\npuis relancez l'outil.\n\nDétail : %s":
+        "Driver %s missing for %s.\nInstall it in the venv (no administrator rights needed):\n  %s\nthen restart the tool.\n\nDetail: %s",
+    "trousseau du Mac":
+        "Mac keychain",
+    "magasin de certificats de Windows":
+        "Windows certificate store",
     "Requête refusée par Vault (400)":
         "Request rejected by Vault (400)",
     "Accès refusé par Vault (403)":
@@ -736,8 +767,8 @@ TRADUCTIONS_EN = {
         " · Oracle committed the transaction by itself (implicit COMMIT of the DDL)",
     "Schéma « %s » refusé par Oracle : %s":
         "Schema “%s” refused by Oracle: %s",
-    "pymssql %s est trop ancien pour les options de cette base (chiffrement demandé par Vault).\nMettez-le à jour : ~/mac/explorer/venv/bin/pip install -U pymssql":
-        "pymssql %s is too old for the options of this database (encryption requested by Vault).\nUpdate it: ~/mac/explorer/venv/bin/pip install -U pymssql",
+    "pymssql %s est trop ancien pour les options de cette base (chiffrement demandé par Vault).\nMettez-le à jour : %s":
+        "pymssql %s is too old for the options of this database (encryption requested by Vault).\nUpdate it: %s",
     "Base courante : %s":
         "Current database: %s",
     "Guillemet non fermé : %s":
@@ -792,8 +823,6 @@ TRADUCTIONS_EN = {
         "dynamic role page (“Generate credentials” creates a temporary account)",
     "Ouvre dans le navigateur la page de Vault : %s.":
         "Opens the Vault page in the browser: %s.",
-    "trousseau du Mac":
-        "Mac keychain",
     "%s (manuelle)":
         "%s (manual)",
     "Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect.":
@@ -812,8 +841,8 @@ TRADUCTIONS_EN = {
         " · + %d other Vault(s)",
     "Analyse : %d/%d namespaces · %d base(s) trouvée(s)…":
         "Scan: %d/%d namespaces · %d database(s) found…",
-    "%d certificat(s)":
-        "%d certificate(s)",
+    "absent":
+        "missing",
     "aucun certificat déposé":
         "no certificate uploaded",
     "certificat d'entreprise":
@@ -862,8 +891,8 @@ TRADUCTIONS_EN = {
         "This tab is closed.",
     "Demande expirée : relancez la connexion.":
         "Request expired: connect again.",
-    "Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose dans sa fiche.":
-        "Shared by all databases, in addition to the Mac keychain. It is not changed here: put the PEM file in %s, then connect again. A certificate specific to one database is uploaded in its details.",
+    "Commun à toutes les bases, en plus des autorités du système. Il ne se change pas ici : déposez le fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose dans sa fiche.":
+        "Shared by all databases, in addition to the system authorities. It is not changed here: put the PEM file in %s, then connect again. A certificate specific to one database is uploaded in its details.",
     "%s\n\nPilotes :\n%s\n\nInventaire des bases rangées dans Vault, connexion et requêtes.\nJeton et mots de passe en mémoire seulement ; lecture seule par défaut.\nServeur local : 127.0.0.1:%d.":
         "%s\n\nDrivers:\n%s\n\nInventory of the databases stored in Vault, connection and queries.\nToken and passwords in memory only; read-only by default.\nLocal server: 127.0.0.1:%d.",
     "Sur le serveur partagé, l'outil ne s'arrête pas depuis la page : « Déconnexion » ferme votre session seulement.":
@@ -880,8 +909,6 @@ TRADUCTIONS_EN = {
         "connection configuration",
     "secret KV":
         "KV secret",
-    "illisible (%s)":
-        "unreadable (%s)",
     "%d certificat(s), déposé le %s":
         "%d certificate(s), uploaded on %s",
     "sslmode %s":
@@ -932,12 +959,16 @@ TRADUCTIONS_EN = {
         "\nSQL: manual transaction, nothing is saved before “Commit (COMMIT)”. A run that fails is cancelled as a whole and the transaction goes on: no need to untick.",
     "\nMongoDB, Elasticsearch et Redis n'ont pas de transaction : chaque modification est immédiate.":
         "\nMongoDB, Elasticsearch and Redis have no transactions: each change takes effect immediately.",
+    "%d certificat(s)":
+        "%d certificate(s)",
     "illisible : %s":
         "unreadable: %s",
     "TCPS (TLS)":
         "TCPS (TLS)",
     "TCP sans TLS (protocole demandé par Vault)":
         "TCP without TLS (protocol requested by Vault)",
+    "celles du système par défaut":
+        "the system defaults",
     "Index":
         "Index",
     "(généré à la connexion)":
@@ -972,12 +1003,16 @@ TRADUCTIONS_EN = {
         " (the old one is kept as .bak)",
     " — modifications en attente":
         " — pending changes",
+    "illisible (%s)":
+        "unreadable (%s)",
     "%s (Vault) → %s":
         "%s (Vault) → %s",
     "TLS, certificat vérifié":
         "TLS, certificate checked",
     "sans TLS (Vault ne le demande pas)":
         "without TLS (Vault does not ask for it)",
+    " ILLISIBLE":
+        " UNREADABLE",
     "Service":
         "Service",
     "Nom de replica set invalide.":
@@ -1452,8 +1487,6 @@ TRADUCTIONS_EN = {
         "CSV separator",
     "présent":
         "present",
-    "absent":
-        "missing",
     "Serveur partagé : ces réglages valent pour votre session seulement. Les valeurs de départ viennent de config.json, sur le serveur.":
         "Shared server: these settings apply to your session only. The starting values come from config.json, on the server.",
     "Analyse de Vault":
@@ -1506,6 +1539,8 @@ TRADUCTIONS_EN = {
         "none",
     "Proxy détecté : {0}":
         "Proxy detected: {0}",
+    " (script PAC de Windows non interprété : {0} ; saisissez le proxy ci-dessus)":
+        " (Windows PAC script not interpreted: {0}; enter the proxy above)",
     "Avancé ▸":
         "Advanced ▸",
     "Avancé ▾":
@@ -1584,6 +1619,7 @@ TRADUCTIONS_EN = {
 TRADUCTIONS_JS_EN = {k: TRADUCTIONS_EN[k] for k in (
     "\nVault {0}",
     " (sans Vault)",
+    " (script PAC de Windows non interprété : {0} ; saisissez le proxy ci-dessus)",
     " avec {0}",
     " · Vault {0}",
     " · compte temporaire, {0}",
@@ -1961,8 +1997,7 @@ SIGLES = {"postgres": "PG", "mongo": "MG", "elastic": "ES", "oracle": "OR", "mss
           "inconnu": "?"}
 PORTS_DEFAUT = {"postgres": 5432, "mongo": 27017, "elastic": 9200, "oracle": 1521, "mssql": 1433, "redis": 6379}
 PAQUETS_PIP = {"postgres": "\"psycopg[binary]\"", "mongo": "pymongo", "oracle": "oracledb", "mssql": "pymssql"}
-COMMANDE_PIP = ("~/mac/explorer/venv/bin/pip install %s"
-                % " ".join(PAQUETS_PIP[m] for m in ("postgres", "mongo", "oracle", "mssql")))
+COMMANDE_PIP = commande_pip(" ".join(PAQUETS_PIP[m] for m in ("postgres", "mongo", "oracle", "mssql")))
 
 PILOTES = {}
 
@@ -2010,8 +2045,8 @@ def pilote(moteur):
 def message_pilote_absent(moteur):
     info = PILOTES.get(moteur) or {}
     return (_t("Pilote %s absent pour %s.\nInstallez-le dans le venv (sans droits administrateur) :\n"
-            "  ~/mac/explorer/venv/bin/pip install %s\npuis relancez l'outil.\n\nDétail : %s")
-            % (_t(info.get("nom", "?")), _t(NOMS_MOTEURS.get(moteur, moteur)), PAQUETS_PIP.get(moteur, "?"),
+            "  %s\npuis relancez l'outil.\n\nDétail : %s")
+            % (_t(info.get("nom", "?")), _t(NOMS_MOTEURS.get(moteur, moteur)), commande_pip(PAQUETS_PIP.get(moteur, "?")),
                info.get("erreur", "")))
 
 
@@ -2020,12 +2055,48 @@ def message_pilote_absent(moteur):
 # ======================================================================
 
 _CERTS = {"pem": [], "fichiers": {}, "dossier": ""}
-_PROXY_AUTO = {"url": "", "exclusions": []}
+_PROXY_AUTO = {"url": "", "exclusions": [], "pac": ""}
+OID_AUTH_SERVEUR = "1.3.6.1.5.5.7.3.1"
 
 
-def exporter_certificats_mac():
-    if sys.platform != "darwin":
-        return
+def nom_magasin_systeme():
+    """Autorités du système transmises aux pilotes (PostgreSQL, MongoDB, Oracle), en plus de cert/global.pem."""
+    if not _CERTS["pem"]:
+        return ""
+    return _t("trousseau du Mac") if sys.platform == "darwin" else _t("magasin de certificats de Windows")
+
+
+def exporter_certificats_systeme():
+    """Avant le verrou : autorités du système en PEM, pour les pilotes qui veulent un fichier (libpq, pymongo,
+    oracledb). Python les lit déjà lui-même (Vault, Elasticsearch, Redis). Mac : trousseaux ; Windows : magasins
+    « ROOT » et « CA » (certificats valables pour l'authentification de serveur). Linux : rien de plus."""
+    if sys.platform == "win32":
+        _exporter_certificats_windows()
+    elif sys.platform == "darwin":
+        _exporter_certificats_mac()
+
+
+def _exporter_certificats_windows():
+    vus = set()
+    for magasin in ("ROOT", "CA"):
+        try:
+            liste = ssl.enum_certificates(magasin)
+        except Exception:
+            continue
+        for cert, encodage, confiance in liste:
+            if encodage != "x509_asn" or cert in vus:
+                continue
+            if confiance is not True and OID_AUTH_SERVEUR not in (confiance or ()):
+                continue
+            vus.add(cert)
+            try:                                # certificat que OpenSSL ne sait pas lire : écarté (il ferait échouer
+                ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=cert)   # tout le fichier)
+            except Exception:
+                continue
+            _CERTS["pem"].append(ssl.DER_cert_to_PEM_cert(cert).strip())
+
+
+def _exporter_certificats_mac():
     trousseaux = ["/System/Library/Keychains/SystemRootCertificates.keychain",
                   "/Library/Keychains/System.keychain",
                   os.path.expanduser("~/Library/Keychains/login.keychain-db")]
@@ -2085,8 +2156,69 @@ def detecter_proxy():
             exclusions += list(reglages.get("exceptions", []) or [])
         except Exception:
             pass
+    elif sys.platform == "win32" and not url:
+        url, exceptions_windows, pac = proxy_windows()
+        exclusions += exceptions_windows
+        _PROXY_AUTO["pac"] = pac
     _PROXY_AUTO["url"] = url
     _PROXY_AUTO["exclusions"] = exclusions
+
+
+def valeur_proxy_windows(valeur):
+    """« hote:port » ou « http=hote:port;https=hote:port;… » (réglage ProxyServer de Windows) -> adresse https."""
+    morceaux = {}
+    for m in str(valeur or "").split(";"):
+        m = m.strip()
+        if "=" in m:
+            k, v = m.split("=", 1)
+            morceaux[k.strip().lower()] = v.strip()
+        elif m:
+            morceaux.setdefault("", m)
+    return morceaux.get("https") or morceaux.get("http") or morceaux.get("") or ""
+
+
+def proxy_windows():
+    """Proxy des réglages Internet de Windows (utilisateur courant) : (adresse, exceptions, script PAC). Un script
+    PAC n'est pas interprété (c'est du JavaScript) : il est seulement signalé, le proxy se saisit alors dans
+    « Avancé »."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as cle:
+            def lire(nom):
+                try:
+                    return winreg.QueryValueEx(cle, nom)[0]
+                except OSError:
+                    return None
+            url, exceptions = "", []
+            if lire("ProxyEnable"):
+                url = valeur_proxy_windows(lire("ProxyServer"))
+                exceptions = [e.strip() for e in str(lire("ProxyOverride") or "").split(";") if e.strip()]
+            pac = "" if url else str(lire("AutoConfigURL") or "")[:300]
+            return url, exceptions, pac
+    except Exception:
+        return "", [], ""
+
+
+def proxy_exclu(hote, exclusions):
+    """L'hôte est-il dans les exceptions du proxy ? « *.intra », « .intra », « intra.fr », « 10.* » ; « <local> »
+    (Windows) : noms sans point."""
+    h = hote.lower().strip("[]")
+    for e in exclusions:
+        e = e.lower().strip()
+        if not e:
+            continue
+        if e == "<local>":
+            if "." not in h:
+                return True
+            continue
+        if "*" in e or "?" in e:
+            if fnmatch.fnmatchcase(h, e) or (e.startswith("*.") and h == e[2:]):
+                return True
+            continue
+        if h == e.lstrip(".") or (e.startswith(".") and h.endswith(e)) or h.endswith("." + e):
+            return True
+    return False
 
 
 # ======================================================================
@@ -2312,13 +2444,8 @@ class Network:
         else:
             url = _PROXY_AUTO["url"]
             h = hote.lower()
-            for e in _PROXY_AUTO["exclusions"]:
-                e = e.lower().strip()
-                if e.startswith("*."):
-                    e = e[1:]
-                if e and (h == e.lstrip(".") or (e.startswith(".") and h.endswith(e))
-                          or h.endswith("." + e)):
-                    return None
+            if proxy_exclu(h, _PROXY_AUTO["exclusions"]):
+                return None
             if h in ("localhost", "127.0.0.1", "::1"):
                 return None
         return self._analyser_proxy(url)
@@ -3334,10 +3461,17 @@ def certificat_commun(reglages=None):
                           "PEM, ou retirez-le.") % (e, DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
 
 
+_NOMS_RESERVES_WINDOWS = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {"%s%d" % (p, i) for p in ("COM", "LPT")
+                                                                           for i in range(10)}
+
+
 def _segment_certificat(texte):
-    """Morceau de chemin sûr : lettres, chiffres, . _ - (ni « .. », ni chemin caché)."""
-    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(texte or "")).strip("._")
-    return s[:120] or "_"
+    """Morceau de chemin sûr : lettres, chiffres, . _ - (ni « .. », ni chemin caché, ni nom réservé de Windows
+    comme CON ou NUL, même suivi d'une extension)."""
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", str(texte or "")).strip("._")[:120] or "_"
+    if s.split(".")[0].upper() in _NOMS_RESERVES_WINDOWS:
+        s = "_" + s
+    return s
 
 
 def certificat_de_la_base(base):
@@ -5863,8 +5997,8 @@ class ConnecteurMssql(ConnecteurSql):
         except TypeError as e:
             if "encryption" in str(e) or "read_only" in str(e):
                 raise ErreurOutil(_t("pymssql %s est trop ancien pour les options de cette base (chiffrement "
-                                  "demandé par Vault).\nMettez-le à jour : ~/mac/explorer/venv/bin/pip install -U "
-                                  "pymssql") % (PILOTES.get("mssql") or {}).get("version", ""))
+                                  "demandé par Vault).\nMettez-le à jour : %s")
+                                  % ((PILOTES.get("mssql") or {}).get("version", ""), commande_pip("-U pymssql")))
             raise
         v = self._meta("SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(32)), DB_NAME()")[0]
         self.version = "SQL Server %s" % v[0]
@@ -7856,15 +7990,18 @@ def infobulle_vault(base, c):
         else (_t("configuration de la connexion") if base.source == "database" else _t("secret KV")))
 
 
-def etat_certificat_commun():
-    """État de cert/global.pem (affichage seulement : jamais son contenu)."""
+def etat_certificat_commun(avec_statut=False):
+    """État de cert/global.pem (affichage seulement : jamais son contenu). Avec avec_statut : (statut, texte),
+    statut « absent », « ok » ou « illisible »."""
     chemin = chemin_certificat_commun()
     if not os.path.lexists(chemin):
-        return "absent"
-    try:
-        return _t("%d certificat(s)") % lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
-    except ValueError as e:
-        return _t("illisible (%s)") % e
+        r = ("absent", _t("absent"))
+    else:
+        try:
+            r = ("ok", _t("%d certificat(s)") % lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE"))
+        except ValueError as e:
+            r = ("illisible", _t("illisible (%s)") % e)
+    return r if avec_statut else r[1]
 
 
 def etat_certificat_base(base):
@@ -7904,11 +8041,11 @@ def ligne_tls(S, base):
     elif base.moteur == "mssql":
         morceaux.append((_t("chiffrement exigé (encrypt)") if mssql_chiffre(base.options)
                          else _t("chiffrement par défaut de pymssql")) + _t(" · pymssql ne vérifie pas le certificat du serveur"))
-    sources = [_t("trousseau du Mac")]
-    commun = etat_certificat_commun()
-    if commun != "absent":
+    sources = [x for x in (nom_magasin_systeme(),) if x]
+    statut_commun, _texte = etat_certificat_commun(avec_statut=True)
+    if statut_commun != "absent":
         sources.append("%s/%s%s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN,
-                                    "" if commun.endswith("certificat(s)") else " ILLISIBLE"))
+                                    "" if statut_commun == "ok" else _t(" ILLISIBLE")))
     if config.get("caFile"):
         sources.append(_t("certificat d'entreprise"))
     if base.ca_pem:
@@ -7918,7 +8055,7 @@ def ligne_tls(S, base):
         sources.append(etat["fichier"])
     if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)) \
             and not (base.moteur == "redis" and not _vrai(base.options.get("tls"))):
-        morceaux.append(_t("autorités : ") + " + ".join(sources))
+        morceaux.append(_t("autorités : ") + (" + ".join(sources) or _t("celles du système par défaut")))
     nom = (config.get("nomsTlsBases") or {}).get(base.cle_certificat()) or ""
     if nom:
         morceaux.append(_t("nom vérifié : %s") % nom)
@@ -8486,6 +8623,7 @@ def r_etat(S):
              "app": {"nom": APP_NAME, "version": VERSION, "date": VERSION_DATE},
              "icone": bool(fichier_icone("dbaas")), "adresses": E.config.adresses(),
              "proxy_auto": re.sub(r"//[^@/]*@", "//", _PROXY_AUTO["url"]) if _PROXY_AUTO["url"] else "",
+             "proxy_pac": _PROXY_AUTO.get("pac") or "",
              "config": config_client(S), "journal": FICHIER_JOURNAL, "partage": SERVEUR["partage"],
              "expiration": int(SERVEUR["expiration"] // 60),
              "manuelle_sans_vault": bool(E.config.get("connexionManuelleSansVault")), "langue": S.langue}
@@ -8977,8 +9115,8 @@ def r_parametres(S):
     return {"lireKv": bool(c.get("lireKv")), "maxSecretsKv": int(c.get("maxSecretsKv") or 300),
             "filtreKv": c.get("filtreKv") or "", "limiteLignes": int(c.get("limiteLignes") or 1000),
             "certificat_commun": "%s/%s : %s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN, etat_certificat_commun()),
-            "ca_info": _t("Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le "
-                       "fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose "
+            "ca_info": _t("Commun à toutes les bases, en plus des autorités du système. Il ne se change pas ici : déposez "
+                       "le fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose "
                        "dans sa fiche.") % chemin_court(chemin_certificat_commun()),
             "verifierTlsBases": bool(c.get("verifierTlsBases")), "revoquerBaux": bool(c.get("revoquerBaux")),
             "masquerIndexSysteme": bool(c.get("masquerIndexSysteme")), "separateur": c.get("separateur") or ";",
@@ -11349,7 +11487,8 @@ function formulaireVault(o) {
   ligneForm(fa, _t("Certificat"), ca);
   ligneForm(fa, _t("Proxy"), proxyMode);
   ligneForm(fa, _t("Adresse du proxy"), proxy);
-  ligneForm(fa, "", el("div", {class: "discret", text: _t("Proxy détecté : {0}", et.proxy_auto || _t("aucun"))}));
+  ligneForm(fa, "", el("div", {class: "discret", text: _t("Proxy détecté : {0}", et.proxy_auto || _t("aucun")) +
+    (et.proxy_pac ? _t(" (script PAC de Windows non interprété : {0} ; saisissez le proxy ci-dessus)", et.proxy_pac) : "")}));
   const avance = el("div", {class: "carte avance"}, fa);
   avance.hidden = true;
   const btnAvance = bouton(_t("Avancé ▸"), {plat: true, onclick: () => {
@@ -11729,7 +11868,7 @@ def main():
     SERVEUR["partage"] = partage
     SERVEUR["expiration"] = 60 * (args["expiration"] or (30 if partage else 8 * 60))
     # Avant le verrou : certificats du trousseau Mac, proxy du système, pilotes des bases, port d'écoute.
-    exporter_certificats_mac()
+    exporter_certificats_systeme()
     detecter_proxy()
     charger_pilotes()
     version_details()                                       # versions lues maintenant, pas après le verrou
@@ -11771,10 +11910,11 @@ def main():
     sys.stdout.flush()
     if args["navigateur"] and not partage:
         ouvrir_navigateur(url)
-    try:
-        signal.signal(signal.SIGTERM, arret_demande)
-    except (ValueError, OSError):
-        pass
+    for nom_signal in ("SIGTERM", "SIGBREAK"):            # SIGBREAK : Ctrl+Pause sous Windows, ou arrêt par NSSM
+        try:
+            signal.signal(getattr(signal, nom_signal), arret_demande)
+        except (AttributeError, ValueError, OSError):
+            pass
     threading.Thread(target=nettoyer_sessions, daemon=True).start()
     installer_verrou()
     try:

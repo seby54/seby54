@@ -59,6 +59,9 @@ Lancement local (le navigateur s'ouvre tout seul sur http://127.0.0.1:8765/) :
                                                 serveur partagé derrière nginx (adresse par laquelle on passe) ;
                                                 répétable, ou variable d'environnement DBAAS_URL_PUBLIQUE
   python dbaasexplorer.py --expiration 60       minutes sans nouvelles du navigateur avant de fermer sa session
+  python dbaasexplorer.py --langue fr           langue par défaut (anglais si absent ; variable DBAAS_LANGUE).
+                                                Chacun la change dans la page (English / Français), retenue par
+                                                un cookie. Textes anglais : TRADUCTIONS_EN, clé = texte français.
 Derrière nginx (sur la même machine) : proxy_pass http://127.0.0.1:8765; proxy_set_header Host $http_host;
 proxy_set_header X-Real-IP $remote_addr; proxy_set_header X-Forwarded-Proto $scheme; proxy_read_timeout 3600s;
 client_max_body_size 20m. Arrêt du service (SIGTERM) : toutes les sessions sont fermées proprement.
@@ -75,8 +78,8 @@ Python 3.9+, Flask 2.2+, bibliothèque standard et les pilotes ci-dessus.
 
 APP_NAME = "DBaaS Explorer"
 ORG_NAME = "explorateur-maison"
-VERSION = "3.1"           # à augmenter à chaque modification
-VERSION_DATE = "08/12/2026"
+VERSION = "3.2"           # à augmenter à chaque modification
+VERSION_DATE = "23/12/2026"
 
 import base64
 import datetime
@@ -106,6 +109,53 @@ import urllib.parse
 
 
 # ======================================================================
+# Langues : anglais par défaut, français. Le texte français du code sert de clé : _t() le traduit dans la langue de
+# la session (TRADUCTIONS_EN, plus bas) ; _n() marque un texte de constante, traduit là où il est affiché.
+# ======================================================================
+
+LANGUES = ("en", "fr")
+
+
+def _langue_demandee():
+    """--langue fr|en (ou DBAAS_LANGUE) : langue de la console et des nouvelles sessions. Anglais par défaut."""
+    choix = os.environ.get("DBAAS_LANGUE") or ""
+    args = sys.argv[1:]
+    for i, a in enumerate(args):
+        if a == "--langue" and i + 1 < len(args):
+            choix = args[i + 1]
+        elif a.startswith("--langue="):
+            choix = a.split("=", 1)[1]
+    choix = choix.strip().lower()[:2]
+    return choix if choix in LANGUES else "en"
+
+
+LANGUE_DEFAUT = [_langue_demandee()]
+
+
+class _LangueFil(threading.local):
+    valeur = None
+
+
+_LANGUE = _LangueFil()
+
+
+def langue_courante():
+    return _LANGUE.valeur or LANGUE_DEFAUT[0]
+
+
+def _t(texte):
+    """Texte affiché, dans la langue du fil en cours (session du navigateur, sinon celle de la console)."""
+    if langue_courante() == "fr" or not isinstance(texte, str):
+        return texte
+    return TRADUCTIONS_EN.get(texte, texte)
+
+
+def _n(texte):
+    """Texte d'une constante du module : gardé en français, traduit par _t() là où il est affiché."""
+    return texte
+
+
+# ======================================================================
 # Version, Flask
 # ======================================================================
 
@@ -124,7 +174,7 @@ def version_paquet(nom):
 
 
 def version_details():
-    return "%s %s du %s\nPython %s\nFlask %s · Werkzeug %s" % (
+    return _t("%s %s du %s\nPython %s\nFlask %s · Werkzeug %s") % (
         APP_NAME, VERSION, VERSION_DATE, sys.version.split()[0], version_paquet("flask"), version_paquet("werkzeug"))
 
 
@@ -135,27 +185,1675 @@ def verifier_flask():
         import werkzeug     # noqa: F401
     except ImportError:
         sys.stderr.write(
-            "Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n"
-            "  ~/mac/explorer/venv/bin/pip install flask\n")
+            _t("Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n"
+            "  ~/mac/explorer/venv/bin/pip install flask\n"))
         return False
     return True
 
 
 def ligne_de_commande_sans_flask():
     if "--version" in sys.argv[1:]:
-        print("%s %s du %s" % (APP_NAME, VERSION, VERSION_DATE))
+        print(_t("%s %s du %s") % (APP_NAME, VERSION, VERSION_DATE))
         return 0
     if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
-        print("%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n"
+        print(_t("%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n"
               "  --sans-navigateur   n'ouvre pas le navigateur\n"
               "  --url-publique URL  serveur partagé derrière nginx : adresse par laquelle on passe,\n"
               "                      ex. https://serveur.intra ; répétable, ou variable DBAAS_URL_PUBLIQUE\n"
               "  --expiration MIN    minutes sans nouvelles du navigateur avant de fermer sa session\n"
               "                      (30 en serveur partagé, 480 en local)\n"
-              "  --version           version" % (APP_NAME, VERSION))
+              "  --langue en|fr      langue par défaut des pages et de la console (anglais si absent) ;\n"
+              "                      chacun la change dans la page. Variable DBAAS_LANGUE\n"
+              "  --version           version") % (APP_NAME, VERSION))
         return 0
     return None
 
+
+
+
+# ======================================================================
+# Textes en anglais : clé = texte français du code (généré, 681 textes)
+# ======================================================================
+
+TRADUCTIONS_EN = {
+    "%s %s du %s\nPython %s\nFlask %s · Werkzeug %s":
+        "%s %s of %s\nPython %s\nFlask %s · Werkzeug %s",
+    "Flask est absent. Installez-le dans le venv (sans droits administrateur) :\n  ~/mac/explorer/venv/bin/pip install flask\n":
+        "Flask is missing. Install it in the venv (no administrator rights needed):\n  ~/mac/explorer/venv/bin/pip install flask\n",
+    "%s %s du %s":
+        "%s %s of %s",
+    "%s %s\n  --port N            port d'écoute sur 127.0.0.1 (8765 par défaut, 0 = au hasard)\n  --sans-navigateur   n'ouvre pas le navigateur\n  --url-publique URL  serveur partagé derrière nginx : adresse par laquelle on passe,\n                      ex. https://serveur.intra ; répétable, ou variable DBAAS_URL_PUBLIQUE\n  --expiration MIN    minutes sans nouvelles du navigateur avant de fermer sa session\n                      (30 en serveur partagé, 480 en local)\n  --langue en|fr      langue par défaut des pages et de la console (anglais si absent) ;\n                      chacun la change dans la page. Variable DBAAS_LANGUE\n  --version           version":
+        "%s %s\n  --port N            listening port on 127.0.0.1 (8765 by default, 0 = random)\n  --sans-navigateur   do not open the browser\n  --url-publique URL  shared server behind nginx: the address people use,\n                      e.g. https://server.intra ; repeatable, or variable DBAAS_URL_PUBLIQUE\n  --expiration MIN    minutes without news from the browser before its session is closed\n                      (30 on a shared server, 480 locally)\n  --langue en|fr      default language of the pages and the console (English if absent);\n                      everyone can change it in the page. Variable DBAAS_LANGUE\n  --version           version",
+    "Inconnu":
+        "Unknown",
+    "Compte saisi à la main":
+        "Account typed by hand",
+    "Connexion manuelle":
+        "Manual connection",
+    "Rôle statique":
+        "Static role",
+    "Rôle dynamique (compte temporaire)":
+        "Dynamic role (temporary account)",
+    "Secret KV":
+        "KV secret",
+    "Dans la chaîne de connexion":
+        "In the connection string",
+    "Compte racine de Vault":
+        "Vault root account",
+    "la connexion resterait à écouter le canal (utilisez redis-cli)":
+        "the connection would stay listening to the channel (use redis-cli)",
+    "pas d'abonnement dans l'outil":
+        "no subscriptions in the tool",
+    "la connexion resterait à recopier tout le trafic du serveur (utilisez redis-cli)":
+        "the connection would stay copying all the server traffic (use redis-cli)",
+    "commande de réplication":
+        "replication command",
+    "l'identité est celle du compte choisi à la connexion (journal d'audit)":
+        "the identity is the one of the account chosen at connection (audit log)",
+    "l'outil parle le protocole RESP2, avec le compte choisi à la connexion":
+        "the tool speaks the RESP2 protocol, with the account chosen at connection",
+    "l'outil gère l'état de la connexion (base courante, compte)":
+        "the tool manages the state of the connection (current database, account)",
+    "fermez l'onglet":
+        "close the tab",
+    "une surveillance de clé ne peut pas durer d'une exécution à l'autre : MULTI … EXEC dans la même exécution suffit":
+        "a key watch cannot last from one run to the next: MULTI … EXEC in the same run is enough",
+    "pas de WATCH dans l'outil":
+        "no WATCH in the tool",
+    "la connexion ne répondrait plus":
+        "the connection would stop answering",
+    "messages poussés que l'outil n'attend pas":
+        "pushed messages the tool does not expect",
+    "http.client (intégré)":
+        "http.client (built in)",
+    "client RESP (intégré)":
+        "RESP client (built in)",
+    "Pilote %s absent pour %s.\nInstallez-le dans le venv (sans droits administrateur) :\n  ~/mac/explorer/venv/bin/pip install %s\npuis relancez l'outil.\n\nDétail : %s":
+        "Driver %s missing for %s.\nInstall it in the venv (no administrator rights needed):\n  ~/mac/explorer/venv/bin/pip install %s\nthen restart the tool.\n\nDetail: %s",
+    "Requête refusée par Vault (400)":
+        "Request rejected by Vault (400)",
+    "Accès refusé par Vault (403)":
+        "Access denied by Vault (403)",
+    "Chemin introuvable dans Vault (404)":
+        "Path not found in Vault (404)",
+    "Opération non permise par Vault (405)":
+        "Operation not allowed by Vault (405)",
+    "Vault n'est pas encore à jour (412), réessayez":
+        "Vault is not up to date yet (412), try again",
+    "Trop de requêtes : Vault demande de patienter (429)":
+        "Too many requests: Vault asks to wait (429)",
+    "Erreur interne de Vault (500)":
+        "Vault internal error (500)",
+    "Vault injoignable derrière le relais (502)":
+        "Vault unreachable behind the relay (502)",
+    "Vault est scellé ou indisponible (503)":
+        "Vault is sealed or unavailable (503)",
+    "sans limite":
+        "no limit",
+    "%d jours":
+        "%d days",
+    "Journal d'audit impossible à écrire : %s\n(%s)\n\nRien n'est lancé : chaque connexion, chaque requête (lecture comprise) et chaque déverrouillage de l'écriture doivent y être inscrits.":
+        "Cannot write the audit log: %s\n(%s)\n\nNothing is run: every connection, every query (reads included) and every unlocking of writes must be recorded in it.",
+    "Rôles autorisés":
+        "Allowed roles",
+    "Vérification à l'enregistrement":
+        "Verification on save",
+    "configuration Vault":
+        "Vault configuration",
+    "Certificat TLS de la base :":
+        "Database TLS certificate:",
+    "Que faire :":
+        "What to do:",
+    "  • ou, pour une autorité d'entreprise : fenêtre de connexion à Vault › Avancé › certificat ;":
+        "  • or, for a company authority: Vault sign-in window › Advanced › certificate;",
+    "\nLe compte n'a pas le droit d'exécuter cette commande (ACL Redis).":
+        "\nThe account is not allowed to run this command (Redis ACL).",
+    "\nRedis Cluster : toutes les clés d'une même commande doivent être dans le même slot (étiquette {…}).":
+        "\nRedis Cluster: all the keys of a single command must be in the same slot ({…} tag).",
+    "\nTYPE clé donne le type de la valeur, et donc les commandes qui s'y appliquent.":
+        "\nTYPE key gives the type of the value, and so the commands that apply to it.",
+    "Réponse inattendue de Vault (%d)":
+        "Unexpected response from Vault (%d)",
+    "%d min":
+        "%d min",
+    "MongoDB Atlas (non pris en charge)":
+        "MongoDB Atlas (not supported)",
+    "%s (non pris en charge)":
+        "%s (not supported)",
+    "%s, champ%s « %s »":
+        "%s, field%s “%s”",
+    "Vault ne donne ni identifiant ni nom pour ce jeton : l'écriture reste verrouillée (le journal d'audit doit dire qui l'autorise).":
+        "Vault gives neither an identifier nor a name for this token: writes stay locked (the audit log must say who allows them).",
+    "champ « %s »":
+        "field “%s”",
+    "Champ de connexion":
+        "Connection field",
+    "Champs du secret":
+        "Secret fields",
+    "secret Vault":
+        "Vault secret",
+    "oui":
+        "yes",
+    "non":
+        "no",
+    "Moteur non pris en charge par l'outil : fiche seulement.":
+        "Engine not supported by the tool: details only.",
+    "Le mot de passe tapé à la main n'est plus en mémoire : relancez la connexion.":
+        "The password typed by hand is no longer in memory: connect again.",
+    "Le mot de passe du compte racine est géré par Vault et n'est pas lisible.\nUtilisez un rôle statique ou dynamique de cette base.":
+        "The root account password is managed by Vault and cannot be read.\nUse a static or dynamic role of this database.",
+    "chaîne non fermée":
+        "unclosed string",
+    "expression régulière non fermée":
+        "unclosed regular expression",
+    "texte en trop après la valeur":
+        "extra text after the value",
+    "Une commande commence par « db. » (ou show dbs, show collections, use <base>).\nExemples :\n  db.getCollection(\"clients\").find({ville: \"Lyon\"}).limit(20)\n  db.clients.aggregate([{$group: {_id: \"$ville\", n: {$sum: 1}}}])\n  db.clients.countDocuments({})":
+        "A command starts with “db.” (or show dbs, show collections, use <database>).\nExamples:\n  db.getCollection(\"clients\").find({ville: \"Lyon\"}).limit(20)\n  db.clients.aggregate([{$group: {_id: \"$ville\", n: {$sum: 1}}}])\n  db.clients.countDocuments({})",
+    "Méthode attendue, par exemple .find({}) ou .countDocuments({}).":
+        "Method expected, for example .find({}) or .countDocuments({}).",
+    "Requête vide.":
+        "Empty query.",
+    "La première ligne doit être « MÉTHODE chemin », par exemple :\n  GET mon-index/_search\n  {\"query\": {\"match_all\": {}}}":
+        "The first line must be “METHOD path”, for example:\n  GET my-index/_search\n  {\"query\": {\"match_all\": {}}}",
+    "valeur":
+        "value",
+    "clé":
+        "key",
+    "Ce pilote ne sait pas interrompre une requête en cours.":
+        "This driver cannot interrupt a running query.",
+    "  • fenêtre « Connexion manuelle » › Certificat : joindre l'autorité de cette base (.pem, .crt) ;":
+        "  • “Manual connection” window › Certificate: attach the authority of this database (.pem, .crt);",
+    "-- %s · lecture seule\nSELECT current_user AS compte, current_database() AS base, now() AS maintenant;\n":
+        "-- %s · read-only\nSELECT current_user AS account, current_database() AS database_name, now() AS now;\n",
+    "Nom de schéma Oracle invalide : %s\nLettres, chiffres, _ $ # (ou un nom exact entre guillemets).":
+        "Invalid Oracle schema name: %s\nLetters, digits, _ $ # (or an exact name in double quotes).",
+    "Adresse de la base Oracle inconnue.":
+        "Unknown Oracle database address.",
+    "Ni service ni SID connu pour cette base Oracle.":
+        "No known service or SID for this Oracle database.",
+    "Sur Oracle, %s valide la transaction tout seul (COMMIT implicite) : impossible à annuler ensuite avec « Annuler (ROLLBACK) ».%s\n\nExécuter quand même ?":
+        "On Oracle, %s commits the transaction by itself (implicit COMMIT): it cannot be undone afterwards with “Roll back (ROLLBACK)”.%s\n\nRun anyway?",
+    "-- %s · lecture seule\nSELECT USER AS compte, SYS_CONTEXT('USERENV','DB_NAME') AS base, SYSDATE AS maintenant FROM dual\n":
+        "-- %s · read-only\nSELECT USER AS account, SYS_CONTEXT('USERENV','DB_NAME') AS database_name, SYSDATE AS now FROM dual\n",
+    "-- %s · lecture seule\nSELECT SUSER_SNAME() AS compte, DB_NAME() AS base, SYSDATETIME() AS maintenant;\n":
+        "-- %s · read-only\nSELECT SUSER_SNAME() AS account, DB_NAME() AS database_name, SYSDATETIME() AS now;\n",
+    "// %s · lecture seule · base courante : %s\n// db.getCollection(\"nom\").find({champ: \"valeur\"}).limit(20)\nshow collections\n":
+        "// %s · read-only · current database: %s\n// db.getCollection(\"name\").find({field: \"value\"}).limit(20)\nshow collections\n",
+    "# %s · lecture seule\nGET _cluster/health\n\nGET _cat/indices?v&s=index\n":
+        "# %s · read-only\nGET _cluster/health\n\nGET _cat/indices?v&s=index\n",
+    "Plus de 500 commandes à la fois : exécutez-les en plusieurs fois.":
+        "More than 500 commands at once: run them in several goes.",
+    "MULTI sans EXEC (ni DISCARD) dans la même exécution : la connexion resterait en transaction. Sélectionnez tout le bloc MULTI … EXEC.":
+        "MULTI without EXEC (or DISCARD) in the same run: the connection would stay in a transaction. Select the whole MULTI … EXEC block.",
+    "%d octet(s)":
+        "%d byte(s)",
+    "curseur suivant : %s%s":
+        "next cursor: %s%s",
+    "%d élément(s)":
+        "%d item(s)",
+    "# %s · lecture seule · base %s\n# Une commande par ligne : Entrée (⌘ ou Ctrl) exécute la ligne sous le curseur ou la sélection ;\n# avec Maj, tout l'éditeur. KEYS est exécuté par SCAN (le serveur n'est pas bloqué).\nINFO keyspace\nSCAN 0 COUNT 100\n":
+        "# %s · read-only · database %s\n# One command per line: Enter (⌘ or Ctrl) runs the line under the cursor or the selection;\n# with Shift, the whole editor. KEYS is run with SCAN (the server is not blocked).\nINFO keyspace\nSCAN 0 COUNT 100\n",
+    "Commande qui touche toute la base ou le serveur Redis (%s) :\n  %s\n\nElle est immédiate, sans retour possible. Continuer ?":
+        "Command that affects the whole database or the Redis server (%s):\n  %s\n\nIt takes effect immediately and cannot be undone. Continue?",
+    "Réponses":
+        "Replies",
+    "Vault ne vérifie pas le certificat (insecure_tls) ; l'outil le vérifie toujours.":
+        "Vault does not check the certificate (insecure_tls); the tool always checks it.",
+    "Adresse de la base inconnue (configuration illisible dans Vault).":
+        "Unknown database address (unreadable configuration in Vault).",
+    "Aucun certificat dans %s (formats acceptés : PEM, DER, base64).":
+        "No certificate in %s (accepted formats: PEM, DER, base64).",
+    "Fichier de certificat introuvable, ou pas un fichier ordinaire : %s":
+        "Certificate file not found, or not a regular file: %s",
+    "Dossier de certificats refusé (lien symbolique hors de %s/) : %s":
+        "Certificate folder refused (symbolic link outside %s/): %s",
+    "Identité Vault inconnue : l'écriture reste verrouillée.":
+        "Unknown Vault identity: writes stay locked.",
+    "utilisé par Vault pour gérer les comptes":
+        "used by Vault to manage the accounts",
+    "Configuration illisible (accès refusé) : chaîne de connexion inconnue.":
+        "Unreadable configuration (access denied): connection string unknown.",
+    "Lecture des secrets KV arrêtée à %d secrets (réglable dans les paramètres).":
+        "Reading of KV secrets stopped at %d secrets (adjustable in the settings).",
+    "Le secret %s%s ne contient plus de mot de passe pour %s (champ « %s »).":
+        "The secret %s%s no longer contains a password for %s (field “%s”).",
+    "Vault n'a pas renvoyé de mot de passe pour %s.":
+        "Vault returned no password for %s.",
+    "Hôtes supplémentaires refusés par le verrou : %s\n(%s)":
+        "Additional hosts refused by the lock: %s\n(%s)",
+    "Syntaxe : %s (position %d)\n  …%s ⟨ici⟩ %s…":
+        "Syntax: %s (position %d)\n  …%s ⟨here⟩ %s…",
+    "nom attendu":
+        "name expected",
+    "fonction inconnue : %s()":
+        "unknown function: %s()",
+    "valeur attendue":
+        "value expected",
+    "valeur inattendue : %s":
+        "unexpected value: %s",
+    "Méthode inconnue ou non prise en charge : %s()":
+        "Unknown or unsupported method: %s()",
+    "Lecture seule : $out et $merge écrivent dans une collection.":
+        "Read-only: $out and $merge write to a collection.",
+    " (%d octets)":
+        " (%d bytes)",
+    "%d document(s)":
+        "%d document(s)",
+    "%d ligne(s)":
+        "%d row(s)",
+    "réponse":
+        "response",
+    "Identité Vault inconnue : la requête n'est pas lancée (le journal d'audit doit dire qui la fait). Reconnectez-vous à Vault.":
+        "Unknown Vault identity: the query is not run (the audit log must say who runs it). Sign in to Vault again.",
+    "le certificat présenté ne porte pas le nom « %s ». L'inventaire donne peut-être une adresse IP ou un alias au lieu du nom inscrit dans le certificat.":
+        "the certificate presented does not carry the name “%s”. The inventory may give an IP address or an alias instead of the name written in the certificate.",
+    "le certificat de %s est signé par une autorité que l'outil ne connaît pas (autorité propre au service DBaaS, autorité interne, ou certificat autosigné).":
+        "the certificate of %s is signed by an authority the tool does not know (authority of the DBaaS service, internal authority, or self-signed certificate).",
+    "Certificat des bases (%s/%s), utilisé mais insuffisant.":
+        "Database certificate (%s/%s), used but not enough.",
+    "Autorité trouvée dans Vault (%s), utilisée mais insuffisante.":
+        "Authority found in Vault (%s), used but not enough.",
+    "Certificat déposé pour cette base (%s), utilisé mais insuffisant.":
+        "Certificate uploaded for this database (%s), used but not enough.",
+    "  • déposez le certificat d'autorité commun à toutes les bases (PEM, celui d'IBM Cloud Databases) dans %s/%s, à côté du script ;":
+        "  • put the authority certificate shared by all databases (PEM, the IBM Cloud Databases one) in %s/%s, next to the script;",
+    "  • fiche de la base › « Certificat de la base… » : déposer le certificat d'autorité fourni par le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ; il est rangé dans %s et rechargé à chaque connexion ;":
+        "  • database details › “Database certificate…”: upload the authority certificate provided by the service (.pem, .crt; IBM Cloud Databases: “ca_certificate_base64” decoded); it is stored in %s and reloaded at each connection;",
+    "Le serveur Oracle exige son chiffrement natif (Native Network Encryption). Le pilote oracledb en mode « thin » ne le connaît pas, et le mode « thick » (bibliothèque C) est bloqué par le verrou. Demandez un accès TCPS (TLS) à la base.":
+        "The Oracle server requires its native encryption (Native Network Encryption). The oracledb driver in “thin” mode does not support it, and “thick” mode (C library) is blocked by the lock. Ask for TCPS (TLS) access to the database.",
+    "Le compte utilise un ancien format de mot de passe Oracle (10G) que le mode thin refuse. Le DBA doit renouveler le mot de passe du compte (format 11G/12C).":
+        "The account uses an old Oracle password format (10G) that thin mode refuses. The DBA must renew the account password (11G/12C format).",
+    "Le listener ne connaît pas ce service : vérifiez le nom de service dans Vault.":
+        "The listener does not know this service: check the service name in Vault.",
+    "Le listener ne connaît pas ce SID : vérifiez le SID dans Vault (ou donnez un nom de service).":
+        "The listener does not know this SID: check the SID in Vault (or give a service name).",
+    "Rien à exécuter.":
+        "Nothing to run.",
+    "instruction de transaction":
+        "transaction statement",
+    "« %s » refusé : l'outil gère lui-même la transaction (retour au point d'avant l'exécution en cas d'erreur, inscription au journal).\nUtilisez « Valider (COMMIT) » ou « Annuler (ROLLBACK) », ou tapez COMMIT ou ROLLBACK seul.":
+        "“%s” refused: the tool manages the transaction itself (back to the point before the run on error, recorded in the log).\nUse “Commit (COMMIT)” or “Roll back (ROLLBACK)”, or type COMMIT or ROLLBACK alone.",
+    "Le serveur a abandonné toute la transaction : ROLLBACK complet, les modifications non validées sont perdues%s. Une nouvelle transaction démarre ; l'écriture reste autorisée.":
+        "The server aborted the whole transaction: full ROLLBACK, uncommitted changes are lost%s. A new transaction starts; writes stay allowed.",
+    "Bases du serveur":
+        "Databases on the server",
+    "Adresse du serveur SQL Server inconnue.":
+        "Unknown SQL Server address.",
+    "pymssql ne sait pas interrompre cette requête.":
+        "pymssql cannot interrupt this query.",
+    "Les adresses mongodb+srv:// demandent une résolution DNS que le verrou ne permet pas.\nDemandez la liste des hôtes du cluster (mongodb://hote1:27017,hote2:27017/…).":
+        "mongodb+srv:// addresses need a DNS lookup that the lock does not allow.\nAsk for the list of the cluster hosts (mongodb://host1:27017,host2:27017/…).",
+    "%s() n'est pas pris en charge par l'outil.":
+        "%s() is not supported by the tool.",
+    "Adresse Elasticsearch inconnue pour cette base.":
+        "Unknown Elasticsearch address for this database.",
+    "L'adresse est en http : le mot de passe circulerait en clair.":
+        "The address uses http: the password would travel in clear text.",
+    "Identifiants refusés (401)":
+        "Credentials refused (401)",
+    "Droits insuffisants (403)":
+        "Insufficient rights (403)",
+    "Introuvable (404)":
+        "Not found (404)",
+    "connexion Redis coupée":
+        "Redis connection closed",
+    "réponse Redis illisible : %r":
+        "unreadable Redis response: %r",
+    "Lecture seule : %s refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous devez vraiment modifier la base.":
+        "Read-only: %s refused.\nTick “Allow writes” for this tab if you really need to change the database.",
+    "… (tronqué : %d octets en tout)":
+        "… (truncated: %d bytes in all)",
+    "rôles":
+        "roles",
+    "maître":
+        "master",
+    "ping_envoyé":
+        "ping_sent",
+    "pong_reçu":
+        "pong_received",
+    "époque":
+        "epoch",
+    "champ":
+        "field",
+    "Adresse Redis inconnue pour cette base.":
+        "Unknown Redis address for this database.",
+    "Aucune commande en cours.":
+        "No command running.",
+    "nœuds annoncés par Redis Cluster":
+        "nodes announced by Redis Cluster",
+    "Aucune commande à exécuter.":
+        "No command to run.",
+    "MULTI … EXEC n'est pas pris en charge par l'outil sur un Redis Cluster.":
+        "MULTI … EXEC is not supported by the tool on a Redis Cluster.",
+    "KEYS exécuté par SCAN (le serveur n'est pas bloqué)":
+        "KEYS run with SCAN (the server is not blocked)",
+    "Moteur non pris en charge : %s":
+        "Engine not supported: %s",
+    "Verrou : %s interdit":
+        "Lock: %s forbidden",
+    "Adresse invalide : %s":
+        "Invalid address: %s",
+    "Vault redirige vers une autre adresse (%d) : indiquez l'adresse du nœud actif ou du répartiteur.":
+        "Vault redirects to another address (%d): give the address of the active node or of the load balancer.",
+    "Fichier de certificat illisible (%s) : %s":
+        "Unreadable certificate file (%s): %s",
+    "%s\nRemplacez %s/%s (à côté du script) par le certificat d'autorité des bases au format PEM, ou retirez-le.":
+        "%s\nReplace %s/%s (next to the script) with the authority certificate of the databases in PEM format, or remove it.",
+    "%s : liste des configurations refusée.":
+        "%s: list of configurations refused.",
+    "Configuration « %s » non listée : connue seulement par ses rôles.":
+        "Configuration “%s” not listed: known only through its roles.",
+    "Accès refusé : aucun moteur de secrets visible.":
+        "Access denied: no secrets engine visible.",
+    "Pas de mot de passe dans le secret %s pour %s.":
+        "No password in the secret %s for %s.",
+    "Lecture seule : « %s » refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous devez vraiment modifier la base.":
+        "Read-only: “%s” refused.\nTick “Allow writes” for this tab if you really need to change the database.",
+    "Lecture seule : « %s » refusé dans la requête.\nCochez « Autoriser l'écriture » pour cet onglet si vous devez vraiment modifier la base.":
+        "Read-only: “%s” refused in the query.\nTick “Allow writes” for this tab if you really need to change the database.",
+    "« %s » attendu":
+        "“%s” expected",
+    "nombre attendu":
+        "number expected",
+    "Méthode de base inconnue : db.%s()":
+        "Unknown database method: db.%s()",
+    "Méthode chaînée non prise en charge : .%s()":
+        "Chained method not supported: .%s()",
+    "Lecture seule : %s() refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous devez vraiment modifier la base.":
+        "Read-only: %s() refused.\nTick “Allow writes” for this tab if you really need to change the database.",
+    "Lecture seule : commande « %s » refusée.":
+        "Read-only: command “%s” refused.",
+    "<illisible : %s>":
+        "<unreadable: %s>",
+    "%d affiché(s) sur %s trouvé(s) · %s ms côté serveur%s":
+        "%d shown out of %s found · %s ms on the server%s",
+    "  • Vault demande seulement sslmode=%s ; l'outil le renforce en verify-full. Pour s'en tenir à %s : Paramètres › décocher « Vérifier le certificat des bases ».":
+        "  • Vault only asks for sslmode=%s; the tool tightens it to verify-full. To stick to %s: Settings › untick “Check the database certificate”.",
+    "Le chiffrement est exigé (encrypt) : le serveur ne le propose peut-être pas, ou n'accepte pas la version de TLS de pymssql.":
+        "Encryption is required (encrypt): the server may not offer it, or may not accept the TLS version of pymssql.",
+    "Connexion fermée.":
+        "Connection closed.",
+    "Identité Vault inconnue : rien n'est lancé. Reconnectez-vous à Vault.":
+        "Unknown Vault identity: nothing is run. Sign in to Vault again.",
+    " (sauf ce qu'une instruction DDL d'Oracle avait déjà validé)":
+        " (except what an Oracle DDL statement had already committed)",
+    "Valeur refusée dans l'adresse Oracle : %r":
+        "Value refused in the Oracle address: %r",
+    "\nLes modifications en attente seront validées en même temps.":
+        "\nPending changes will be committed at the same time.",
+    "schéma courant":
+        "current schema",
+    "base courante":
+        "current database",
+    "db.%s() non pris en charge.":
+        "db.%s() not supported.",
+    "%d valeur(s)":
+        "%d value(s)",
+    "%s n'est pas possible dans l'outil : %s.":
+        "%s is not possible in the tool: %s.",
+    "Clé illisible.":
+        "Unreadable key.",
+    " (parcours terminé)":
+        " (scan finished)",
+    " (relancez avec ce curseur pour la suite)":
+        " (run again with this cursor for the rest)",
+    "membre":
+        "member",
+    "paramètre":
+        "parameter",
+    "Redis Cluster : CLUSTER SLOTS refusé (%s).":
+        "Redis Cluster: CLUSTER SLOTS refused (%s).",
+    "%d clé(s)%s":
+        "%d key(s)%s",
+    "KEYS motif* pour chercher plus loin":
+        "KEYS pattern* to search further",
+    "commande":
+        "command",
+    "%d commande(s)":
+        "%d command(s)",
+    "lu par %s":
+        "read with %s",
+    "Verrou : import de %s interdit":
+        "Lock: import of %s forbidden",
+    "Verrou : résolution de %s:%s non autorisée":
+        "Lock: resolving %s:%s not allowed",
+    "Réglages non enregistrés : %s\n":
+        "Settings not saved: %s\n",
+    "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s\nCorrigez-le dans la fenêtre de connexion › Avancé.":
+        "Company certificate not found, or not a regular file: %s\nFix it in the sign-in window › Advanced.",
+    "Serveur introuvable : %s (%s)":
+        "Server not found: %s (%s)",
+    "Certificat du serveur refusé : %s\nIndiquez le certificat de l'entreprise dans « Avancé ».":
+        "Server certificate refused: %s\nGive the company certificate in “Advanced”.",
+    "Erreur TLS : %s":
+        "TLS error: %s",
+    "Délai dépassé en attendant %s":
+        "Timed out waiting for %s",
+    "Connexion impossible à %s : %s":
+        "Cannot connect to %s: %s",
+    " », « ":
+        "”, “",
+    "ce n'est pas un fichier ordinaire":
+        "it is not a regular file",
+    "Impossible de lire votre identité Vault (auth/token/lookup-self) :\n%s\n\nL'écriture reste verrouillée : le journal d'audit doit dire qui l'autorise.":
+        "Cannot read your Vault identity (auth/token/lookup-self):\n%s\n\nWrites stay locked: the audit log must say who allows them.",
+    "champ « %s » (compte par défaut de Redis)":
+        "field “%s” (Redis default account)",
+    "%s : liste des %s refusée.":
+        "%s: list of %s refused.",
+    "%s%s/%s : base inconnue.":
+        "%s%s/%s: unknown database.",
+    "rotation : %s":
+        "rotation: %s",
+    "rotation planifiée":
+        "scheduled rotation",
+    "durée : %s":
+        "lifetime: %s",
+    "%s%s : liste refusée.":
+        "%s%s: list refused.",
+    "Lecture seule : « %s » refusé (fonction qui agit sur le serveur).":
+        "Read-only: “%s” refused (function that acts on the server).",
+    "Date illisible : %s":
+        "Unreadable date: %s",
+    "getCollection(\"nom\") attendu":
+        "getCollection(\"name\") expected",
+    "« ( » attendu après %s":
+        "“(” expected after %s",
+    "Instance nommée « %s » sans port : l'outil demande son port au service SQL Browser (UDP 1434), souvent filtré. Faites ajouter le port dans Vault (hote\\%s,port ou hote:port).":
+        "Named instance “%s” without a port: the tool asks the SQL Browser service (UDP 1434) for its port, which is often filtered. Have the port added in Vault (host\\%s,port or host:port).",
+    "Le serveur ne répond pas en TLS : ce Redis n'est peut-être pas chiffré (connexion manuelle : décochez TLS ; Vault : « tls » de la configuration).":
+        "The server does not answer in TLS: this Redis may not be encrypted (manual connection: untick TLS; Vault: “tls” in the configuration).",
+    "Mot de passe ou compte refusé. Redis sans ACL (version 5 ou compte « default ») : laissez l'utilisateur vide.":
+        "Password or account refused. Redis without ACL (version 5 or “default” account): leave the user empty.",
+    "ROLLBACK effectué : les modifications non validées sont annulées.":
+        "ROLLBACK done: uncommitted changes are cancelled.",
+    " L'écriture reste autorisée : corrigez et relancez.":
+        " Writes stay allowed: fix and run again.",
+    "La connexion à la base semble perdue (%s) : les modifications non validées sont perdues. Fermez l'onglet et reconnectez-vous.":
+        "The connection to the database seems lost (%s): uncommitted changes are lost. Close the tab and connect again.",
+    "1 document inséré (_id %s)":
+        "1 document inserted (_id %s)",
+    "%d document(s) inséré(s)":
+        "%d document(s) inserted",
+    "%d trouvé(s), %d modifié(s)%s":
+        "%d found, %d modified%s",
+    "%d document(s) supprimé(s)":
+        "%d document(s) deleted",
+    "Index créé : %s":
+        "Index created: %s",
+    "%s · %s doc · %s":
+        "%s · %s docs · %s",
+    "Lecture seule : %s %s refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous devez vraiment modifier le cluster.":
+        "Read-only: %s %s refused.\nTick “Allow writes” for this tab if you really need to change the cluster.",
+    "%d client(s)":
+        "%d client(s)",
+    "%d nœud(s)":
+        "%d node(s)",
+    "ligne":
+        "line",
+    "%s:%s est un Sentinel Redis, pas un serveur de données : connectez-vous au maître (son adresse : SENTINEL GET-MASTER-ADDR-BY-NAME dans redis-cli).":
+        "%s:%s is a Redis Sentinel, not a data server: connect to the master (its address: SENTINEL GET-MASTER-ADDR-BY-NAME in redis-cli).",
+    " (cluster)":
+        " (cluster)",
+    "Redis refuse les identifiants de %s : %s":
+        "Redis refuses the credentials of %s: %s",
+    "Commande interrompue. La connexion est rouverte à la commande suivante.":
+        "Command interrupted. The connection is reopened at the next command.",
+    "Redis Cluster renvoie vers %s:%s, hôte que l'inventaire ne donne pas. Fermez l'onglet et reconnectez-vous : l'outil proposera de l'autoriser.":
+        "Redis Cluster redirects to %s:%s, a host the inventory does not give. Close the tab and connect again: the tool will offer to allow it.",
+    "%d clé(s)":
+        "%d key(s)",
+    "%d+ clé(s)":
+        "%d+ key(s)",
+    "… parcours limité à %d clés":
+        "… scan limited to %d keys",
+    "Verrou : connexion vers %r non autorisée":
+        "Lock: connection to %r not allowed",
+    "Certificat d'entreprise illisible (%s) : %s":
+        "Unreadable company certificate (%s): %s",
+    "Le proxy %s demande une authentification (407) : l'outil ne la gère pas (mot de passe jamais demandé). Essayez un autre proxy de l'entreprise.":
+        "The proxy %s asks for authentication (407): the tool does not handle it (a password is never asked). Try another company proxy.",
+    "Le proxy %s refuse d'aller vers %s : %s":
+        "The proxy %s refuses to go to %s: %s",
+    "dans « %s »":
+        "in “%s”",
+    " · agrégations dans l'onglet JSON":
+        " · aggregations in the JSON tab",
+    "%s\nDéposez un autre fichier dans la fiche de la base (« Certificat de la base… ») : il remplacera %s.":
+        "%s\nUpload another file in the database details (“Database certificate…”): it will replace %s.",
+    "Certificats d'autorité illisibles : %s":
+        "Unreadable authority certificates: %s",
+    "Le serveur a coupé la connexion : ce port attend peut-être TLS (connexion manuelle : cochez TLS).":
+        "The server closed the connection: this port may expect TLS (manual connection: tick TLS).",
+    "COMMIT effectué : les modifications sont enregistrées.":
+        "COMMIT done: changes are saved.",
+    "Rien de cette exécution n'est appliqué (retour au point d'avant l'exécution). ":
+        "Nothing from this run is applied (back to the point before the run). ",
+    "Instruction exécutée":
+        "Statement run",
+    " · Oracle a validé la transaction tout seul (COMMIT implicite du DDL)":
+        " · Oracle committed the transaction by itself (implicit COMMIT of the DDL)",
+    "Schéma « %s » refusé par Oracle : %s":
+        "Schema “%s” refused by Oracle: %s",
+    "pymssql %s est trop ancien pour les options de cette base (chiffrement demandé par Vault).\nMettez-le à jour : ~/mac/explorer/venv/bin/pip install -U pymssql":
+        "pymssql %s is too old for the options of this database (encryption requested by Vault).\nUpdate it: ~/mac/explorer/venv/bin/pip install -U pymssql",
+    "Base courante : %s":
+        "Current database: %s",
+    "Guillemet non fermé : %s":
+        "Unclosed quote: %s",
+    "Connexion Redis perdue (%s) : elle est rouverte à la commande suivante.":
+        "Redis connection lost (%s): it is reopened at the next command.",
+    "%d clé(s) · %d maître(s) · base courante":
+        "%d key(s) · %d master(s) · current database",
+    " · base courante":
+        " · current database",
+    "Hôte introuvable : %s (%s)":
+        "Host not found: %s (%s)",
+    "Les modifications précédentes restent en attente de « Valider (COMMIT) ».":
+        "The previous changes are still waiting for “Commit (COMMIT)”.",
+    "Aucune modification en attente.":
+        "No pending changes.",
+    "%d ligne(s) concernée(s)":
+        "%d row(s) affected",
+    "vue matérialisée":
+        "materialized view",
+    "partitionnée":
+        "partitioned",
+    "synonyme → %s.%s":
+        "synonym → %s.%s",
+    ", 1 créé":
+        ", 1 created",
+    "Erreur %d":
+        "Error %d",
+    "Après un guillemet fermant, il faut un espace : %s":
+        "After a closing quote, a space is needed: %s",
+    "Instruction %d/%d : %s":
+        "Statement %d/%d: %s",
+    "%d ligne(s)%s":
+        "%d row(s)%s",
+    "%d entrée(s)":
+        "%d entry(ies)",
+    " (limite atteinte)":
+        " (limit reached)",
+    "\n\n(%d commande(s) exécutée(s) avant celle-ci)":
+        "\n\n(%d command(s) run before this one)",
+    "SQL (PostgreSQL, Oracle, SQL Server)\n  ⌘Entrée / Ctrl+Entrée exécute la sélection, sinon le bloc sous le curseur (lignes séparées par une\n  ligne vide) ; avec Maj, exécute tout l'éditeur (instructions séparées par « ; », « GO »).\n  Lecture seule : seules les requêtes SELECT / WITH / SHOW / EXPLAIN / VALUES passent, la\n  session est en lecture seule quand la base le permet, et chaque requête finit par un ROLLBACK.\n\nMongoDB (façon mongosh)\n  show dbs · show collections · use crm\n  db.getCollection(\"clients\").find({ville: \"Lyon\", ca: {$gt: 1000}}, {nom: 1}).sort({nom: 1}).limit(20)\n  db.clients.aggregate([{$match: {actif: true}}, {$group: {_id: \"$ville\", n: {$sum: 1}}}])\n  db.clients.countDocuments({}) · db.clients.distinct(\"ville\") · db.runCommand({ping: 1})\n  Valeurs : ObjectId(\"…\"), ISODate(\"2026-01-01\"), /regex/i, clés sans guillemets.\n\nElasticsearch (façon Kibana Dev Tools)\n  GET index/_search\n  {\"query\": {\"match\": {\"message\": \"erreur\"}}, \"size\": 20}\n\n  GET _cat/indices · GET _cluster/health · POST _sql {\"query\": \"SELECT …\"}\n  Lecture seule : GET, et POST vers _search, _count, _msearch, _sql, _mget…\n\nRedis (façon redis-cli)\n  Une commande par ligne : ⌘Entrée / Ctrl+Entrée exécute la ligne sous le curseur (ou la sélection),\n  avec Maj tout l'éditeur. Arguments entre \"…\" (\\n, \\\", \\xHH) ou '…' ; # en début de ligne : commentaire.\n  GET clé · HGETALL clé · LRANGE clé 0 99 · ZRANGE clé 0 9 WITHSCORES · XRANGE flux - + COUNT 10\n  SCAN 0 MATCH session:* COUNT 1000 · TYPE clé · TTL clé · INFO keyspace · SELECT 2\n  KEYS, SMEMBERS et HGETALL sont lus par SCAN / SSCAN / HSCAN : le serveur n'est pas bloqué ; les\n  listes sont limitées au nombre de lignes des Paramètres.\n  Lecture seule : commandes de lecture seulement (GET, SCAN, INFO, CONFIG GET…). En écriture, chaque\n  commande est immédiate ; MULTI … EXEC dans la même exécution. FLUSHDB, CONFIG SET… demandent une\n  confirmation. SUBSCRIBE, MONITOR, AUTH, WATCH sont refusés (la connexion ne s'y prête pas).\n  Arbre : clés regroupées par préfixe (séparateur « : »), 5000 clés parcourues par niveau.\n\nRaccourcis : F5 analyse Vault · ⌘F / Ctrl+F recherche dans l'inventaire · Alt+W ferme l'onglet.":
+        "SQL (PostgreSQL, Oracle, SQL Server)\n  ⌘Enter / Ctrl+Enter runs the selection, otherwise the block under the cursor (lines separated by an\n  empty line); with Shift, runs the whole editor (statements separated by “;”, “GO”).\n  Read-only: only SELECT / WITH / SHOW / EXPLAIN / VALUES queries go through, the\n  session is read-only when the database allows it, and every query ends with a ROLLBACK.\n\nMongoDB (mongosh style)\n  show dbs · show collections · use crm\n  db.getCollection(\"clients\").find({ville: \"Lyon\", ca: {$gt: 1000}}, {nom: 1}).sort({nom: 1}).limit(20)\n  db.clients.aggregate([{$match: {actif: true}}, {$group: {_id: \"$ville\", n: {$sum: 1}}}])\n  db.clients.countDocuments({}) · db.clients.distinct(\"ville\") · db.runCommand({ping: 1})\n  Values: ObjectId(\"…\"), ISODate(\"2026-01-01\"), /regex/i, keys without quotes.\n\nElasticsearch (Kibana Dev Tools style)\n  GET index/_search\n  {\"query\": {\"match\": {\"message\": \"error\"}}, \"size\": 20}\n\n  GET _cat/indices · GET _cluster/health · POST _sql {\"query\": \"SELECT …\"}\n  Read-only: GET, and POST to _search, _count, _msearch, _sql, _mget…\n\nRedis (redis-cli style)\n  One command per line: ⌘Enter / Ctrl+Enter runs the line under the cursor (or the selection),\n  with Shift the whole editor. Arguments in \"…\" (\\n, \\\", \\xHH) or '…'; # at the start of a line: comment.\n  GET key · HGETALL key · LRANGE key 0 99 · ZRANGE key 0 9 WITHSCORES · XRANGE stream - + COUNT 10\n  SCAN 0 MATCH session:* COUNT 1000 · TYPE key · TTL key · INFO keyspace · SELECT 2\n  KEYS, SMEMBERS and HGETALL are read with SCAN / SSCAN / HSCAN: the server is not blocked; the\n  lists are limited to the number of rows set in the Settings.\n  Read-only: read commands only (GET, SCAN, INFO, CONFIG GET…). With writes allowed, each\n  command takes effect immediately; MULTI … EXEC in the same run. FLUSHDB, CONFIG SET… ask for a\n  confirmation. SUBSCRIBE, MONITOR, AUTH, WATCH are refused (the connection is not suited to them).\n  Tree: keys grouped by prefix (“:” separator), 5000 keys scanned per level.\n\nShortcuts: F5 scans Vault · ⌘F / Ctrl+F searches the inventory · Alt+W closes the tab.",
+    "%d base(s), %d compte(s) dans %d namespace(s)":
+        "%d database(s), %d account(s) in %d namespace(s)",
+    "non lisible":
+        "not readable",
+    "généré à la connexion":
+        "generated at connection",
+    "identifiants du rôle statique (mot de passe lisible dans Vault)":
+        "static role credentials (password readable in Vault)",
+    "page du rôle dynamique (« Generate credentials » crée un compte temporaire)":
+        "dynamic role page (“Generate credentials” creates a temporary account)",
+    "Ouvre dans le navigateur la page de Vault : %s.":
+        "Opens the Vault page in the browser: %s.",
+    "trousseau du Mac":
+        "Mac keychain",
+    "%s (manuelle)":
+        "%s (manual)",
+    "Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect.":
+        "Token refused by Vault (403): invalid or expired token, or wrong starting namespace.",
+    "Aucun certificat déposé pour cette base.":
+        "No certificate uploaded for this database.",
+    "Objet inconnu.":
+        "Unknown object.",
+    "Autoriser l'écriture sur %s (%s) avec le compte %s ?\n\nLes requêtes pourront modifier ou supprimer des données réelles.%s\n\nL'autorisation ne vaut que pour cet onglet. Elle est inscrite au journal d'audit (%s, à côté du script) avec votre identité (Vault, ou le compte de la base sans Vault), le namespace et le compte de la base, comme le type de chaque requête.":
+        "Allow writes on %s (%s) with the account %s?\n\nQueries will be able to change or delete real data.%s\n\nThe permission only applies to this tab. It is recorded in the audit log (%s, next to the script) with your identity (Vault, or the database account without Vault), the namespace and the database account, as is the type of each query.",
+    " · jeton valide encore %s":
+        " · token valid for %s more",
+    " · namespace de départ %s":
+        " · starting namespace %s",
+    " · + %d autre(s) Vault":
+        " · + %d other Vault(s)",
+    "Analyse : %d/%d namespaces · %d base(s) trouvée(s)…":
+        "Scan: %d/%d namespaces · %d database(s) found…",
+    "%d certificat(s)":
+        "%d certificate(s)",
+    "aucun certificat déposé":
+        "no certificate uploaded",
+    "certificat d'entreprise":
+        "company certificate",
+    "Certificat d'autorité (public) fourni par le service DBaaS pour cette base.\nRangé dans %s à côté du script, rechargé à chaque connexion ; le site ne le sert jamais.":
+        "Authority certificate (public) provided by the DBaaS service for this database.\nStored in %s next to the script, reloaded at each connection; the site never serves it.",
+    "Chemin Vault":
+        "Vault path",
+    "Base":
+        "Database",
+    "%s · namespace %s · %s":
+        "%s · namespace %s · %s",
+    "Moteur inconnu.":
+        "Unknown engine.",
+    "fichier joint à cette connexion (%s)":
+        "file attached to this connection (%s)",
+    "Pas de connexion à Vault.":
+        "No connection to Vault.",
+    "Connecté à %s (%s)":
+        "Connected to %s (%s)",
+    "Hôte refusé.":
+        "Host refused.",
+    "Indiquez l'adresse de Vault.":
+        "Give the Vault address.",
+    "Indiquez le namespace à analyser (obligatoire) : l'outil ne liste jamais les namespaces de Vault.":
+        "Give the namespace to scan (required): the tool never lists the Vault namespaces.",
+    "Indiquez un jeton.":
+        "Give a token.",
+    "L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur le réseau. Continuer ?":
+        "The address uses http: the token and the passwords read will travel in clear text on the network. Continue?",
+    "Pas de connexion à Vault : rechargez la page.":
+        "No connection to Vault: reload the page.",
+    "Indiquez l'adresse du Vault.":
+        "Give the address of the Vault.",
+    "Indiquez le namespace à ajouter (chemin complet).":
+        "Give the namespace to add (full path).",
+    "Base introuvable dans l'inventaire : relancez l'analyse (F5).":
+        "Database not found in the inventory: scan again (F5).",
+    "Une connexion manuelle ne range pas de certificat : joignez-le dans sa fenêtre.":
+        "A manual connection does not store a certificate: attach it in its window.",
+    "%d certificat(s) rangé(s) dans %s%s ; rechargé(s) à chaque connexion à cette base.":
+        "%d certificate(s) stored in %s%s; reloaded at each connection to this database.",
+    "%s retiré : gardé en %s.bak.":
+        "%s removed: kept as %s.bak.",
+    "Cet onglet est fermé.":
+        "This tab is closed.",
+    "Demande expirée : relancez la connexion.":
+        "Request expired: connect again.",
+    "Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose dans sa fiche.":
+        "Shared by all databases, in addition to the Mac keychain. It is not changed here: put the PEM file in %s, then connect again. A certificate specific to one database is uploaded in its details.",
+    "%s\n\nPilotes :\n%s\n\nInventaire des bases rangées dans Vault, connexion et requêtes.\nJeton et mots de passe en mémoire seulement ; lecture seule par défaut.\nServeur local : 127.0.0.1:%d.":
+        "%s\n\nDrivers:\n%s\n\nInventory of the databases stored in Vault, connection and queries.\nToken and passwords in memory only; read-only by default.\nLocal server: 127.0.0.1:%d.",
+    "Sur le serveur partagé, l'outil ne s'arrête pas depuis la page : « Déconnexion » ferme votre session seulement.":
+        "On the shared server, the tool is not stopped from the page: “Sign out” closes your session only.",
+    "Écriture autorisée sur %s avec le compte %s : les requêtes modifient réellement la base (journal d'audit : %s).":
+        "Writes allowed on %s with the account %s: queries really change the database (audit log: %s).",
+    " · base : %s":
+        " · database: %s",
+    " · schéma : %s":
+        " · schema: %s",
+    "Analyse : 0/%d namespace(s)…":
+        "Scan: 0/%d namespace(s)…",
+    "configuration de la connexion":
+        "connection configuration",
+    "secret KV":
+        "KV secret",
+    "illisible (%s)":
+        "unreadable (%s)",
+    "%d certificat(s), déposé le %s":
+        "%d certificate(s), uploaded on %s",
+    "sslmode %s":
+        "sslmode %s",
+    "certificat non vérifié par libpq dans ce mode":
+        "certificate not checked by libpq in this mode",
+    "autorités : ":
+        "authorities: ",
+    "nom vérifié : %s":
+        "name checked: %s",
+    "Vault":
+        "Vault",
+    "Hôte(s)":
+        "Host(s)",
+    "Options":
+        "Options",
+    "Fichier vide : %s":
+        "Empty file: %s",
+    "Fichier trop gros (2 Mo au plus) : %s":
+        "File too big (2 MB at most): %s",
+    "Adresse attendue : https://hote:9200 (sans compte dans l'adresse).":
+        "Address expected: https://host:9200 (no account in the address).",
+    "%s : moteur non pris en charge par l'outil.":
+        "%s: engine not supported by the tool.",
+    "Le mot de passe de %s n'est pas lisible : choisissez un autre compte.":
+        "The password of %s cannot be read: choose another account.",
+    "Adresse publique attendue : http(s)://serveur[:port][/chemin] (schéma compris) : %s":
+        "Public address expected: http(s)://server[:port][/path] (scheme included): %s",
+    "Jeton refusé par ce Vault (403) : jeton invalide ou expiré, ou namespace incorrect.":
+        "Token refused by this Vault (403): invalid or expired token, or wrong namespace.",
+    "Namespace déjà dans l'inventaire.":
+        "Namespace already in the inventory.",
+    "Fermez d'abord les onglets ouverts sur les bases de ce Vault.":
+        "First close the tabs open on the databases of this Vault.",
+    "La connexion manuelle sans Vault est désactivée sur ce serveur (« connexionManuelleSansVault » dans config.json) : connectez-vous d'abord à Vault.":
+        "Manual connection without Vault is turned off on this server (“connexionManuelleSansVault” in config.json): sign in to Vault first.",
+    "Indiquez l'utilisateur.":
+        "Give the user.",
+    "Une requête est déjà en cours dans cet onglet.":
+        "A query is already running in this tab.",
+    "non chargé":
+        "not loaded",
+    "Langue inconnue : %s (en ou fr)":
+        "Unknown language: %s (en or fr)",
+    " Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s. Une exécution en erreur est annulée en entier, la transaction continue.":
+        " Manual transaction: nothing is saved before “Commit (COMMIT)”%s. A run that fails is cancelled as a whole, the transaction goes on.",
+    "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution en erreur est annulée en entier et la transaction continue : pas besoin de décocher.":
+        "\nSQL: manual transaction, nothing is saved before “Commit (COMMIT)”. A run that fails is cancelled as a whole and the transaction goes on: no need to untick.",
+    "\nMongoDB, Elasticsearch et Redis n'ont pas de transaction : chaque modification est immédiate.":
+        "\nMongoDB, Elasticsearch and Redis have no transactions: each change takes effect immediately.",
+    "illisible : %s":
+        "unreadable: %s",
+    "TCPS (TLS)":
+        "TCPS (TLS)",
+    "TCP sans TLS (protocole demandé par Vault)":
+        "TCP without TLS (protocol requested by Vault)",
+    "Index":
+        "Index",
+    "(généré à la connexion)":
+        "(generated at connection)",
+    "moteur database de Vault":
+        "Vault database engine",
+    "Fichier illisible : %s":
+        "Unreadable file: %s",
+    "Port invalide : %s":
+        "Invalid port: %s",
+    "Hôtes attendus : hote1:27017,hote2:27017 (rien d'autre).":
+        "Hosts expected: host1:27017,host2:27017 (nothing else).",
+    "Hôte invalide : un nom de serveur ou une adresse IP, sans espace ni port.":
+        "Invalid host: a server name or an IP address, without spaces or port.",
+    "%s est en http : le mot de passe circulera en clair. Continuer ?":
+        "%s uses http: the password will travel in clear text. Continue?",
+    "Vault va créer un compte temporaire sur %s (rôle %s%s).\n%s\n\nContinuer ?":
+        "Vault will create a temporary account on %s (role %s%s).\n%s\n\nContinue?",
+    "Le serveur renvoie vers d'autres hôtes que %s (cluster, Oracle RAC…) :\n%s\n\nLes autoriser pour cette session ?":
+        "The server redirects to hosts other than %s (cluster, Oracle RAC…):\n%s\n\nAllow them for this session?",
+    "Connexion impossible à %s avec %s :\n\n%s%s%s":
+        "Cannot connect to %s with %s:\n\n%s%s%s",
+    "Adresse publique invalide (port) : %s":
+        "Invalid public address (port): %s",
+    "Trop de sessions ouvertes sur ce serveur : réessayez dans quelques minutes.":
+        "Too many sessions open on this server: try again in a few minutes.",
+    "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s":
+        "Company certificate not found, or not a regular file: %s",
+    "Indiquez le jeton de ce Vault.":
+        "Give the token of this Vault.",
+    " (l'ancien est gardé en .bak)":
+        " (the old one is kept as .bak)",
+    " — modifications en attente":
+        " — pending changes",
+    "%s (Vault) → %s":
+        "%s (Vault) → %s",
+    "TLS, certificat vérifié":
+        "TLS, certificate checked",
+    "sans TLS (Vault ne le demande pas)":
+        "without TLS (Vault does not ask for it)",
+    "Service":
+        "Service",
+    "Nom de replica set invalide.":
+        "Invalid replica set name.",
+    "le fichier joint":
+        "the attached file",
+    "Vault refuse de donner les identifiants de %s :\n%s":
+        "Vault refuses to give the credentials of %s:\n%s",
+    "Accès refusé (adresse non autorisée).":
+        "Access denied (address not allowed).",
+    "Session expirée ou fermée : la page va se recharger.":
+        "Session expired or closed: the page will reload.",
+    "Accès refusé.":
+        "Access denied.",
+    "Requête refusée.":
+        "Request refused.",
+    "connexion manuelle":
+        "manual connection",
+    " · pymssql ne vérifie pas le certificat du serveur":
+        " · pymssql does not check the server certificate",
+    "Indiquez le nom de service ou le SID Oracle (lettres, chiffres, . _ $ # -).":
+        "Give the Oracle service name or SID (letters, digits, . _ $ # -).",
+    "Il sera révoqué à la fermeture de l'onglet.":
+        "It will be revoked when the tab is closed.",
+    "Il expirera à la fin de sa durée de vie.":
+        "It will expire at the end of its lifetime.",
+    "celui saisi":
+        "the one typed",
+    "ceux de l'inventaire":
+        "those of the inventory",
+    "JavaScript est nécessaire pour utiliser DBaaS Explorer.":
+        "JavaScript is required to use DBaaS Explorer.",
+    "Compte introuvable : relancez l'analyse (F5).":
+        "Account not found: scan again (F5).",
+    "Expression régulière invalide : %s":
+        "Invalid regular expression: %s",
+    "chiffrement exigé (encrypt)":
+        "encryption required (encrypt)",
+    "chiffrement par défaut de pymssql":
+        "pymssql default encryption",
+    "Base Redis : un numéro (0, 1, 2…).":
+        "Redis database: a number (0, 1, 2…).",
+    "saisi à la main":
+        "typed by hand",
+    "Nom d'instance invalide.":
+        "Invalid instance name.",
+    "Chargement…":
+        "Loading…",
+    "Le port %d est déjà pris%s : relancez avec --port N.\n":
+        "Port %d is already taken%s: start again with --port N.\n",
+    "Attention : %s introuvable à côté du script, la page sera sans mise en forme.\n":
+        "Warning: %s not found next to the script, the page will have no styling.\n",
+    "%s %s, serveur partagé (une session par navigateur, fermée après %d min sans nouvelles) :":
+        "%s %s, shared server (one session per browser, closed after %d min without news):",
+    "Écoute locale pour le proxy : %s (Ctrl+C ou arrêt du service pour arrêter)":
+        "Local listening for the proxy: %s (Ctrl+C or stop the service to stop)",
+    "%s %s, local : %s\n(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)":
+        "%s %s, local: %s\n(“Quit” in the ☰ menu of the page, or Ctrl+C here, to stop.)",
+    "Adresse de session non enregistrée : %s\n":
+        "Session address not saved: %s\n",
+    "Navigateur non ouvert (%s) : ouvrez l'adresse ci-dessus.\n":
+        "Browser not opened (%s): open the address above.\n",
+    "Dossier %s non créé : %s\n":
+        "Folder %s not created: %s\n",
+    "%s tourne déjà : %s (navigateur rouvert dessus)":
+        "%s is already running: %s (browser reopened on it)",
+    "Impossible d'écouter sur 127.0.0.1:%d (%s) : relancez avec --port N.\n":
+        "Cannot listen on 127.0.0.1:%d (%s): start again with --port N.\n",
+    "Argument inconnu : %s (voir --help)":
+        "Unknown argument: %s (see --help)",
+    " (une instance tourne déjà ?)":
+        " (is an instance already running?)",
+    " par un autre programme":
+        " by another program",
+    "Expiration invalide (minutes, de 1 à 10080) : %s":
+        "Invalid expiration (minutes, from 1 to 10080): %s",
+    "Autres":
+        "Others",
+    "{0} jours":
+        "{0} days",
+    "Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil.":
+        "The DBaaS Explorer server no longer answers (stopped?). Restart the tool.",
+    "Votre session est fermée (inactivité, ou redémarrage de l'outil) : ses connexions ont été fermées.\nLa page va se recharger.":
+        "Your session is closed (inactivity, or the tool was restarted): its connections have been closed.\nThe page will reload.",
+    "Accès refusé par le serveur de l'outil.":
+        "Access denied by the tool's server.",
+    "Réponse illisible du serveur de l'outil ({0}).":
+        "Unreadable response from the tool's server ({0}).",
+    "Copié dans le presse-papiers.":
+        "Copied to the clipboard.",
+    "Copie impossible.":
+        "Copy failed.",
+    "Fichier illisible : {0}":
+        "Unreadable file: {0}",
+    "Copier":
+        "Copy",
+    "Oui":
+        "Yes",
+    "Non":
+        "No",
+    "Tout sélectionner":
+        "Select all",
+    "{0} ligne(s) exportée(s) dans resultat.csv (dossier des téléchargements)":
+        "{0} row(s) exported to resultat.csv (downloads folder)",
+    "Copier avec les en-têtes":
+        "Copy with headers",
+    "Voir la valeur…":
+        "View the value…",
+    "Exporter en CSV…":
+        "Export to CSV…",
+    "{0} caractères":
+        "{0} characters",
+    "Fermer":
+        "Close",
+    "Messages":
+        "Messages",
+    "Résultat":
+        "Result",
+    "Résultat {0}":
+        "Result {0}",
+    " — limite atteinte, d'autres lignes existent":
+        " — limit reached, more rows exist",
+    "{0} ligne(s){1} · {2} s{3}":
+        "{0} row(s){1} · {2} s{3}",
+    "ERREUR : {0}":
+        "ERROR: {0}",
+    "Erreur":
+        "Error",
+    "SELECT …   ({0}Entrée exécute la sélection ou le bloc sous le curseur)":
+        "SELECT …   ({0}Enter runs the selection or the block under the cursor)",
+    "db.getCollection(\"nom\").find({})   ({0}Entrée)":
+        "db.getCollection(\"name\").find({})   ({0}Enter)",
+    "GET index/_search\n{ \"query\": { \"match_all\": {} } }   ({0}Entrée)":
+        "GET index/_search\n{ \"query\": { \"match_all\": {} } }   ({0}Enter)",
+    "GET clé · HGETALL clé · SCAN 0 MATCH motif* COUNT 100   ({0}Entrée exécute la ligne sous le curseur)":
+        "GET key · HGETALL key · SCAN 0 MATCH pattern* COUNT 100   ({0}Enter runs the line under the cursor)",
+    "Exécuter":
+        "Run",
+    "Sélection, ou ligne sous le curseur (":
+        "Selection, or the line under the cursor (",
+    "Sélection, ou bloc sous le curseur (":
+        "Selection, or the block under the cursor (",
+    "{0}Entrée)":
+        "{0}Enter)",
+    "Tout exécuter":
+        "Run all",
+    "Tout le contenu de l'éditeur ({0}Maj+Entrée)":
+        "The whole content of the editor ({0}Shift+Enter)",
+    "Arrêter":
+        "Stop",
+    "Interrompre la requête en cours":
+        "Interrupt the running query",
+    "Historique":
+        "History",
+    "LECTURE SEULE":
+        "READ-ONLY",
+    "Lecture seule par défaut. Cocher demande une confirmation et ne vaut que pour cet onglet.":
+        "Read-only by default. Ticking asks for a confirmation and only applies to this tab.",
+    "Autoriser l'écriture":
+        "Allow writes",
+    "Valider (COMMIT)":
+        "Commit (COMMIT)",
+    "Annuler (ROLLBACK)":
+        "Roll back (ROLLBACK)",
+    "Nom":
+        "Name",
+    "Détail":
+        "Detail",
+    "Recharger les objets":
+        "Reload the objects",
+    "Objets":
+        "Objects",
+    "Fermer l'onglet (Alt+W)":
+        "Close the tab (Alt+W)",
+    "ÉCRITURE AUTORISÉE":
+        "WRITES ALLOWED",
+    "expiré":
+        "expired",
+    "encore {0}":
+        "{0} left",
+    " · compte temporaire, {0}":
+        " · temporary account, {0}",
+    "(vide)":
+        "(empty)",
+    "Afficher les premières lignes":
+        "Show the first rows",
+    "Compter":
+        "Count",
+    "Afficher la valeur":
+        "Show the value",
+    "Taille":
+        "Size",
+    "Lister ces clés (KEYS, par SCAN)":
+        "List these keys (KEYS, with SCAN)",
+    "Choisir cette base et lister des clés":
+        "Choose this database and list keys",
+    "Nombre de clés (DBSIZE)":
+        "Number of keys (DBSIZE)",
+    "Ouvrir cette base dans un nouvel onglet":
+        "Open this database in a new tab",
+    "Insérer le nom dans l'éditeur":
+        "Insert the name in the editor",
+    "Copier le nom":
+        "Copy the name",
+    "Copier le nom complet ({0})":
+        "Copy the full name ({0})",
+    "Exécution…":
+        "Running…",
+    "Interruption demandée…":
+        "Interruption requested…",
+    "revenir en lecture seule":
+        "going back to read-only",
+    "Une transaction est en cours sur {0}.\nQue faire avant de {1} ?":
+        "A transaction is in progress on {0}.\nWhat to do before {1}?",
+    "Ne rien faire":
+        "Do nothing",
+    "COMMIT effectué":
+        "COMMIT done",
+    "Modifications enregistrées (COMMIT).":
+        "Changes saved (COMMIT).",
+    "ROLLBACK effectué":
+        "ROLLBACK done",
+    "Modifications annulées (ROLLBACK).":
+        "Changes cancelled (ROLLBACK).",
+    "Fiche":
+        "Overview",
+    "fermer l'onglet":
+        "closing the tab",
+    "fermé":
+        "closed",
+    " avec {0}":
+        " with {0}",
+    "Connexion à {0}{1}…":
+        "Connecting to {0}{1}…",
+    "Le mot de passe de {0} n'est pas lisible : choisissez un autre compte.":
+        "The password of {0} cannot be read: choose another account.",
+    "Pas de page Vault pour cette base.":
+        "No Vault page for this database.",
+    "Ouvert dans le navigateur : {0}":
+        "Opened in the browser: {0}",
+    "DBaaS Explorer - autre compte":
+        "DBaaS Explorer - other account",
+    "utilisateur de la base":
+        "database user",
+    "tapé ici, gardé en mémoire le temps de la connexion seulement":
+        "typed here, kept in memory only for the time of the connection",
+    "facultatif : schéma courant après la connexion (sinon celui du compte)":
+        "optional: current schema after connection (otherwise the account's one)",
+    "Utilisateur":
+        "User",
+    "Mot de passe":
+        "Password",
+    "Schéma":
+        "Schema",
+    "Se connecter à {0} ({1}, {2}) avec un compte qui n'est pas dans Vault. Rien n'est enregistré : le mot de passe reste en mémoire le temps de la connexion, puis il est oublié.":
+        "Connect to {0} ({1}, {2}) with an account that is not in Vault. Nothing is saved: the password stays in memory for the time of the connection, then it is forgotten.",
+    "Nom de schéma Oracle invalide : {0}\nLettres, chiffres, _ $ # (ou un nom exact entre guillemets).":
+        "Invalid Oracle schema name: {0}\nLetters, digits, _ $ # (or an exact name in double quotes).",
+    "Annuler":
+        "Cancel",
+    "Se connecter":
+        "Connect",
+    " (sans Vault)":
+        " (without Vault)",
+    "DBaaS Explorer - connexion manuelle{0}":
+        "DBaaS Explorer - manual connection{0}",
+    "nom du serveur ou adresse IP":
+        "server name or IP address",
+    "facultatif : instance nommée (sans port, trouvée par SQL Browser)":
+        "optional: named instance (without port, found by SQL Browser)",
+    "nom du service Oracle (ou SID)":
+        "Oracle service name (or SID)",
+    "TCP (sans TLS)":
+        "TCP (without TLS)",
+    "facultatif : nom du replica set":
+        "optional: replica set name",
+    "Retirer":
+        "Remove",
+    "joint : {0}":
+        "attached: {0}",
+    "facultatif : autorité de cette base, en plus de cert/global.pem (rien n'est rangé)":
+        "optional: authority of this database, in addition to cert/global.pem (nothing is stored)",
+    "Fichier trop gros (2 Mo au plus) : {0}":
+        "File too big (2 MB at most): {0}",
+    "Moteur":
+        "Engine",
+    "Adresse":
+        "Address",
+    "Hôte":
+        "Host",
+    "Hôtes":
+        "Hosts",
+    "Port":
+        "Port",
+    "Instance":
+        "Instance",
+    "Service / SID":
+        "Service / SID",
+    "Protocole":
+        "Protocol",
+    "Base d'authentification":
+        "Authentication database",
+    "Replica set":
+        "Replica set",
+    "Certificat":
+        "Certificate",
+    "Connexion sans Vault : adresse, compte et mot de passe tapés à la main. Rien n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe). Le journal d'audit inscrit la connexion et les requêtes avec le compte de la base et l'adresse de votre poste, faute d'identité Vault.":
+        "Connection without Vault: address, account and password typed by hand. Nothing is saved (neither the address, nor the account, nor the password). The audit log records the connection and the queries with the database account and the address of your workstation, since there is no Vault identity.",
+    "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les requêtes, comme pour les autres bases.":
+        "Database that is not in the Vault inventory. Short-lived connection: nothing is saved (neither the address, nor the account, nor the password); the audit log records the connection and the queries, as for the other databases.",
+    "1521 (TCP) ou 2484 (TCPS)":
+        "1521 (TCP) or 2484 (TCPS)",
+    "facultatif":
+        "optional",
+    "0 (numéro de la base)":
+        "0 (database number)",
+    "facultatif : default (Redis protégé par un mot de passe seul)":
+        "optional: default (Redis protected by a password only)",
+    "Exiger le chiffrement (pymssql ne vérifie pas le certificat)":
+        "Require encryption (pymssql does not check the certificate)",
+    "TLS (certificat vérifié ; le certificat joint ne sert qu'avec TLS)":
+        "TLS (certificate checked; the attached certificate is only used with TLS)",
+    "La connexion précédente n'a pas abouti : corrigez puis relancez.":
+        "The previous connection did not succeed: fix and try again.",
+    "la base":
+        "the database",
+    "Rechercher : nom, hôte, compte, namespace… ({0}F)":
+        "Search: name, host, account, namespace… ({0}F)",
+    "Tous les moteurs":
+        "All engines",
+    "Vault {0}":
+        "Vault {0}",
+    "autre Vault":
+        "other Vault",
+    "{0}\nJeton en mémoire seulement":
+        "{0}\nToken in memory only",
+    "(racine)":
+        "(root)",
+    "\nVault {0}":
+        "\nVault {0}",
+    "Namespace {0}{1}":
+        "Namespace {0}{1}",
+    "analyse…":
+        "scanning…",
+    "accès refusé":
+        "access denied",
+    "{0} base(s)":
+        "{0} database(s)",
+    "aucune base":
+        "no database",
+    "Se connecter avec":
+        "Connect with",
+    "(aucun compte visible)":
+        "(no visible account)",
+    "Se connecter avec un autre compte…":
+        "Connect with another account…",
+    "Copier la chaîne de connexion (sans mot de passe)":
+        "Copy the connection string (without password)",
+    "Copier le chemin Vault":
+        "Copy the Vault path",
+    "Ouvrir dans Vault":
+        "Open in Vault",
+    "Copier l'utilisateur":
+        "Copy the user",
+    "Copier le nom du namespace":
+        "Copy the namespace name",
+    "Copier l'adresse":
+        "Copy the address",
+    "Retirer ce Vault de l'inventaire":
+        "Remove this Vault from the inventory",
+    "Analyse de Vault terminée":
+        "Vault scan finished",
+    "DBaaS Explorer - ajouter un namespace":
+        "DBaaS Explorer - add a namespace",
+    "Vault de la connexion : {0}":
+        "Vault of the connection: {0}",
+    "{0} (jeton déjà saisi)":
+        "{0} (token already given)",
+    "Autre adresse…":
+        "Other address…",
+    "obligatoire : chemin complet, ex. equipe-a/projet":
+        "required: full path, e.g. team-a/project",
+    "jeton de cet autre Vault (en mémoire seulement)":
+        "token of this other Vault (in memory only)",
+    "Namespace":
+        "Namespace",
+    "Jeton":
+        "Token",
+    "Un autre Vault garde son propre jeton, en mémoire seulement ; ses namespaces apparaissent sous son nom dans l'inventaire et ses comptes sont lus dans ce Vault-là.":
+        "Another Vault keeps its own token, in memory only; its namespaces appear under its name in the inventory and its accounts are read in that Vault.",
+    "Ajouter":
+        "Add",
+    "Connexion…":
+        "Connecting…",
+    " · Vault {0}":
+        " · Vault {0}",
+    "Inventaire de Vault":
+        "Vault inventory",
+    "{0} base(s), {1} compte(s) visible(s), {2} namespace(s) analysé(s).":
+        "{0} database(s), {1} visible account(s), {2} namespace(s) scanned.",
+    "Remarques de l'analyse":
+        "Scan notes",
+    "Sélectionnez une base dans l'arbre pour voir sa chaîne de connexion et ses comptes. Double-cliquez sur un compte pour vous connecter. Les mots de passe sont lus dans Vault au moment de la connexion et restent en mémoire.":
+        "Select a database in the tree to see its connection string and its accounts. Double-click an account to connect. Passwords are read in Vault at connection time and stay in memory.",
+    "Chaîne de connexion":
+        "Connection string",
+    "Copier sans mot de passe":
+        "Copy without password",
+    "Certificat de la base : {0} — {1}":
+        "Database certificate: {0} — {1}",
+    "Certificat de la base…":
+        "Database certificate…",
+    "Ne plus utiliser {0} (gardé en .bak)":
+        "Stop using {0} (kept as .bak)",
+    "Comptes visibles ({0})":
+        "Visible accounts ({0})",
+    "Compte":
+        "Account",
+    "Type":
+        "Type",
+    "Détails":
+        "Details",
+    "Autre compte…":
+        "Other account…",
+    "Se connecter avec un utilisateur et un mot de passe tapés à la main (rien n'est enregistré)":
+        "Connect with a user and a password typed by hand (nothing is saved)",
+    "Rôle statique : mot de passe lu dans Vault (static-creds). Rôle dynamique : Vault crée un compte temporaire à chaque connexion, révoqué à la fermeture de l'onglet. Compte racine : utilisé par Vault lui-même, son mot de passe n'est pas lisible.":
+        "Static role: password read in Vault (static-creds). Dynamic role: Vault creates a temporary account at each connection, revoked when the tab is closed. Root account: used by Vault itself, its password cannot be read.",
+    "Certificat d'autorité de {0}":
+        "Authority certificate of {0}",
+    "Certificat d'autorité (public) fourni par le service DBaaS : PEM, CRT, CER, DER ou base64 (IBM Cloud Databases : « ca_certificate_base64 »). Il est rangé dans {0}, à côté du script, et rechargé à chaque connexion à cette base. Seuls les certificats publics sont gardés ; le site ne le sert jamais.":
+        "Authority certificate (public) provided by the DBaaS service: PEM, CRT, CER, DER or base64 (IBM Cloud Databases: “ca_certificate_base64”). It is stored in {0}, next to the script, and reloaded at each connection to this database. Only public certificates are kept; the site never serves it.",
+    "Certificat actuel : {0}. Il sera gardé en .bak.":
+        "Current certificate: {0}. It will be kept as .bak.",
+    "ou glissez le fichier ici":
+        "or drop the file here",
+    "Déposer":
+        "Upload",
+    "Ne plus utiliser {0} pour {1} ?\nLe fichier est gardé en .bak, il n'est pas effacé.":
+        "Stop using {0} for {1}?\nThe file is kept as .bak, it is not deleted.",
+    "DBaaS Explorer - paramètres":
+        "DBaaS Explorer - settings",
+    "Lire les secrets KV pour y trouver des bases (sinon : moteurs « database » seulement)":
+        "Read the KV secrets to find databases in them (otherwise: “database” engines only)",
+    "facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)":
+        "optional: regular expression on the path, e.g. (db|base|sql|mongo|elastic)",
+    "Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)":
+        "Check the database certificate (PostgreSQL “require” becomes “verify-full”)",
+    "Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet":
+        "Revoke temporary accounts (dynamic roles) when the tab is closed",
+    "Masquer les index système d'Elasticsearch (« .kibana », « .security »…)":
+        "Hide the Elasticsearch system indices (“.kibana”, “.security”…)",
+    "Point-virgule ( ; )":
+        "Semicolon ( ; )",
+    "Virgule ( , )":
+        "Comma ( , )",
+    "Tabulation":
+        "Tab",
+    "Au plus":
+        "At most",
+    "secrets par namespace":
+        "secrets per namespace",
+    "Ne lire que":
+        "Only read",
+    "Résultats affichés":
+        "Results shown",
+    "lignes / documents":
+        "rows / documents",
+    "Certificat des bases":
+        "Database certificate",
+    "Séparateur CSV":
+        "CSV separator",
+    "présent":
+        "present",
+    "absent":
+        "missing",
+    "Serveur partagé : ces réglages valent pour votre session seulement. Les valeurs de départ viennent de config.json, sur le serveur.":
+        "Shared server: these settings apply to your session only. The starting values come from config.json, on the server.",
+    "Analyse de Vault":
+        "Vault scan",
+    "Bases de données":
+        "Databases",
+    "Pilotes":
+        "Drivers",
+    "Pilote":
+        "Driver",
+    "Version":
+        "Version",
+    "État":
+        "Status",
+    "Installez les pilotes manquants avec cette commande (sans droits administrateur), puis relancez l'outil.":
+        "Install the missing drivers with this command (no administrator rights needed), then restart the tool.",
+    "Relancer l'analyse de Vault avec ces réglages ?":
+        "Scan Vault again with these settings?",
+    "Enregistrer":
+        "Save",
+    "DBaaS Explorer - syntaxe des requêtes":
+        "DBaaS Explorer - query syntax",
+    "Dernière connexion : {0}":
+        "Last connection: {0}",
+    "obligatoire : chemin complet, par exemple equipe-a/projet":
+        "required: full path, for example team-a/project",
+    "Afficher":
+        "Show",
+    "Masquer":
+        "Hide",
+    "Oublier":
+        "Forget",
+    "Retirer cette adresse de la liste":
+        "Remove this address from the list",
+    "Retirer {0} de la liste des adresses retenues ?":
+        "Remove {0} from the list of remembered addresses?",
+    "facultatif : chemin du certificat de l'autorité d'entreprise (.pem), ex. ~/certificats/entreprise.pem":
+        "optional: path of the company authority certificate (.pem), e.g. ~/certificates/company.pem",
+    "Automatique (réglages du système)":
+        "Automatic (system settings)",
+    "Aucun":
+        "None",
+    "Adresse ci-dessous":
+        "Address below",
+    "Proxy":
+        "Proxy",
+    "Adresse du proxy":
+        "Proxy address",
+    "aucun":
+        "none",
+    "Proxy détecté : {0}":
+        "Proxy detected: {0}",
+    "Avancé ▸":
+        "Advanced ▸",
+    "Avancé ▾":
+        "Advanced ▾",
+    "Quitter":
+        "Quit",
+    "Adresse de Vault":
+        "Vault address",
+    "Bases de données rangées dans HashiCorp Vault - version {0}":
+        "Databases stored in HashiCorp Vault - version {0}",
+    "Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec « vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui ont fonctionné au moins une fois sont retenues dans la liste.":
+        "The token is copied from the Vault interface (account menu › “Copy token”) or with “vault print token”. It stays in memory and is never saved. Addresses that worked at least once are remembered in the list.",
+    "Pas de jeton Vault, ou base absente de Vault ?":
+        "No Vault token, or database not in Vault?",
+    "Connexion manuelle…":
+        "Manual connection…",
+    "Adresse, compte et mot de passe tapés à la main, sans passer par Vault ; rien n'est enregistré":
+        "Address, account and password typed by hand, without going through Vault; nothing is saved",
+    "Connexion à Vault…":
+        "Signing in to Vault…",
+    "DBaaS Explorer - connexion à Vault":
+        "DBaaS Explorer - sign in to Vault",
+    "Saisissez un nouveau jeton.":
+        "Enter a new token.",
+    "Les onglets déjà ouverts restent ouverts.":
+        "Tabs already open stay open.",
+    "Sans Vault : connexions manuelles seulement (rien n'est enregistré)":
+        "Without Vault: manual connections only (nothing is saved)",
+    "Changer de jeton…":
+        "Change token…",
+    "Ajouter un namespace…":
+        "Add a namespace…",
+    "Se connecter à Vault…":
+        "Sign in to Vault…",
+    "Syntaxe des requêtes":
+        "Query syntax",
+    "Pilotes et paramètres…":
+        "Drivers and settings…",
+    "À propos de DBaaS Explorer":
+        "About DBaaS Explorer",
+    "Quitter (arrêter l'outil)":
+        "Quit (stop the tool)",
+    "Connexions manuelles, sans Vault":
+        "Manual connections, without Vault",
+    "Adresse, compte et mot de passe tapés à la main : rien n'est enregistré.":
+        "Address, account and password typed by hand: nothing is saved.",
+    "Le journal d'audit inscrit chaque connexion et chaque requête avec le compte de la base et l'adresse de votre poste, faute d'identité Vault. Connectez-vous à Vault pour voir l'inventaire des bases : les onglets ouverts restent ouverts.":
+        "The audit log records each connection and each query with the database account and the address of your workstation, since there is no Vault identity. Sign in to Vault to see the inventory of the databases: open tabs stay open.",
+    "Menu":
+        "Menu",
+    "Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré":
+        "Database that is not in the inventory: address and account typed by hand, nothing is saved",
+    "Analyser":
+        "Scan",
+    "Relire Vault (F5)":
+        "Re-read Vault (F5)",
+    "Paramètres":
+        "Settings",
+    "Déconnexion":
+        "Sign out",
+    "Pas de connexion à Vault":
+        "No connection to Vault",
+    "L'inventaire des bases apparaît après la connexion à Vault. Les onglets ouverts restent ouverts.":
+        "The inventory of the databases appears after signing in to Vault. Open tabs stay open.",
+    "Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)":
+        "Another namespace of this Vault, or of another Vault (full path to type)",
+    "Arrêter DBaaS Explorer ?\nLes connexions ouvertes sont fermées et les comptes temporaires révoqués.":
+        "Stop DBaaS Explorer?\nOpen connections are closed and temporary accounts revoked.",
+    "DBaaS Explorer est arrêté":
+        "DBaaS Explorer is stopped",
+    "Les connexions sont fermées et les comptes temporaires révoqués. Vous pouvez fermer cet onglet ; relancez l'outil pour l'utiliser à nouveau.":
+        "Connections are closed and temporary accounts revoked. You can close this tab; restart the tool to use it again.",
+}
+
+# Textes de la page (servis par traductions.js)
+TRADUCTIONS_JS_EN = {k: TRADUCTIONS_EN[k] for k in (
+    "\nVault {0}",
+    " (sans Vault)",
+    " avec {0}",
+    " · Vault {0}",
+    " · compte temporaire, {0}",
+    " — limite atteinte, d'autres lignes existent",
+    "(aucun compte visible)",
+    "(racine)",
+    "(vide)",
+    "0 (numéro de la base)",
+    "1521 (TCP) ou 2484 (TCPS)",
+    "Accès refusé par le serveur de l'outil.",
+    "Adresse",
+    "Adresse ci-dessous",
+    "Adresse de Vault",
+    "Adresse du proxy",
+    "Adresse, compte et mot de passe tapés à la main : rien n'est enregistré.",
+    "Adresse, compte et mot de passe tapés à la main, sans passer par Vault ; rien n'est enregistré",
+    "Afficher",
+    "Afficher la valeur",
+    "Afficher les premières lignes",
+    "Ajouter",
+    "Ajouter un namespace…",
+    "Analyse de Vault",
+    "Analyse de Vault terminée",
+    "Analyser",
+    "Annuler",
+    "Annuler (ROLLBACK)",
+    "Arrêter",
+    "Arrêter DBaaS Explorer ?\nLes connexions ouvertes sont fermées et les comptes temporaires révoqués.",
+    "Au plus",
+    "Aucun",
+    "Automatique (réglages du système)",
+    "Autoriser l'écriture",
+    "Autre adresse…",
+    "Autre compte…",
+    "Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)",
+    "Autres",
+    "Avancé ▸",
+    "Avancé ▾",
+    "Base",
+    "Base d'authentification",
+    "Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré",
+    "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les requêtes, comme pour les autres bases.",
+    "Bases de données",
+    "Bases de données rangées dans HashiCorp Vault - version {0}",
+    "COMMIT effectué",
+    "Certificat",
+    "Certificat actuel : {0}. Il sera gardé en .bak.",
+    "Certificat d'autorité (public) fourni par le service DBaaS : PEM, CRT, CER, DER ou base64 (IBM Cloud Databases : « ca_certificate_base64 »). Il est rangé dans {0}, à côté du script, et rechargé à chaque connexion à cette base. Seuls les certificats publics sont gardés ; le site ne le sert jamais.",
+    "Certificat d'autorité de {0}",
+    "Certificat de la base : {0} — {1}",
+    "Certificat de la base…",
+    "Certificat des bases",
+    "Changer de jeton…",
+    "Chargement…",
+    "Chaîne de connexion",
+    "Choisir cette base et lister des clés",
+    "Compte",
+    "Compter",
+    "Comptes visibles ({0})",
+    "Connexion manuelle…",
+    "Connexion sans Vault : adresse, compte et mot de passe tapés à la main. Rien n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe). Le journal d'audit inscrit la connexion et les requêtes avec le compte de la base et l'adresse de votre poste, faute d'identité Vault.",
+    "Connexion à Vault…",
+    "Connexion à {0}{1}…",
+    "Connexions manuelles, sans Vault",
+    "Connexion…",
+    "Copie impossible.",
+    "Copier",
+    "Copier avec les en-têtes",
+    "Copier l'adresse",
+    "Copier l'utilisateur",
+    "Copier la chaîne de connexion (sans mot de passe)",
+    "Copier le chemin Vault",
+    "Copier le nom",
+    "Copier le nom complet ({0})",
+    "Copier le nom du namespace",
+    "Copier sans mot de passe",
+    "Copié dans le presse-papiers.",
+    "DBaaS Explorer - ajouter un namespace",
+    "DBaaS Explorer - autre compte",
+    "DBaaS Explorer - connexion manuelle{0}",
+    "DBaaS Explorer - connexion à Vault",
+    "DBaaS Explorer - paramètres",
+    "DBaaS Explorer - syntaxe des requêtes",
+    "DBaaS Explorer est arrêté",
+    "Dernière connexion : {0}",
+    "Déconnexion",
+    "Déposer",
+    "Détail",
+    "Détails",
+    "ERREUR : {0}",
+    "Enregistrer",
+    "Erreur",
+    "Exiger le chiffrement (pymssql ne vérifie pas le certificat)",
+    "Exporter en CSV…",
+    "Exécuter",
+    "Exécution…",
+    "Fermer",
+    "Fermer l'onglet (Alt+W)",
+    "Fiche",
+    "Fichier illisible : {0}",
+    "Fichier trop gros (2 Mo au plus) : {0}",
+    "GET clé · HGETALL clé · SCAN 0 MATCH motif* COUNT 100   ({0}Entrée exécute la ligne sous le curseur)",
+    "GET index/_search\n{ \"query\": { \"match_all\": {} } }   ({0}Entrée)",
+    "Historique",
+    "Hôte",
+    "Hôtes",
+    "Indiquez l'utilisateur.",
+    "Installez les pilotes manquants avec cette commande (sans droits administrateur), puis relancez l'outil.",
+    "Instance",
+    "Insérer le nom dans l'éditeur",
+    "Interrompre la requête en cours",
+    "Interruption demandée…",
+    "Inventaire de Vault",
+    "Jeton",
+    "L'inventaire des bases apparaît après la connexion à Vault. Les onglets ouverts restent ouverts.",
+    "LECTURE SEULE",
+    "La connexion précédente n'a pas abouti : corrigez puis relancez.",
+    "Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec « vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui ont fonctionné au moins une fois sont retenues dans la liste.",
+    "Le journal d'audit inscrit chaque connexion et chaque requête avec le compte de la base et l'adresse de votre poste, faute d'identité Vault. Connectez-vous à Vault pour voir l'inventaire des bases : les onglets ouverts restent ouverts.",
+    "Le mot de passe de {0} n'est pas lisible : choisissez un autre compte.",
+    "Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil.",
+    "Lecture seule par défaut. Cocher demande une confirmation et ne vaut que pour cet onglet.",
+    "Les connexions sont fermées et les comptes temporaires révoqués. Vous pouvez fermer cet onglet ; relancez l'outil pour l'utiliser à nouveau.",
+    "Les onglets déjà ouverts restent ouverts.",
+    "Lire les secrets KV pour y trouver des bases (sinon : moteurs « database » seulement)",
+    "Lister ces clés (KEYS, par SCAN)",
+    "Masquer",
+    "Masquer les index système d'Elasticsearch (« .kibana », « .security »…)",
+    "Menu",
+    "Messages",
+    "Modifications annulées (ROLLBACK).",
+    "Modifications enregistrées (COMMIT).",
+    "Mot de passe",
+    "Moteur",
+    "Namespace",
+    "Namespace {0}{1}",
+    "Ne lire que",
+    "Ne plus utiliser {0} (gardé en .bak)",
+    "Ne plus utiliser {0} pour {1} ?\nLe fichier est gardé en .bak, il n'est pas effacé.",
+    "Ne rien faire",
+    "Nom",
+    "Nom de schéma Oracle invalide : {0}\nLettres, chiffres, _ $ # (ou un nom exact entre guillemets).",
+    "Nombre de clés (DBSIZE)",
+    "Non",
+    "Objets",
+    "Oublier",
+    "Oui",
+    "Ouvert dans le navigateur : {0}",
+    "Ouvrir cette base dans un nouvel onglet",
+    "Ouvrir dans Vault",
+    "Paramètres",
+    "Pas de connexion à Vault",
+    "Pas de jeton Vault, ou base absente de Vault ?",
+    "Pas de page Vault pour cette base.",
+    "Pilote",
+    "Pilotes",
+    "Pilotes et paramètres…",
+    "Point-virgule ( ; )",
+    "Port",
+    "Protocole",
+    "Proxy",
+    "Proxy détecté : {0}",
+    "Quitter",
+    "Quitter (arrêter l'outil)",
+    "ROLLBACK effectué",
+    "Recharger les objets",
+    "Rechercher : nom, hôte, compte, namespace… ({0}F)",
+    "Relancer l'analyse de Vault avec ces réglages ?",
+    "Relire Vault (F5)",
+    "Remarques de l'analyse",
+    "Replica set",
+    "Retirer",
+    "Retirer ce Vault de l'inventaire",
+    "Retirer cette adresse de la liste",
+    "Retirer {0} de la liste des adresses retenues ?",
+    "Réponse illisible du serveur de l'outil ({0}).",
+    "Résultat",
+    "Résultat {0}",
+    "Résultats affichés",
+    "Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet",
+    "Rôle statique : mot de passe lu dans Vault (static-creds). Rôle dynamique : Vault crée un compte temporaire à chaque connexion, révoqué à la fermeture de l'onglet. Compte racine : utilisé par Vault lui-même, son mot de passe n'est pas lisible.",
+    "SELECT …   ({0}Entrée exécute la sélection ou le bloc sous le curseur)",
+    "Saisissez un nouveau jeton.",
+    "Sans Vault : connexions manuelles seulement (rien n'est enregistré)",
+    "Schéma",
+    "Se connecter",
+    "Se connecter avec",
+    "Se connecter avec un autre compte…",
+    "Se connecter avec un utilisateur et un mot de passe tapés à la main (rien n'est enregistré)",
+    "Se connecter à Vault…",
+    "Se connecter à {0} ({1}, {2}) avec un compte qui n'est pas dans Vault. Rien n'est enregistré : le mot de passe reste en mémoire le temps de la connexion, puis il est oublié.",
+    "Serveur partagé : ces réglages valent pour votre session seulement. Les valeurs de départ viennent de config.json, sur le serveur.",
+    "Service",
+    "Service / SID",
+    "Syntaxe des requêtes",
+    "Sélection, ou bloc sous le curseur (",
+    "Sélection, ou ligne sous le curseur (",
+    "Sélectionnez une base dans l'arbre pour voir sa chaîne de connexion et ses comptes. Double-cliquez sur un compte pour vous connecter. Les mots de passe sont lus dans Vault au moment de la connexion et restent en mémoire.",
+    "Séparateur CSV",
+    "TCP (sans TLS)",
+    "TCPS (TLS)",
+    "TLS (certificat vérifié ; le certificat joint ne sert qu'avec TLS)",
+    "Tabulation",
+    "Taille",
+    "Tous les moteurs",
+    "Tout exécuter",
+    "Tout le contenu de l'éditeur ({0}Maj+Entrée)",
+    "Tout sélectionner",
+    "Type",
+    "Un autre Vault garde son propre jeton, en mémoire seulement ; ses namespaces apparaissent sous son nom dans l'inventaire et ses comptes sont lus dans ce Vault-là.",
+    "Une transaction est en cours sur {0}.\nQue faire avant de {1} ?",
+    "Utilisateur",
+    "Valider (COMMIT)",
+    "Vault",
+    "Vault de la connexion : {0}",
+    "Vault {0}",
+    "Version",
+    "Virgule ( , )",
+    "Voir la valeur…",
+    "Votre session est fermée (inactivité, ou redémarrage de l'outil) : ses connexions ont été fermées.\nLa page va se recharger.",
+    "Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)",
+    "absent",
+    "accès refusé",
+    "analyse…",
+    "aucun",
+    "aucune base",
+    "autre Vault",
+    "base courante",
+    "db.getCollection(\"nom\").find({})   ({0}Entrée)",
+    "encore {0}",
+    "expiré",
+    "facultatif",
+    "facultatif : autorité de cette base, en plus de cert/global.pem (rien n'est rangé)",
+    "facultatif : chemin du certificat de l'autorité d'entreprise (.pem), ex. ~/certificats/entreprise.pem",
+    "facultatif : default (Redis protégé par un mot de passe seul)",
+    "facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)",
+    "facultatif : instance nommée (sans port, trouvée par SQL Browser)",
+    "facultatif : nom du replica set",
+    "facultatif : schéma courant après la connexion (sinon celui du compte)",
+    "fermer l'onglet",
+    "fermé",
+    "jeton de cet autre Vault (en mémoire seulement)",
+    "joint : {0}",
+    "la base",
+    "lignes / documents",
+    "nom du serveur ou adresse IP",
+    "nom du service Oracle (ou SID)",
+    "obligatoire : chemin complet, ex. equipe-a/projet",
+    "obligatoire : chemin complet, par exemple equipe-a/projet",
+    "ou glissez le fichier ici",
+    "présent",
+    "revenir en lecture seule",
+    "sans limite",
+    "schéma courant",
+    "secrets par namespace",
+    "tapé ici, gardé en mémoire le temps de la connexion seulement",
+    "utilisateur de la base",
+    "{0}\nJeton en mémoire seulement",
+    "{0} (jeton déjà saisi)",
+    "{0} base(s)",
+    "{0} base(s), {1} compte(s) visible(s), {2} namespace(s) analysé(s).",
+    "{0} caractères",
+    "{0} jours",
+    "{0} ligne(s) exportée(s) dans resultat.csv (dossier des téléchargements)",
+    "{0} ligne(s){1} · {2} s{3}",
+    "{0}Entrée)",
+    "À propos de DBaaS Explorer",
+    "ÉCRITURE AUTORISÉE",
+    "État",
+)}
 
 
 # ======================================================================
@@ -213,21 +1911,21 @@ def _audit(evenement, args):
         nom = args[0] or ""
         for m in _MODULES_INTERDITS:
             if nom == m or nom.startswith(m + "."):
-                raise RuntimeError("Verrou : import de %s interdit" % nom)
+                raise RuntimeError(_t("Verrou : import de %s interdit") % nom)
     elif evenement in _EVENEMENTS_INTERDITS:
-        raise RuntimeError("Verrou : %s interdit" % evenement)
+        raise RuntimeError(_t("Verrou : %s interdit") % evenement)
     elif evenement == "socket.getaddrinfo":
         hote, port = _cle_hote(args[0]), _port(args[1])
         if (hote, port) in _RESEAU["hotes"] or (hote, port) in _RESEAU["ips"]:
             return
         _noter_refus(hote, port)
-        raise RuntimeError("Verrou : résolution de %s:%s non autorisée" % (hote, port))
+        raise RuntimeError(_t("Verrou : résolution de %s:%s non autorisée") % (hote, port))
     elif evenement == "socket.connect":
         adresse = args[1]
         if isinstance(adresse, tuple) and len(adresse) >= 2:
             if (_cle_hote(adresse[0]), _port(adresse[1])) in _RESEAU["ips"]:
                 return
-        raise RuntimeError("Verrou : connexion vers %r non autorisée" % (adresse,))
+        raise RuntimeError(_t("Verrou : connexion vers %r non autorisée") % (adresse,))
 
 
 def installer_verrou():
@@ -258,7 +1956,7 @@ def refus_recents():
 
 MOTEURS = ("postgres", "mongo", "elastic", "oracle", "mssql", "redis")
 NOMS_MOTEURS = {"postgres": "PostgreSQL", "mongo": "MongoDB", "elastic": "Elasticsearch",
-                "oracle": "Oracle", "mssql": "SQL Server", "redis": "Redis", "inconnu": "Inconnu"}
+                "oracle": "Oracle", "mssql": "SQL Server", "redis": "Redis", "inconnu": _n("Inconnu")}
 SIGLES = {"postgres": "PG", "mongo": "MG", "elastic": "ES", "oracle": "OR", "mssql": "MS", "redis": "RD",
           "inconnu": "?"}
 PORTS_DEFAUT = {"postgres": 5432, "mongo": 27017, "elastic": 9200, "oracle": 1521, "mssql": 1433, "redis": 6379}
@@ -299,9 +1997,9 @@ def charger_pilotes():
                                  "pymongo.synchronous.mongo_client")),))
     essai("oracle", (("oracledb", ("oracledb.thin_impl", "oracledb.base_impl", "oracledb.exceptions")),))
     essai("mssql", (("pymssql", ("pymssql._mssql", "pymssql.exceptions")),))
-    PILOTES["elastic"] = {"module": True, "nom": "http.client (intégré)", "version": sys.version.split()[0],
+    PILOTES["elastic"] = {"module": True, "nom": _n("http.client (intégré)"), "version": sys.version.split()[0],
                           "erreur": ""}
-    PILOTES["redis"] = {"module": True, "nom": "client RESP (intégré)", "version": sys.version.split()[0],
+    PILOTES["redis"] = {"module": True, "nom": _n("client RESP (intégré)"), "version": sys.version.split()[0],
                         "erreur": ""}
 
 
@@ -311,9 +2009,9 @@ def pilote(moteur):
 
 def message_pilote_absent(moteur):
     info = PILOTES.get(moteur) or {}
-    return ("Pilote %s absent pour %s.\nInstallez-le dans le venv (sans droits administrateur) :\n"
-            "  ~/mac/explorer/venv/bin/pip install %s\npuis relancez l'outil.\n\nDétail : %s"
-            % (info.get("nom", "?"), NOMS_MOTEURS.get(moteur, moteur), PAQUETS_PIP.get(moteur, "?"),
+    return (_t("Pilote %s absent pour %s.\nInstallez-le dans le venv (sans droits administrateur) :\n"
+            "  ~/mac/explorer/venv/bin/pip install %s\npuis relancez l'outil.\n\nDétail : %s")
+            % (_t(info.get("nom", "?")), _t(NOMS_MOTEURS.get(moteur, moteur)), PAQUETS_PIP.get(moteur, "?"),
                info.get("erreur", "")))
 
 
@@ -514,7 +2212,7 @@ class Config:
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.chemin)
         except Exception as e:
-            sys.stderr.write("Réglages non enregistrés : %s\n" % e)
+            sys.stderr.write(_t("Réglages non enregistrés : %s\n") % e)
 
 
 # ======================================================================
@@ -581,12 +2279,12 @@ class Network:
                 pass
         if ca:
             if not fichier_ordinaire(ca):
-                raise HttpError(0, "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s\n"
-                                   "Corrigez-le dans la fenêtre de connexion › Avancé." % chemin_court(ca))
+                raise HttpError(0, _t("Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s\n"
+                                   "Corrigez-le dans la fenêtre de connexion › Avancé.") % chemin_court(ca))
             try:
                 ctx.load_verify_locations(cafile=os.path.expanduser(ca))
             except Exception as e:
-                raise HttpError(0, "Certificat d'entreprise illisible (%s) : %s" % (chemin_court(ca), e))
+                raise HttpError(0, _t("Certificat d'entreprise illisible (%s) : %s") % (chemin_court(ca), e))
         self._ctx, self._ctx_cle = ctx, ca
         return ctx
 
@@ -630,7 +2328,7 @@ class Network:
         """proxy_force : « hote:port » imposé pour cette requête."""
         u = urllib.parse.urlsplit(url)
         if u.scheme not in ("https", "http") or not u.hostname:
-            raise HttpError(0, "Adresse invalide : %s" % url)
+            raise HttpError(0, _t("Adresse invalide : %s") % url)
         hote = u.hostname
         port = u.port or (443 if u.scheme == "https" else 80)
         chemin = (u.path or "/") + ("?" + u.query if u.query else "")
@@ -655,26 +2353,26 @@ class Network:
                 else:
                     conn = http.client.HTTPConnection(hote, port, timeout=delai)
         except socket.gaierror as e:
-            raise HttpError(0, "Serveur introuvable : %s (%s)" % (proxy[0] if proxy else hote, e))
+            raise HttpError(0, _t("Serveur introuvable : %s (%s)") % (proxy[0] if proxy else hote, e))
         try:
             conn.request(methode, chemin, body=corps, headers=entetes or {})
             rep = conn.getresponse()
             donnees = rep.read()
             return rep.status, {k.lower(): v for k, v in rep.getheaders()}, donnees
         except ssl.SSLCertVerificationError as e:
-            raise HttpError(0, "Certificat du serveur refusé : %s\n"
-                               "Indiquez le certificat de l'entreprise dans « Avancé »." % e.verify_message)
+            raise HttpError(0, _t("Certificat du serveur refusé : %s\n"
+                               "Indiquez le certificat de l'entreprise dans « Avancé ».") % e.verify_message)
         except ssl.SSLError as e:
-            raise HttpError(0, "Erreur TLS : %s" % e)
+            raise HttpError(0, _t("Erreur TLS : %s") % e)
         except socket.timeout:
-            raise HttpError(0, "Délai dépassé en attendant %s" % hote)
+            raise HttpError(0, _t("Délai dépassé en attendant %s") % hote)
         except (OSError, http.client.HTTPException) as e:
             if proxy and "407" in str(e):
-                raise HttpError(0, "Le proxy %s demande une authentification (407) : l'outil ne la gère pas "
-                                   "(mot de passe jamais demandé). Essayez un autre proxy de l'entreprise." % proxy[0])
+                raise HttpError(0, _t("Le proxy %s demande une authentification (407) : l'outil ne la gère pas "
+                                   "(mot de passe jamais demandé). Essayez un autre proxy de l'entreprise.") % proxy[0])
             if proxy and "Tunnel connection failed" in str(e):
-                raise HttpError(0, "Le proxy %s refuse d'aller vers %s : %s" % (proxy[0], hote, e))
-            raise HttpError(0, "Connexion impossible à %s : %s" % (hote, e))
+                raise HttpError(0, _t("Le proxy %s refuse d'aller vers %s : %s") % (proxy[0], hote, e))
+            raise HttpError(0, _t("Connexion impossible à %s : %s") % (hote, e))
         finally:
             conn.close()
 
@@ -727,17 +2425,17 @@ def nom_ns(ns):
 
 def message_vault(status, chemin, erreurs):
     textes = {
-        400: "Requête refusée par Vault (400)",
-        403: "Accès refusé par Vault (403)",
-        404: "Chemin introuvable dans Vault (404)",
-        405: "Opération non permise par Vault (405)",
-        412: "Vault n'est pas encore à jour (412), réessayez",
-        429: "Trop de requêtes : Vault demande de patienter (429)",
-        500: "Erreur interne de Vault (500)",
-        502: "Vault injoignable derrière le relais (502)",
-        503: "Vault est scellé ou indisponible (503)",
+        400: _t("Requête refusée par Vault (400)"),
+        403: _t("Accès refusé par Vault (403)"),
+        404: _t("Chemin introuvable dans Vault (404)"),
+        405: _t("Opération non permise par Vault (405)"),
+        412: _t("Vault n'est pas encore à jour (412), réessayez"),
+        429: _t("Trop de requêtes : Vault demande de patienter (429)"),
+        500: _t("Erreur interne de Vault (500)"),
+        502: _t("Vault injoignable derrière le relais (502)"),
+        503: _t("Vault est scellé ou indisponible (503)"),
     }
-    msg = textes.get(status) or ("Réponse inattendue de Vault (%d)" % status)
+    msg = textes.get(status) or (_t("Réponse inattendue de Vault (%d)") % status)
     if chemin:
         msg += " : %s" % chemin
     if erreurs:
@@ -801,8 +2499,8 @@ class VaultApi(VaultBase):
         if status in (200, 204):
             return rep
         if status in (301, 302, 307, 308):
-            raise HttpError(status, "Vault redirige vers une autre adresse (%d) : indiquez l'adresse du nœud "
-                                    "actif ou du répartiteur." % status)
+            raise HttpError(status, _t("Vault redirige vers une autre adresse (%d) : indiquez l'adresse du nœud "
+                                    "actif ou du répartiteur.") % status)
         erreurs = "; ".join(str(e) for e in (rep.get("errors") or []) if e) if isinstance(rep, dict) else ""
         raise HttpError(status, message_vault(status, chemin, erreurs), erreurs)
 
@@ -878,14 +2576,14 @@ def duree_lisible(secondes):
     except (TypeError, ValueError):
         return ""
     if s <= 0:
-        return "sans limite"
+        return _t("sans limite")
     if s < 120:
         return "%d s" % s
     if s < 7200:
-        return "%d min" % (s // 60)
+        return _t("%d min") % (s // 60)
     if s < 172800:
         return "%d h %02d" % (s // 3600, (s % 3600) // 60)
-    return "%d jours" % (s // 86400)
+    return _t("%d jours") % (s // 86400)
 
 
 # ======================================================================
@@ -893,13 +2591,13 @@ def duree_lisible(secondes):
 # ======================================================================
 
 LIBELLES_ORIGINE = {
-    "saisi": "Compte saisi à la main",
-    "manuelle": "Connexion manuelle",
-    "statique": "Rôle statique",
-    "dynamique": "Rôle dynamique (compte temporaire)",
-    "kv": "Secret KV",
-    "chaine": "Dans la chaîne de connexion",
-    "admin": "Compte racine de Vault",
+    "saisi": _n("Compte saisi à la main"),
+    "manuelle": _n("Connexion manuelle"),
+    "statique": _n("Rôle statique"),
+    "dynamique": _n("Rôle dynamique (compte temporaire)"),
+    "kv": _n("Secret KV"),
+    "chaine": _n("Dans la chaîne de connexion"),
+    "admin": _n("Compte racine de Vault"),
 }
 
 
@@ -1054,7 +2752,7 @@ def devine_moteur(texte):
 def moteur_du_plugin(plugin):
     p = (plugin or "").lower()
     if "mongodbatlas" in p:
-        return "inconnu", "MongoDB Atlas (non pris en charge)"
+        return "inconnu", _t("MongoDB Atlas (non pris en charge)")
     for cle, moteur in (("redis", "redis"), ("valkey", "redis"), ("postgres", "postgres"), ("redshift", "postgres"),
                         ("mongo", "mongo"),
                         ("elastic", "elastic"), ("opensearch", "elastic"), ("oracle", "oracle"),
@@ -1062,7 +2760,7 @@ def moteur_du_plugin(plugin):
         if cle in p:
             return moteur, NOMS_MOTEURS[moteur]
     nom = re.sub(r"-database-plugin.*$", "", p) or "?"
-    return "inconnu", "%s (non pris en charge)" % nom
+    return "inconnu", _t("%s (non pris en charge)") % nom
 
 
 def _hotes(texte, port_defaut):
@@ -1562,7 +3260,7 @@ def appliquer_certificats(base, data, origine):
     if trouves:
         base.ca_pem = "\n".join(p for _c, p in trouves) + "\n"
         champs = sorted(set(c for c, _p in trouves))
-        base.ca_source = "%s, champ%s « %s »" % (origine, "s" if len(champs) > 1 else "", " », « ".join(champs))
+        base.ca_source = _t("%s, champ%s « %s »") % (origine, "s" if len(champs) > 1 else "", _t(" », « ").join(champs))
 
 
 TAILLE_CERTIFICAT_MAX = 2000000
@@ -1581,7 +3279,7 @@ def certificats_depuis_octets(brut, libelle):
         except Exception:
             pems = []
     if not pems:
-        raise ValueError("Aucun certificat dans %s (formats acceptés : PEM, DER, base64)." % libelle)
+        raise ValueError(_t("Aucun certificat dans %s (formats acceptés : PEM, DER, base64).") % libelle)
     return "\n".join(pems) + "\n"
 
 
@@ -1590,12 +3288,12 @@ def lire_certificats_fichier(chemin):
     ValueError si le fichier n'en contient aucun."""
     chemin = os.path.expanduser(chemin)
     if not fichier_ordinaire(chemin):
-        raise ValueError("Fichier de certificat introuvable, ou pas un fichier ordinaire : %s" % chemin_court(chemin))
+        raise ValueError(_t("Fichier de certificat introuvable, ou pas un fichier ordinaire : %s") % chemin_court(chemin))
     try:
         with open(chemin, "rb") as f:
             brut = f.read(TAILLE_CERTIFICAT_MAX)
     except OSError as e:
-        raise ValueError("Fichier de certificat illisible (%s) : %s" % (chemin_court(chemin), e.strerror or e))
+        raise ValueError(_t("Fichier de certificat illisible (%s) : %s") % (chemin_court(chemin), e.strerror or e))
     return certificats_depuis_octets(brut, chemin_court(chemin))
 
 
@@ -1632,8 +3330,8 @@ def certificat_commun(reglages=None):
     try:
         return lire_certificats_fichier(chemin)
     except ValueError as e:
-        raise ErreurOutil("%s\nRemplacez %s/%s (à côté du script) par le certificat d'autorité des bases au format "
-                          "PEM, ou retirez-le." % (e, DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
+        raise ErreurOutil(_t("%s\nRemplacez %s/%s (à côté du script) par le certificat d'autorité des bases au format "
+                          "PEM, ou retirez-le.") % (e, DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
 
 
 def _segment_certificat(texte):
@@ -1652,7 +3350,7 @@ def certificat_de_la_base(base):
     racine = os.path.realpath(dossier_certificats())
     chemin = os.path.join(racine, *morceaux)
     if not os.path.realpath(os.path.dirname(chemin)).startswith(racine + os.sep):
-        raise ErreurOutil("Dossier de certificats refusé (lien symbolique hors de %s/) : %s"
+        raise ErreurOutil(_t("Dossier de certificats refusé (lien symbolique hors de %s/) : %s")
                           % (DOSSIER_CERTIFICATS, "/".join(morceaux[:-1])))
     return chemin, "%s/%s" % (DOSSIER_CERTIFICATS, "/".join(morceaux))
 
@@ -1675,8 +3373,8 @@ def chemin_journal():
 
 
 def _message_journal(chemin, raison):
-    return ("Journal d'audit impossible à écrire : %s\n(%s)\n\nRien n'est lancé : chaque connexion, chaque requête "
-            "(lecture comprise) et chaque déverrouillage de l'écriture doivent y être inscrits."
+    return (_t("Journal d'audit impossible à écrire : %s\n(%s)\n\nRien n'est lancé : chaque connexion, chaque requête "
+            "(lecture comprise) et chaque déverrouillage de l'écriture doivent y être inscrits.")
             % (chemin_court(chemin), raison))
 
 
@@ -1698,7 +3396,7 @@ def journaliser(evenement, champs):
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                raise ErreurOutil(_message_journal(chemin, "ce n'est pas un fichier ordinaire"))
+                raise ErreurOutil(_message_journal(chemin, _t("ce n'est pas un fichier ordinaire")))
             if hasattr(os, "fchmod") and st.st_mode & 0o077:
                 try:
                     os.fchmod(fd, 0o600)
@@ -1724,12 +3422,12 @@ def identite_vault(vault):
     info = getattr(vault, "info_jeton", None) if vault is not None else None
     if not isinstance(info, dict) or not info:
         if vault is None:
-            raise ErreurOutil("Identité Vault inconnue : l'écriture reste verrouillée.")
+            raise ErreurOutil(_t("Identité Vault inconnue : l'écriture reste verrouillée."))
         try:
             info = vault.jeton()
         except Exception as e:
-            raise ErreurOutil("Impossible de lire votre identité Vault (auth/token/lookup-self) :\n%s\n\nL'écriture "
-                              "reste verrouillée : le journal d'audit doit dire qui l'autorise." % message_erreur(e))
+            raise ErreurOutil(_t("Impossible de lire votre identité Vault (auth/token/lookup-self) :\n%s\n\nL'écriture "
+                              "reste verrouillée : le journal d'audit doit dire qui l'autorise.") % message_erreur(e))
         try:
             vault.info_jeton = info
         except Exception:
@@ -1744,8 +3442,8 @@ def identite_vault(vault):
     nom = str(info.get("display_name") or "").strip()
     uid = uid or nom
     if not uid:
-        raise ErreurOutil("Vault ne donne ni identifiant ni nom pour ce jeton : l'écriture reste verrouillée "
-                          "(le journal d'audit doit dire qui l'autorise).")
+        raise ErreurOutil(_t("Vault ne donne ni identifiant ni nom pour ce jeton : l'écriture reste verrouillée "
+                          "(le journal d'audit doit dire qui l'autorise)."))
     morceaux = str(info.get("path") or "").split("/")
     auth = "/".join(morceaux[:2]) if len(morceaux) >= 2 and morceaux[0] == "auth" else ""
     return {"uid": uid[:200], "display_name": nom[:200], "entity_id": str(info.get("entity_id") or "")[:80],
@@ -2066,7 +3764,7 @@ def comptes_du_secret(plat, ns, chemin):
         mdp = mdps.get(prefixe)
         if mdp is None and len(utilisateurs) == 1 and len(mdps) == 1:
             mdp = list(mdps.values())[0]
-        details = "champ « %s »" % cle
+        details = _t("champ « %s »") % cle
         comptes.append(Compte(nom, nom, "kv", ns, chemin, details, cle_mdp=mdp or "", lisible=mdp is not None))
     return comptes
 
@@ -2137,7 +3835,7 @@ def bases_depuis_secret(ns, montage, chemin, data, v2=False):
         champs = [k for k, v in plat.items() if _RE_MDP.match(k.split(".")[-1]) and v is not None
                   and not isinstance(v, (dict, list)) and not ressemble_connexion(v)]
         if len(champs) == 1:                        # Redis protégé par un mot de passe seul : compte « default »
-            comptes = [Compte("default", "default", "kv", ns, chemin, "champ « %s » (compte par défaut de Redis)"
+            comptes = [Compte("default", "default", "kv", ns, chemin, _t("champ « %s » (compte par défaut de Redis)")
                               % champs[0], cle_mdp=champs[0])]
     feuille = chemin.rstrip("/").split("/")[-1]
     bases, vues = [], set()
@@ -2156,11 +3854,11 @@ def bases_depuis_secret(ns, montage, chemin, data, v2=False):
         if a["utilisateur"]:
             if not any(c.utilisateur == a["utilisateur"] for c in b.comptes):
                 b.ajouter_compte(Compte(a["utilisateur"], a["utilisateur"], "chaine", ns, chemin,
-                                        "dans « %s »" % a["cle"], cle_mdp=a["cle"] if a["mdp"] else "",
+                                        _t("dans « %s »") % a["cle"], cle_mdp=a["cle"] if a["mdp"] else "",
                                         lisible=bool(a["mdp"])))
-        b.details = {"Secret": "%s%s" % (montage, chemin), "Champ de connexion": a["cle"],
-                     "Champs du secret": ", ".join(sorted(plat.keys()))}
-        appliquer_certificats(b, data, "secret Vault")
+        b.details = {"Secret": "%s%s" % (montage, chemin), _n("Champ de connexion"): a["cle"],
+                     _n("Champs du secret"): ", ".join(sorted(plat.keys()))}
+        appliquer_certificats(b, data, _t("secret Vault"))
         bases.append(b)
     return bases
 
@@ -2190,15 +3888,15 @@ def base_depuis_config(ns, montage, nom, cfg):
         b.hotes = [(u.hostname or "", u.port or 9200)]
     admin = details.get("username") or ""
     if admin and "{{" not in admin:
-        b.ajouter_compte(Compte(admin, admin, "admin", ns, "", "utilisé par Vault pour gérer les comptes",
+        b.ajouter_compte(Compte(admin, admin, "admin", ns, "", _t("utilisé par Vault pour gérer les comptes"),
                                 lisible=False))
     roles = cfg.get("allowed_roles") or []
     b.details = {"Configuration": "%sconfig/%s" % (montage, nom), "Plugin": cfg.get("plugin_name") or "?",
-                 "Rôles autorisés": ", ".join(roles) if isinstance(roles, list) else str(roles),
-                 "Vérification à l'enregistrement": "oui" if cfg.get("verify_connection", True) else "non"}
-    appliquer_certificats(b, details, "configuration Vault")
+                 _n("Rôles autorisés"): ", ".join(roles) if isinstance(roles, list) else str(roles),
+                 _n("Vérification à l'enregistrement"): _n("oui") if cfg.get("verify_connection", True) else _n("non")}
+    appliquer_certificats(b, details, _t("configuration Vault"))
     if b.moteur == "inconnu":
-        b.notes.append("Moteur non pris en charge par l'outil : fiche seulement.")
+        b.notes.append(_t("Moteur non pris en charge par l'outil : fiche seulement."))
     b._roles_autorises = roles if isinstance(roles, list) else []
     return b
 
@@ -2229,7 +3927,7 @@ def analyser_moteur_database(vault, ns, montage, res):
         if e.status != 403:
             raise
         noms = []
-        res.notes.append("%s : liste des configurations refusée." % montage)
+        res.notes.append(_t("%s : liste des configurations refusée.") % montage)
     for nom in noms:
         try:
             cfg = (vault.lire("%sconfig/%s" % (montage, nom), ns).get("data")) or {}
@@ -2239,7 +3937,7 @@ def analyser_moteur_database(vault, ns, montage, res):
             cfg = None
         b = base_depuis_config(ns, montage, nom, cfg)
         if cfg is None:
-            b.notes.append("Configuration illisible (accès refusé) : chaîne de connexion inconnue.")
+            b.notes.append(_t("Configuration illisible (accès refusé) : chaîne de connexion inconnue."))
         bases[nom] = b
 
     def base_pour(db_name, role):
@@ -2251,7 +3949,7 @@ def analyser_moteur_database(vault, ns, montage, res):
             return candidats[0]
         if db_name:
             b = base_depuis_config(ns, montage, db_name, None)
-            b.notes.append("Configuration « %s » non listée : connue seulement par ses rôles." % db_name)
+            b.notes.append(_t("Configuration « %s » non listée : connue seulement par ses rôles.") % db_name)
             bases[db_name] = b
             return b
         return None
@@ -2262,7 +3960,7 @@ def analyser_moteur_database(vault, ns, montage, res):
         except HttpError as e:
             if e.status != 403:
                 raise
-            res.notes.append("%s : liste des %s refusée." % (montage, liste))
+            res.notes.append(_t("%s : liste des %s refusée.") % (montage, liste))
             continue
         for r in roles:
             try:
@@ -2273,15 +3971,15 @@ def analyser_moteur_database(vault, ns, montage, res):
                 d = {}
             b = base_pour(d.get("db_name", ""), r)
             if b is None:
-                res.notes.append("%s%s/%s : base inconnue." % (montage, liste, r))
+                res.notes.append(_t("%s%s/%s : base inconnue.") % (montage, liste, r))
                 continue
             if genre == "statique":
-                details = ("rotation : %s" % duree_lisible(d.get("rotation_period")) if d.get("rotation_period")
-                           else "rotation planifiée" if d.get("rotation_schedule") else "")
+                details = (_t("rotation : %s") % duree_lisible(d.get("rotation_period")) if d.get("rotation_period")
+                           else _t("rotation planifiée") if d.get("rotation_schedule") else "")
                 b.ajouter_compte(Compte(r, d.get("username", ""), "statique", ns, "%s%s/%s" % (montage, creds, r),
                                         details))
             else:
-                details = "durée : %s" % duree_lisible(d.get("default_ttl")) if d.get("default_ttl") else ""
+                details = _t("durée : %s") % duree_lisible(d.get("default_ttl")) if d.get("default_ttl") else ""
                 b.ajouter_compte(Compte(r, "", "dynamique", ns, "%s%s/%s" % (montage, creds, r), details))
     res.bases.extend(bases.values())
 
@@ -2301,7 +3999,7 @@ def parcourir_kv(vault, ns, montage, v2, res, budget, filtre):
         except HttpError as e:
             if e.status != 403:
                 raise
-            res.notes.append("%s%s : liste refusée." % (montage, p))
+            res.notes.append(_t("%s%s : liste refusée.") % (montage, p))
             continue
         for k in sorted(cles, reverse=True):
             if k.endswith("/"):
@@ -2335,7 +4033,7 @@ def analyser_namespace(vault, ns, reglages):
     except HttpError as e:
         if e.status == 403:
             res.refuse = True
-            res.notes.append("Accès refusé : aucun moteur de secrets visible.")
+            res.notes.append(_t("Accès refusé : aucun moteur de secrets visible."))
             return res
         raise
     for montage in sorted(montages):
@@ -2352,7 +4050,7 @@ def analyser_namespace(vault, ns, reglages):
         except HttpError as e:
             res.notes.append("%s : %s" % (m, e.message.split("\n")[0]))
     if res.tronque:
-        res.notes.append("Lecture des secrets KV arrêtée à %d secrets (réglable dans les paramètres)."
+        res.notes.append(_t("Lecture des secrets KV arrêtée à %d secrets (réglable dans les paramètres).")
                          % res.secrets_lus)
     return res
 
@@ -2447,7 +4145,7 @@ def relire_mdp_kv(vault, compte):
         a = analyser_chaine(valeur, b.moteur if b is not None else "") if isinstance(valeur, str) else None
         valeur = (a["mdp"] or None) if a else None
     if valeur is None or isinstance(valeur, (dict, list)):
-        raise ErreurOutil("Le secret %s%s ne contient plus de mot de passe pour %s (champ « %s »)."
+        raise ErreurOutil(_t("Le secret %s%s ne contient plus de mot de passe pour %s (champ « %s »).")
                           % (montage, compte.chemin, compte.libelle(), compte.cle_mdp))
     return str(valeur)
 
@@ -2456,19 +4154,19 @@ def obtenir_identifiants(vault, compte):
     """(utilisateur, mot de passe, bail, durée) ; lit Vault si besoin. Le bail sert à révoquer
     un compte temporaire (rôle dynamique) à la fermeture de l'onglet."""
     if compte.origine in ("saisi", "manuelle"):
-        raise ErreurOutil("Le mot de passe tapé à la main n'est plus en mémoire : relancez la connexion.")
+        raise ErreurOutil(_t("Le mot de passe tapé à la main n'est plus en mémoire : relancez la connexion."))
     if compte.origine == "admin":
-        raise ErreurOutil("Le mot de passe du compte racine est géré par Vault et n'est pas lisible.\n"
-                          "Utilisez un rôle statique ou dynamique de cette base.")
+        raise ErreurOutil(_t("Le mot de passe du compte racine est géré par Vault et n'est pas lisible.\n"
+                          "Utilisez un rôle statique ou dynamique de cette base."))
     if compte.origine in ("kv", "chaine"):
         if not compte.a_mdp():
-            raise ErreurOutil("Pas de mot de passe dans le secret %s pour %s." % (compte.chemin, compte.libelle()))
+            raise ErreurOutil(_t("Pas de mot de passe dans le secret %s pour %s.") % (compte.chemin, compte.libelle()))
         return compte.utilisateur, relire_mdp_kv(vault, compte), "", 0
     r = vault.lire(compte.chemin, compte.ns)
     d = r.get("data") or {}
     util, mdp = d.get("username") or compte.utilisateur, d.get("password")
     if mdp is None:
-        raise ErreurOutil("Vault n'a pas renvoyé de mot de passe pour %s." % compte.chemin)
+        raise ErreurOutil(_t("Vault n'a pas renvoyé de mot de passe pour %s.") % compte.chemin)
     if compte.origine == "statique":
         compte.utilisateur = util
         return util, mdp, "", int(d.get("ttl") or 0)
@@ -2499,7 +4197,7 @@ class RefusReseau(ErreurOutil):
     """Le serveur a annoncé des hôtes que le verrou n'a pas laissés passer."""
 
     def __init__(self, refus, cause):
-        ErreurOutil.__init__(self, "Hôtes supplémentaires refusés par le verrou : %s\n(%s)"
+        ErreurOutil.__init__(self, _t("Hôtes supplémentaires refusés par le verrou : %s\n(%s)")
                              % (", ".join("%s:%s" % r for r in refus), cause))
         self.refus = refus
 
@@ -2610,16 +4308,16 @@ def verifier_lecture_seule(instructions, dialecte):
         if not mots:
             continue
         if mots[0] not in PREMIERS_LECTURE:
-            raise RefusLectureSeule("Lecture seule : « %s » refusé.\nCochez « Autoriser l'écriture » pour cet "
-                                    "onglet si vous devez vraiment modifier la base." % mots[0].upper())
+            raise RefusLectureSeule(_t("Lecture seule : « %s » refusé.\nCochez « Autoriser l'écriture » pour cet "
+                                    "onglet si vous devez vraiment modifier la base.") % mots[0].upper())
         interdits = sorted(set(mots) & MOTS_ECRITURE)
         if interdits:
-            raise RefusLectureSeule("Lecture seule : « %s » refusé dans la requête.\nCochez « Autoriser "
-                                    "l'écriture » pour cet onglet si vous devez vraiment modifier la base."
+            raise RefusLectureSeule(_t("Lecture seule : « %s » refusé dans la requête.\nCochez « Autoriser "
+                                    "l'écriture » pour cet onglet si vous devez vraiment modifier la base.")
                                     % interdits[0].upper())
         for f in FONCTIONS_INTERDITES.get(dialecte, ()):
             if re.search(r"\b%s" % re.escape(f), code):
-                raise RefusLectureSeule("Lecture seule : « %s » refusé (fonction qui agit sur le serveur)." % f)
+                raise RefusLectureSeule(_t("Lecture seule : « %s » refusé (fonction qui agit sur le serveur).") % f)
 
 
 def bloc_sous_curseur(texte, position):
@@ -2679,7 +4377,7 @@ class Fabrique:
         try:
             d = datetime.datetime.fromisoformat(t)
         except ValueError:
-            raise ErreurOutil("Date illisible : %s" % s)
+            raise ErreurOutil(_t("Date illisible : %s") % s)
         if d.tzinfo is None:
             d = d.replace(tzinfo=datetime.timezone.utc)
         return d
@@ -2703,7 +4401,7 @@ class LecteurRelache:
     def erreur(self, quoi):
         avant = self.t[max(0, self.i - 25):self.i]
         apres = self.t[self.i:self.i + 25]
-        raise ErreurOutil("Syntaxe : %s (position %d)\n  …%s ⟨ici⟩ %s…" % (quoi, self.i + 1, avant, apres))
+        raise ErreurOutil(_t("Syntaxe : %s (position %d)\n  …%s ⟨ici⟩ %s…") % (quoi, self.i + 1, avant, apres))
 
     def espaces(self):
         while self.i < len(self.t):
@@ -2735,13 +4433,13 @@ class LecteurRelache:
 
     def attendre(self, c):
         if not self.essayer(c):
-            self.erreur("« %s » attendu" % c)
+            self.erreur(_t("« %s » attendu") % c)
 
     def ident(self):
         self.espaces()
         m = self._IDENT.match(self.t, self.i)
         if not m:
-            self.erreur("nom attendu")
+            self.erreur(_t("nom attendu"))
         self.i = m.end()
         return m.group(0)
 
@@ -2766,7 +4464,7 @@ class LecteurRelache:
                 return "".join(sortie)
             sortie.append(c)
             self.i += 1
-        self.erreur("chaîne non fermée")
+        self.erreur(_t("chaîne non fermée"))
 
     def regex(self):
         debut = self.i
@@ -2788,7 +4486,7 @@ class LecteurRelache:
                 self.i += m.end()
                 return self.fab.regex(motif, m.group(0))
             self.i += 1
-        self.erreur("expression régulière non fermée")
+        self.erreur(_t("expression régulière non fermée"))
 
     def arguments(self):
         self.attendre("(")
@@ -2819,7 +4517,7 @@ class LecteurRelache:
             return self.fab.regex(a0 or "", args[1] if len(args) > 1 else "")
         if bas == "uuid":
             return str(a0 or "")
-        self.erreur("fonction inconnue : %s()" % nom)
+        self.erreur(_t("fonction inconnue : %s()") % nom)
 
     def valeur(self):
         c = self.voir()
@@ -2834,12 +4532,12 @@ class LecteurRelache:
         if c and (c.isdigit() or c in "-."):
             m = self._NOMBRE.match(self.t, self.i)
             if not m:
-                self.erreur("nombre attendu")
+                self.erreur(_t("nombre attendu"))
             self.i = m.end()
             texte = m.group(0)
             return float(texte) if any(x in texte for x in ".eE") else int(texte)
         if not c:
-            self.erreur("valeur attendue")
+            self.erreur(_t("valeur attendue"))
         mot = self.ident()
         if mot == "new":
             return self.appel_fonction(self.ident())
@@ -2853,7 +4551,7 @@ class LecteurRelache:
             return float("inf")
         if self.voir() == "(":
             return self.appel_fonction(mot)
-        self.erreur("valeur inattendue : %s" % mot)
+        self.erreur(_t("valeur inattendue : %s") % mot)
 
     def objet(self):
         self.attendre("{")
@@ -2896,7 +4594,7 @@ def lire_json_relache(texte, fabrique=None):
     lr = LecteurRelache(texte, fabrique)
     v = lr.valeur()
     if not lr.fini():
-        lr.erreur("texte en trop après la valeur")
+        lr.erreur(_t("texte en trop après la valeur"))
     return v
 
 
@@ -2944,10 +4642,10 @@ def analyser_commande_mongo(texte, fabrique=None):
         return cmd
     lr = LecteurRelache(t, fabrique)
     if lr.ident() != "db":
-        raise ErreurOutil("Une commande commence par « db. » (ou show dbs, show collections, use <base>).\n"
+        raise ErreurOutil(_t("Une commande commence par « db. » (ou show dbs, show collections, use <base>).\n"
                           "Exemples :\n  db.getCollection(\"clients\").find({ville: \"Lyon\"}).limit(20)\n"
                           "  db.clients.aggregate([{$group: {_id: \"$ville\", n: {$sum: 1}}}])\n"
-                          "  db.clients.countDocuments({})")
+                          "  db.clients.countDocuments({})"))
     noms_collection = []
     appels = []
     while not lr.fini():
@@ -2961,50 +4659,50 @@ def analyser_commande_mongo(texte, fabrique=None):
             args = lr.arguments()
             if nom == "getCollection" and not appels and not noms_collection:
                 if not args or not isinstance(args[0], str):
-                    lr.erreur("getCollection(\"nom\") attendu")
+                    lr.erreur(_t("getCollection(\"nom\") attendu"))
                 noms_collection.append(args[0])
             else:
                 appels.append((nom, args))
         else:
             if appels:
-                lr.erreur("« ( » attendu après %s" % nom)
+                lr.erreur(_t("« ( » attendu après %s") % nom)
             noms_collection.append(nom)
     if not appels:
-        raise ErreurOutil("Méthode attendue, par exemple .find({}) ou .countDocuments({}).")
+        raise ErreurOutil(_t("Méthode attendue, par exemple .find({}) ou .countDocuments({})."))
     if not noms_collection:
         cmd.genre = "db"
         cmd.nom, cmd.args = appels[0]
         if cmd.nom not in MONGO_DB:
-            raise ErreurOutil("Méthode de base inconnue : db.%s()" % cmd.nom)
+            raise ErreurOutil(_t("Méthode de base inconnue : db.%s()") % cmd.nom)
         return cmd
     cmd.genre = "collection"
     cmd.collection = ".".join(noms_collection)
     cmd.op, cmd.args = appels[0]
     cmd.modifs = appels[1:]
     if cmd.op not in MONGO_LECTURE and cmd.op not in MONGO_ECRITURE:
-        raise ErreurOutil("Méthode inconnue ou non prise en charge : %s()" % cmd.op)
+        raise ErreurOutil(_t("Méthode inconnue ou non prise en charge : %s()") % cmd.op)
     for nom, _a in cmd.modifs:
         if nom not in MONGO_MODIFS:
-            raise ErreurOutil("Méthode chaînée non prise en charge : .%s()" % nom)
+            raise ErreurOutil(_t("Méthode chaînée non prise en charge : .%s()") % nom)
     return cmd
 
 
 def verifier_mongo_lecture(cmd):
     if cmd.genre == "collection":
         if cmd.op in MONGO_ECRITURE:
-            raise RefusLectureSeule("Lecture seule : %s() refusé.\nCochez « Autoriser l'écriture » pour cet onglet "
-                                    "si vous devez vraiment modifier la base." % cmd.op)
+            raise RefusLectureSeule(_t("Lecture seule : %s() refusé.\nCochez « Autoriser l'écriture » pour cet onglet "
+                                    "si vous devez vraiment modifier la base.") % cmd.op)
         if cmd.op == "aggregate":
             texte = json.dumps(cmd.args, default=str)
             if '"$out"' in texte or '"$merge"' in texte:
-                raise RefusLectureSeule("Lecture seule : $out et $merge écrivent dans une collection.")
+                raise RefusLectureSeule(_t("Lecture seule : $out et $merge écrivent dans une collection."))
     if cmd.genre == "db" and cmd.nom in ("runCommand", "adminCommand"):
         c = cmd.args[0] if cmd.args else None
         nom = (list(c.keys())[0] if isinstance(c, dict) and c else str(c or "")).lower()
         if nom not in MONGO_COMMANDES_LECTURE:
-            raise RefusLectureSeule("Lecture seule : commande « %s » refusée." % nom)
+            raise RefusLectureSeule(_t("Lecture seule : commande « %s » refusée.") % nom)
         if nom == "aggregate" and ('"$out"' in json.dumps(c, default=str) or '"$merge"' in json.dumps(c, default=str)):
-            raise RefusLectureSeule("Lecture seule : $out et $merge écrivent dans une collection.")
+            raise RefusLectureSeule(_t("Lecture seule : $out et $merge écrivent dans une collection."))
 
 
 # ----------------------------------------------------------------------
@@ -3022,11 +4720,11 @@ def analyser_requete_es(texte):
     while lignes and (not lignes[0].strip() or lignes[0].strip().startswith("#")):
         lignes.pop(0)
     if not lignes:
-        raise ErreurOutil("Requête vide.")
+        raise ErreurOutil(_t("Requête vide."))
     m = _RE_LIGNE_ES.match(lignes[0])
     if not m:
-        raise ErreurOutil("La première ligne doit être « MÉTHODE chemin », par exemple :\n"
-                          "  GET mon-index/_search\n  {\"query\": {\"match_all\": {}}}")
+        raise ErreurOutil(_t("La première ligne doit être « MÉTHODE chemin », par exemple :\n"
+                          "  GET mon-index/_search\n  {\"query\": {\"match_all\": {}}}"))
     methode, chemin = m.group(1).upper(), m.group(2).lstrip("/")
     corps_lignes = [l for l in lignes[1:] if not l.strip().startswith("#")]
     corps = "\n".join(corps_lignes).strip()
@@ -3115,7 +4813,7 @@ def valeur_simple(v):
         return str(v)
     if isinstance(v, (bytes, bytearray, memoryview)):
         b = bytes(v)
-        return "0x" + b[:64].hex().upper() + ("…" if len(b) > 64 else "") + " (%d octets)" % len(b)
+        return "0x" + b[:64].hex().upper() + ("…" if len(b) > 64 else "") + _t(" (%d octets)") % len(b)
     if isinstance(v, (dict, list, tuple)):
         return json.dumps(vers_json(v), ensure_ascii=False)
     nom = _nom_type(v)
@@ -3125,7 +4823,7 @@ def valeur_simple(v):
         try:
             return valeur_simple(v.read())
         except Exception as e:
-            return "<illisible : %s>" % e
+            return _t("<illisible : %s>") % e
     return str(v)
 
 
@@ -3176,11 +4874,11 @@ def resultat_documents(docs, tronque=False, message="", duree=0.0):
         colonnes.remove("_id")
         colonnes.insert(0, "_id")
     if not colonnes:
-        colonnes = ["valeur"]
+        colonnes = [_t("valeur")]
         lignes = [[valeur_simple(d)] for d in docs]
     else:
         lignes = [[valeur_simple(d.get(c)) if isinstance(d, dict) else None for c in colonnes] for d in docs]
-    return Resultat(colonnes, lignes, message or "%d document(s)" % len(docs), tronque,
+    return Resultat(colonnes, lignes, message or _t("%d document(s)") % len(docs), tronque,
                     json_joli(docs), duree)
 
 
@@ -3199,18 +4897,18 @@ def resultat_cle_valeur(donnee, message="", duree=0.0):
         else:
             lignes.append([chemin or "(valeur)", valeur_simple(v)])
     parcourir(donnee, "")
-    return Resultat(["clé", "valeur"], lignes, message, False, json_joli(donnee), duree)
+    return Resultat([_t("clé"), _t("valeur")], lignes, message, False, json_joli(donnee), duree)
 
 
 def resultats_es(rep, chemin, duree):
     """Mise en forme d'une réponse Elasticsearch : résultats, _cat, _sql, ou clé/valeur."""
     if isinstance(rep, list):
         if rep and all(isinstance(x, dict) for x in rep):
-            return resultat_documents(rep, message="%d ligne(s)" % len(rep), duree=duree)
-        return Resultat(["valeur"], [[valeur_simple(x)] for x in rep], "%d ligne(s)" % len(rep), False,
+            return resultat_documents(rep, message=_t("%d ligne(s)") % len(rep), duree=duree)
+        return Resultat([_t("valeur")], [[valeur_simple(x)] for x in rep], _t("%d ligne(s)") % len(rep), False,
                         json_joli(rep), duree)
     if not isinstance(rep, dict):
-        return Resultat(["réponse"], [[str(rep)]], "", False, str(rep), duree)
+        return Resultat([_t("réponse")], [[str(rep)]], "", False, str(rep), duree)
     if isinstance(rep.get("hits"), dict) and isinstance(rep["hits"].get("hits"), list):
         hits = rep["hits"]["hits"]
         total = rep["hits"].get("total")
@@ -3226,9 +4924,9 @@ def resultats_es(rep, chemin, duree):
                 for k, v in source.items():
                     d[k] = v
             docs.append(d)
-        r = resultat_documents(docs, message="%d affiché(s) sur %s trouvé(s) · %s ms côté serveur%s"
+        r = resultat_documents(docs, message=_t("%d affiché(s) sur %s trouvé(s) · %s ms côté serveur%s")
                                % (len(hits), total_txt, rep.get("took", "?"),
-                                  " · agrégations dans l'onglet JSON" if rep.get("aggregations") else ""),
+                                  _t(" · agrégations dans l'onglet JSON") if rep.get("aggregations") else ""),
                                duree=duree)
         r.json_texte = json_joli(rep)
         if not hits and rep.get("aggregations"):
@@ -3239,7 +4937,7 @@ def resultats_es(rep, chemin, duree):
     if "columns" in rep and "rows" in rep:
         cols = [c.get("name", "?") for c in rep.get("columns") or []]
         lignes = [[valeur_simple(v) for v in row] for row in rep.get("rows") or []]
-        return Resultat(cols, lignes, "%d ligne(s)" % len(lignes), bool(rep.get("cursor")), json_joli(rep), duree)
+        return Resultat(cols, lignes, _t("%d ligne(s)") % len(lignes), bool(rep.get("cursor")), json_joli(rep), duree)
     if "count" in rep and len(rep) <= 3:
         return Resultat(["count"], [[rep.get("count")]], "", False, json_joli(rep), duree)
     return resultat_cle_valeur(rep, "", duree)
@@ -3341,8 +5039,8 @@ class Connecteur:
         """Toute requête, lecture comprise : son type est inscrit avant (sinon elle n'est pas lancée), puis
         son issue (lignes lues ou concernées, jamais leur contenu)."""
         if not self.identite_audit:
-            raise ErreurOutil("Identité Vault inconnue : la requête n'est pas lancée (le journal d'audit doit dire "
-                              "qui la fait). Reconnectez-vous à Vault.")
+            raise ErreurOutil(_t("Identité Vault inconnue : la requête n'est pas lancée (le journal d'audit doit dire "
+                              "qui la fait). Reconnectez-vous à Vault."))
         mode = "ecriture" if self.ecriture else "lecture"
         tables = list(tables or [])
         self.journal("requete", types_requete=types, tables=tables, mode=mode, instructions=len(types))
@@ -3388,7 +5086,7 @@ class Connecteur:
         raise NotImplementedError
 
     def interrompre(self):
-        raise ErreurOutil("Ce pilote ne sait pas interrompre une requête en cours.")
+        raise ErreurOutil(_t("Ce pilote ne sait pas interrompre une requête en cours."))
 
     def valider(self):
         pass
@@ -3411,8 +5109,8 @@ class Connecteur:
             try:
                 morceaux.append(lire_certificats_fichier(chemin))
             except ValueError as e:
-                raise ErreurOutil("%s\nDéposez un autre fichier dans la fiche de la base (« Certificat de la "
-                                  "base… ») : il remplacera %s." % (e, affiche))
+                raise ErreurOutil(_t("%s\nDéposez un autre fichier dans la fiche de la base (« Certificat de la "
+                                  "base… ») : il remplacera %s.") % (e, affiche))
         return "\n".join(morceaux)
 
     def autorites(self):
@@ -3427,7 +5125,7 @@ class Connecteur:
             try:
                 ctx.load_verify_locations(cafile=ca)
             except Exception as e:
-                raise ErreurOutil("Certificats d'autorité illisibles : %s" % e)
+                raise ErreurOutil(_t("Certificats d'autorité illisibles : %s") % e)
         return ctx
 
     def autoriser_hotes(self):
@@ -3436,7 +5134,7 @@ class Connecteur:
                 try:
                     resoudre_autorise(h, p)
                 except socket.gaierror as e:
-                    raise ErreurOutil("Hôte introuvable : %s (%s)" % (h, e))
+                    raise ErreurOutil(_t("Hôte introuvable : %s (%s)") % (h, e))
 
 
 _RE_ERREUR_TLS = re.compile(r"certific|x509|self[ -]signed|issuer|does not match host ?name|hostname mismatch|"
@@ -3451,43 +5149,43 @@ def aide_tls(base, texte, reglages):
     hote = base.hote_principal() or base.cle_certificat() or base.nom
     nom_faux = ("match host" in t or "hostname mismatch" in t or "not valid for" in t or "dn_match" in t
                 or "server_dn" in t)
-    lignes = ["", "Certificat TLS de la base :"]
+    lignes = ["", _t("Certificat TLS de la base :")]
     if nom_faux:
-        lignes.append("le certificat présenté ne porte pas le nom « %s ». L'inventaire donne peut-être une adresse IP "
-                      "ou un alias au lieu du nom inscrit dans le certificat." % hote)
+        lignes.append(_t("le certificat présenté ne porte pas le nom « %s ». L'inventaire donne peut-être une adresse IP "
+                      "ou un alias au lieu du nom inscrit dans le certificat.") % hote)
     else:
-        lignes.append("le certificat de %s est signé par une autorité que l'outil ne connaît pas (autorité propre "
-                      "au service DBaaS, autorité interne, ou certificat autosigné)." % hote)
+        lignes.append(_t("le certificat de %s est signé par une autorité que l'outil ne connaît pas (autorité propre "
+                      "au service DBaaS, autorité interne, ou certificat autosigné).") % hote)
     chemin_commun, _origine = certificat_bases_utilise(reglages)
     commun = bool(chemin_commun) and fichier_ordinaire(chemin_commun)
     if commun:
-        lignes.append("Certificat des bases (%s/%s), utilisé mais insuffisant."
+        lignes.append(_t("Certificat des bases (%s/%s), utilisé mais insuffisant.")
                       % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
     if base.ca_pem:
-        lignes.append("Autorité trouvée dans Vault (%s), utilisée mais insuffisante." % base.ca_source)
+        lignes.append(_t("Autorité trouvée dans Vault (%s), utilisée mais insuffisante.") % base.ca_source)
     try:
         chemin_base, affiche_base = certificat_de_la_base(base)
     except ErreurOutil:
         chemin_base, affiche_base = "", ""
     if chemin_base and fichier_ordinaire(chemin_base):
-        lignes.append("Certificat déposé pour cette base (%s), utilisé mais insuffisant." % affiche_base)
+        lignes.append(_t("Certificat déposé pour cette base (%s), utilisé mais insuffisant.") % affiche_base)
     lignes.append("")
-    lignes.append("Que faire :")
+    lignes.append(_t("Que faire :"))
     if not commun:
-        lignes.append("  • déposez le certificat d'autorité commun à toutes les bases (PEM, celui d'IBM Cloud "
-                      "Databases) dans %s/%s, à côté du script ;" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
+        lignes.append(_t("  • déposez le certificat d'autorité commun à toutes les bases (PEM, celui d'IBM Cloud "
+                      "Databases) dans %s/%s, à côté du script ;") % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN))
     if base.source == "manuel":
-        lignes.append("  • fenêtre « Connexion manuelle » › Certificat : joindre l'autorité de cette base (.pem, .crt) ;")
+        lignes.append(_t("  • fenêtre « Connexion manuelle » › Certificat : joindre l'autorité de cette base (.pem, .crt) ;"))
     else:
-        lignes.append("  • fiche de la base › « Certificat de la base… » : déposer le certificat d'autorité fourni par "
+        lignes.append(_t("  • fiche de la base › « Certificat de la base… » : déposer le certificat d'autorité fourni par "
                       "le service (.pem, .crt ; IBM Cloud Databases : « ca_certificate_base64 » décodé) ; il est "
-                      "rangé dans %s et rechargé à chaque connexion ;" % (affiche_base or "cert/<namespace>/<base>.pem"))
-    lignes.append("  • ou, pour une autorité d'entreprise : fenêtre de connexion à Vault › Avancé › certificat ;")
+                      "rangé dans %s et rechargé à chaque connexion ;") % (affiche_base or "cert/<namespace>/<base>.pem"))
+    lignes.append(_t("  • ou, pour une autorité d'entreprise : fenêtre de connexion à Vault › Avancé › certificat ;"))
     if base.moteur == "postgres":
         demande = sslmode_demande(base.options)
         if demande in ("require", "verify-ca") and reglages.get("verifierTlsBases", True):
-            lignes.append("  • Vault demande seulement sslmode=%s ; l'outil le renforce en verify-full. Pour s'en tenir "
-                          "à %s : Paramètres › décocher « Vérifier le certificat des bases »." % (demande, demande))
+            lignes.append(_t("  • Vault demande seulement sslmode=%s ; l'outil le renforce en verify-full. Pour s'en tenir "
+                          "à %s : Paramètres › décocher « Vérifier le certificat des bases ».") % (demande, demande))
     return "\n".join(lignes)
 
 
@@ -3497,37 +5195,38 @@ def aide_connexion(base, texte):
     lignes = []
     if base.moteur == "oracle":
         if "DPY-3001" in t:
-            lignes.append("Le serveur Oracle exige son chiffrement natif (Native Network Encryption). Le pilote "
+            lignes.append(_t("Le serveur Oracle exige son chiffrement natif (Native Network Encryption). Le pilote "
                           "oracledb en mode « thin » ne le connaît pas, et le mode « thick » (bibliothèque C) est "
-                          "bloqué par le verrou. Demandez un accès TCPS (TLS) à la base.")
+                          "bloqué par le verrou. Demandez un accès TCPS (TLS) à la base."))
         if re.search(r"DPY-30(10|15)", t):
-            lignes.append("Le compte utilise un ancien format de mot de passe Oracle (10G) que le mode thin refuse. "
-                          "Le DBA doit renouveler le mot de passe du compte (format 11G/12C).")
+            lignes.append(_t("Le compte utilise un ancien format de mot de passe Oracle (10G) que le mode thin refuse. "
+                          "Le DBA doit renouveler le mot de passe du compte (format 11G/12C)."))
         if re.search(r"ORA-12514|DPY-6001", t):
-            lignes.append("Le listener ne connaît pas ce service : vérifiez le nom de service dans Vault.")
+            lignes.append(_t("Le listener ne connaît pas ce service : vérifiez le nom de service dans Vault."))
         if re.search(r"ORA-12505|DPY-6003", t):
-            lignes.append("Le listener ne connaît pas ce SID : vérifiez le SID dans Vault (ou donnez un nom de "
-                          "service).")
+            lignes.append(_t("Le listener ne connaît pas ce SID : vérifiez le SID dans Vault (ou donnez un nom de "
+                          "service)."))
     elif base.moteur == "mssql":
         inst = base.options.get("instance")
         port = base.hotes[0][1] if base.hotes else 0
         if inst and not port and re.search(r"20009|Unable to connect", t, re.I):
-            lignes.append("Instance nommée « %s » sans port : l'outil demande son port au service SQL Browser "
+            lignes.append(_t("Instance nommée « %s » sans port : l'outil demande son port au service SQL Browser "
                           "(UDP 1434), souvent filtré. Faites ajouter le port dans Vault (hote\\%s,port ou "
-                          "hote:port)." % (inst, inst))
+                          "hote:port).") % (inst, inst))
         if mssql_chiffre(base.options) and re.search(r"20002|20017|connection failed", t, re.I):
-            lignes.append("Le chiffrement est exigé (encrypt) : le serveur ne le propose peut-être pas, ou "
-                          "n'accepte pas la version de TLS de pymssql.")
+            lignes.append(_t("Le chiffrement est exigé (encrypt) : le serveur ne le propose peut-être pas, ou "
+                          "n'accepte pas la version de TLS de pymssql."))
     elif base.moteur == "redis":
         tls = _vrai(base.options.get("tls"))
         if tls and re.search(r"handshake|timed out|WRONG_VERSION|wrong version|record layer|EOF occurred", t, re.I):
-            lignes.append("Le serveur ne répond pas en TLS : ce Redis n'est peut-être pas chiffré (connexion manuelle : "
-                          "décochez TLS ; Vault : « tls » de la configuration).")
-        elif not tls and re.search(r"connexion Redis coupée|reset|Connection aborted|closed", t, re.I):
-            lignes.append("Le serveur a coupé la connexion : ce port attend peut-être TLS (connexion manuelle : cochez TLS).")
+            lignes.append(_t("Le serveur ne répond pas en TLS : ce Redis n'est peut-être pas chiffré (connexion manuelle : "
+                          "décochez TLS ; Vault : « tls » de la configuration)."))
+        elif not tls and re.search(r"connexion Redis coupée|Redis connection closed|reset|Connection aborted|closed",
+                                   t, re.I):
+            lignes.append(_t("Le serveur a coupé la connexion : ce port attend peut-être TLS (connexion manuelle : cochez TLS)."))
         if "WRONGPASS" in t or "NOAUTH" in t:
-            lignes.append("Mot de passe ou compte refusé. Redis sans ACL (version 5 ou compte « default ») : laissez "
-                          "l'utilisateur vide.")
+            lignes.append(_t("Mot de passe ou compte refusé. Redis sans ACL (version 5 ou compte « default ») : laissez "
+                          "l'utilisateur vide."))
     return ("\n\n" + "\n".join(lignes)) if lignes else ""
 
 
@@ -3584,7 +5283,7 @@ class ConnecteurSql(Connecteur):
     def _meta(self, sql, params=None):
         with self.verrou:
             if getattr(self, "ferme", False):
-                raise ErreurOutil("Connexion fermée.")
+                raise ErreurOutil(_t("Connexion fermée."))
             cur = self.cnx.cursor()
             try:
                 cur.execute(sql, params) if params is not None else cur.execute(sql)
@@ -3610,7 +5309,7 @@ class ConnecteurSql(Connecteur):
     def executer(self, texte, limite):
         instructions = decouper_sql(texte, self.dialecte)
         if not instructions:
-            raise ErreurOutil("Rien à exécuter.")
+            raise ErreurOutil(_t("Rien à exécuter."))
         types = [type_instruction_sql(s, self.dialecte) for s in instructions]
         tables = tables_requete(instructions, self.dialecte)
         self.controler_lecture(types, lambda: verifier_lecture_seule(instructions, self.dialecte), tables)
@@ -3625,17 +5324,17 @@ class ConnecteurSql(Connecteur):
         SET TRANSACTION… ou COMMIT au milieu d'autres instructions : refusé, l'outil gère la transaction."""
         if len(instructions) == 1 and ctl[0] in ("commit", "rollback"):
             if not self.identite_audit:
-                raise ErreurOutil("Identité Vault inconnue : rien n'est lancé. Reconnectez-vous à Vault.")
+                raise ErreurOutil(_t("Identité Vault inconnue : rien n'est lancé. Reconnectez-vous à Vault."))
             if ctl[0] == "commit":
                 self.valider()
-                return [Resultat(message="COMMIT effectué : les modifications sont enregistrées.")]
+                return [Resultat(message=_t("COMMIT effectué : les modifications sont enregistrées."))]
             self.annuler_transaction()
-            return [Resultat(message="ROLLBACK effectué : les modifications non validées sont annulées.")]
+            return [Resultat(message=_t("ROLLBACK effectué : les modifications non validées sont annulées."))]
         self.journal("requete_refusee", sans_echec=True, types_requete=types, tables=tables, mode="ecriture",
-                     raison="instruction de transaction")
-        raise ErreurOutil("« %s » refusé : l'outil gère lui-même la transaction (retour au point d'avant "
+                     raison=_t("instruction de transaction"))
+        raise ErreurOutil(_t("« %s » refusé : l'outil gère lui-même la transaction (retour au point d'avant "
                           "l'exécution en cas d'erreur, inscription au journal).\nUtilisez « Valider (COMMIT) » ou "
-                          "« Annuler (ROLLBACK) », ou tapez COMMIT ou ROLLBACK seul."
+                          "« Annuler (ROLLBACK) », ou tapez COMMIT ou ROLLBACK seul.")
                           % next(t for t, c in zip(types, ctl) if c))
 
     # --- transaction en écriture : chaque exécution est « tout ou rien » ---
@@ -3682,24 +5381,24 @@ class ConnecteurSql(Connecteur):
                     pass
                 self.en_transaction = etat_avant
                 return "execution_annulee", (
-                    "Rien de cette exécution n'est appliqué (retour au point d'avant l'exécution). "
-                    + ("Les modifications précédentes restent en attente de « Valider (COMMIT) »."
-                       if etat_avant else "Aucune modification en attente.")
-                    + " L'écriture reste autorisée : corrigez et relancez.")
+                    _t("Rien de cette exécution n'est appliqué (retour au point d'avant l'exécution). ")
+                    + (_t("Les modifications précédentes restent en attente de « Valider (COMMIT) ».")
+                       if etat_avant else _t("Aucune modification en attente."))
+                    + _t(" L'écriture reste autorisée : corrigez et relancez."))
             except Exception:
                 pass
         try:
             self.cnx.rollback()
         except Exception as e:
             self.en_transaction = False
-            return "connexion_perdue", ("La connexion à la base semble perdue (%s) : les modifications non validées "
-                                        "sont perdues. Fermez l'onglet et reconnectez-vous."
+            return "connexion_perdue", (_t("La connexion à la base semble perdue (%s) : les modifications non validées "
+                                        "sont perdues. Fermez l'onglet et reconnectez-vous.")
                                         % message_erreur(e).split("\n")[0][:120])
         self.en_transaction = False
         return "transaction_annulee", (
-            "Le serveur a abandonné toute la transaction : ROLLBACK complet, les modifications non validées sont "
-            "perdues%s. Une nouvelle transaction démarre ; l'écriture reste autorisée."
-            % (" (sauf ce qu'une instruction DDL d'Oracle avait déjà validé)" if self.dialecte == "oracle" else ""))
+            _t("Le serveur a abandonné toute la transaction : ROLLBACK complet, les modifications non validées sont "
+            "perdues%s. Une nouvelle transaction démarre ; l'écriture reste autorisée.")
+            % (_t(" (sauf ce qu'une instruction DDL d'Oracle avait déjà validé)") if self.dialecte == "oracle" else ""))
 
     def _executer_sql(self, instructions, limite):
         resultats = []
@@ -3725,7 +5424,7 @@ class ConnecteurSql(Connecteur):
                     except Exception as e:
                         texte = message_erreur(e)
                         if len(instructions) > 1:
-                            texte = "Instruction %d/%d : %s" % (k + 1, len(instructions), texte)
+                            texte = _t("Instruction %d/%d : %s") % (k + 1, len(instructions), texte)
                         if not ecriture:
                             if len(instructions) > 1:
                                 raise ErreurOutil(texte)
@@ -3738,14 +5437,14 @@ class ConnecteurSql(Connecteur):
                         lignes = cur.fetchmany(limite + 1)
                         tronque = len(lignes) > limite
                         lignes = [[valeur_simple(v) for v in l] for l in lignes[:limite]]
-                        resultats.append(Resultat(colonnes, lignes, "%d ligne(s)%s" % (
-                            len(lignes), " (limite atteinte)" if tronque else ""), tronque,
+                        resultats.append(Resultat(colonnes, lignes, _t("%d ligne(s)%s") % (
+                            len(lignes), _t(" (limite atteinte)") if tronque else ""), tronque,
                             duree=time.time() - t0))
                     else:
                         rc = getattr(cur, "rowcount", -1)
-                        msg = ("%d ligne(s) concernée(s)" % rc) if rc is not None and rc >= 0 else "Instruction exécutée"
+                        msg = (_t("%d ligne(s) concernée(s)") % rc) if rc is not None and rc >= 0 else _t("Instruction exécutée")
                         if ecriture and self.dialecte == "oracle" and est_ddl_oracle(s):
-                            msg += " · Oracle a validé la transaction tout seul (COMMIT implicite du DDL)"
+                            msg += _t(" · Oracle a validé la transaction tout seul (COMMIT implicite du DDL)")
                             self.info_journal["commit_implicite"] = True
                             modifie = False
                         elif ecriture:
@@ -3902,19 +5601,19 @@ class ConnecteurPostgres(ConnecteurSql):
         lignes = self._meta("SELECT nspname FROM pg_namespace WHERE nspname !~ '^pg_' "
                             "AND nspname <> 'information_schema' ORDER BY 1")
         noeuds = [Noeud(n, "schema", (n,)) for (n,) in lignes]
-        noeuds.append(Noeud("Bases du serveur", "bases"))
+        noeuds.append(Noeud(_t("Bases du serveur"), "bases"))
         return noeuds
 
     def enfants(self, noeud):
         if noeud.genre == "bases":
             lignes = self._meta("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1")
-            return [Noeud(n, "base", (n,), "base courante" if n == self.base_courante else "", True) for (n,) in lignes]
+            return [Noeud(n, "base", (n,), _t("base courante") if n == self.base_courante else "", True) for (n,) in lignes]
         if noeud.genre == "schema":
             lignes = self._meta("SELECT c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                                 "WHERE n.nspname = %(s)s AND c.relkind IN ('r','v','m','p','f') ORDER BY 1",
                                 {"s": noeud.chemin[0]})
             return [Noeud(n, "vue" if k in ("v", "m") else "table", noeud.chemin + (n,),
-                          {"v": "vue", "m": "vue matérialisée", "p": "partitionnée", "f": "externe"}.get(k, ""))
+                          {"v": "vue", "m": _t("vue matérialisée"), "p": _t("partitionnée"), "f": "externe"}.get(k, ""))
                     for n, k in lignes]
         if noeud.genre in ("table", "vue"):
             lignes = self._meta("SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull "
@@ -3934,7 +5633,7 @@ class ConnecteurPostgres(ConnecteurSql):
         return "SELECT * FROM %s LIMIT 100;" % nom
 
     def exemple(self):
-        return ("-- %s · lecture seule\nSELECT current_user AS compte, current_database() AS base, now() AS maintenant;\n" % self.version)
+        return (_t("-- %s · lecture seule\nSELECT current_user AS compte, current_database() AS base, now() AS maintenant;\n") % self.version)
 
 
 _RE_VALEUR_TNS = re.compile(r"^[A-Za-z0-9_.\-$#:%\[\]]+$")
@@ -3954,20 +5653,20 @@ def nom_schema_oracle(texte):
         return t.upper()
     if re.match(r'^"[^"\x00-\x1f]{1,128}"$', t):
         return t
-    raise ErreurOutil("Nom de schéma Oracle invalide : %s\nLettres, chiffres, _ $ # (ou un nom exact entre "
-                      "guillemets)." % t[:60])
+    raise ErreurOutil(_t("Nom de schéma Oracle invalide : %s\nLettres, chiffres, _ $ # (ou un nom exact entre "
+                      "guillemets).") % t[:60])
 
 
 def descripteur_oracle(hotes, service="", sid="", tcps=False, delai=10):
     """Descripteur Oracle Net construit à la main : garde TCPS avec un SID (makedsn ne sait faire que TCP)
     et tous les hôtes (repli de l'un à l'autre). Les valeurs ne peuvent rien ajouter au descripteur."""
     if not hotes:
-        raise ErreurOutil("Adresse de la base Oracle inconnue.")
+        raise ErreurOutil(_t("Adresse de la base Oracle inconnue."))
     if not service and not sid:
-        raise ErreurOutil("Ni service ni SID connu pour cette base Oracle.")
+        raise ErreurOutil(_t("Ni service ni SID connu pour cette base Oracle."))
     for valeur in [h for h, _p in hotes] + [service, sid]:
         if valeur and not _RE_VALEUR_TNS.match(str(valeur)):
-            raise ErreurOutil("Valeur refusée dans l'adresse Oracle : %r" % (valeur,))
+            raise ErreurOutil(_t("Valeur refusée dans l'adresse Oracle : %r") % (valeur,))
     proto = "TCPS" if tcps else "TCP"
     adresses = "".join("(ADDRESS=(PROTOCOL=%s)(HOST=%s)(PORT=%d))" % (proto, str(h).strip("[]"), int(p or 1521))
                        for h, p in hotes)
@@ -4025,7 +5724,7 @@ class ConnecteurOracle(ConnecteurSql):
                 finally:
                     cur.close()
             except Exception as e:
-                raise ErreurOutil("Schéma « %s » refusé par Oracle : %s" % (nom, message_erreur(e)))
+                raise ErreurOutil(_t("Schéma « %s » refusé par Oracle : %s") % (nom, message_erreur(e)))
         self.version = "Oracle %s" % getattr(self.cnx, "version", "?")
         try:
             self.schema = self._meta("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual")[0][0]
@@ -4047,9 +5746,9 @@ class ConnecteurOracle(ConnecteurSql):
                 ddl.append(t)
         if not ddl:
             return ""
-        return ("Sur Oracle, %s valide la transaction tout seul (COMMIT implicite) : impossible à annuler ensuite "
-                "avec « Annuler (ROLLBACK) ».%s\n\nExécuter quand même ?"
-                % (", ".join(ddl), "\nLes modifications en attente seront validées en même temps."
+        return (_t("Sur Oracle, %s valide la transaction tout seul (COMMIT implicite) : impossible à annuler ensuite "
+                "avec « Annuler (ROLLBACK) ».%s\n\nExécuter quand même ?")
+                % (", ".join(ddl), _t("\nLes modifications en attente seront validées en même temps.")
                    if self.en_transaction else ""))
 
     def _adapter(self, sql):
@@ -4091,7 +5790,7 @@ class ConnecteurOracle(ConnecteurSql):
         if self.schema in noms:
             noms.remove(self.schema)
         noms.insert(0, self.schema)
-        return [Noeud(n, "schema", (n,), "schéma courant" if n == self.schema else "") for n in noms]
+        return [Noeud(n, "schema", (n,), _t("schéma courant") if n == self.schema else "") for n in noms]
 
     def enfants(self, noeud):
         if noeud.genre == "schema":
@@ -4104,7 +5803,7 @@ class ConnecteurOracle(ConnecteurSql):
             noeuds = []
             for n, k, proprio, cible in lignes:
                 if k == "S":
-                    noeuds.append(Noeud(n, "table", (proprio, cible), "synonyme → %s.%s" % (proprio, cible)))
+                    noeuds.append(Noeud(n, "table", (proprio, cible), _t("synonyme → %s.%s") % (proprio, cible)))
                 else:
                     noeuds.append(Noeud(n, "vue" if k == "V" else "table", noeud.chemin + (n,),
                                         "vue" if k == "V" else ""))
@@ -4127,7 +5826,7 @@ class ConnecteurOracle(ConnecteurSql):
         return "SELECT * FROM %s FETCH FIRST 100 ROWS ONLY" % nom
 
     def exemple(self):
-        return ("-- %s · lecture seule\nSELECT USER AS compte, SYS_CONTEXT('USERENV','DB_NAME') AS base, SYSDATE AS maintenant FROM dual\n"
+        return (_t("-- %s · lecture seule\nSELECT USER AS compte, SYS_CONTEXT('USERENV','DB_NAME') AS base, SYSDATE AS maintenant FROM dual\n")
                 % self.version)
 
 
@@ -4146,7 +5845,7 @@ class ConnecteurMssql(ConnecteurSql):
         self.autoriser_hotes()
         h, p = self.base.hotes[0] if self.base.hotes else ("", 0)
         if not h:
-            raise ErreurOutil("Adresse du serveur SQL Server inconnue.")
+            raise ErreurOutil(_t("Adresse du serveur SQL Server inconnue."))
         o = self.base.options
         kw = {"user": self.utilisateur, "password": self._mdp, "database": self.base_courante or "",
               "login_timeout": 10, "appname": APP_NAME, "autocommit": False}
@@ -4163,9 +5862,9 @@ class ConnecteurMssql(ConnecteurSql):
             self.cnx = _ouvrir_avec_verrou(lambda: ms.connect(**kw))
         except TypeError as e:
             if "encryption" in str(e) or "read_only" in str(e):
-                raise ErreurOutil("pymssql %s est trop ancien pour les options de cette base (chiffrement "
+                raise ErreurOutil(_t("pymssql %s est trop ancien pour les options de cette base (chiffrement "
                                   "demandé par Vault).\nMettez-le à jour : ~/mac/explorer/venv/bin/pip install -U "
-                                  "pymssql" % (PILOTES.get("mssql") or {}).get("version", ""))
+                                  "pymssql") % (PILOTES.get("mssql") or {}).get("version", ""))
             raise
         v = self._meta("SELECT CAST(SERVERPROPERTY('ProductVersion') AS varchar(32)), DB_NAME()")[0]
         self.version = "SQL Server %s" % v[0]
@@ -4174,7 +5873,7 @@ class ConnecteurMssql(ConnecteurSql):
     def interrompre(self):
         c = getattr(self.cnx, "_conn", None)
         if c is None or not hasattr(c, "cancel"):
-            raise ErreurOutil("pymssql ne sait pas interrompre cette requête.")
+            raise ErreurOutil(_t("pymssql ne sait pas interrompre cette requête."))
         c.cancel()
 
     @staticmethod
@@ -4185,13 +5884,13 @@ class ConnecteurMssql(ConnecteurSql):
         lignes = self._meta("SELECT s.name FROM sys.schemas s WHERE s.schema_id IN (SELECT DISTINCT schema_id "
                             "FROM sys.objects WHERE type IN ('U','V')) ORDER BY 1")
         noeuds = [Noeud(n, "schema", (n,)) for (n,) in lignes]
-        noeuds.append(Noeud("Bases du serveur", "bases"))
+        noeuds.append(Noeud(_t("Bases du serveur"), "bases"))
         return noeuds
 
     def enfants(self, noeud):
         if noeud.genre == "bases":
             lignes = self._meta("SELECT name FROM sys.databases WHERE HAS_DBACCESS(name) = 1 ORDER BY name")
-            return [Noeud(n, "base", (n,), "base courante" if n == self.base_courante else "", True) for (n,) in lignes]
+            return [Noeud(n, "base", (n,), _t("base courante") if n == self.base_courante else "", True) for (n,) in lignes]
         if noeud.genre == "schema":
             lignes = self._meta("SELECT o.name, o.type FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id "
                                 "WHERE s.name = %(s)s AND o.type IN ('U','V') ORDER BY o.name", {"s": noeud.chemin[0]})
@@ -4217,7 +5916,7 @@ class ConnecteurMssql(ConnecteurSql):
         return "SELECT TOP 100 * FROM %s;" % nom
 
     def exemple(self):
-        return ("-- %s · lecture seule\nSELECT SUSER_SNAME() AS compte, DB_NAME() AS base, SYSDATETIME() AS maintenant;\n"
+        return (_t("-- %s · lecture seule\nSELECT SUSER_SNAME() AS compte, DB_NAME() AS base, SYSDATETIME() AS maintenant;\n")
                 % self.version)
 
 
@@ -4239,7 +5938,7 @@ class ConnecteurMongoBase(Connecteur):
         t0 = time.time()
         if cmd.genre == "use":
             self.base_courante = cmd.nom
-            return [Resultat(message="Base courante : %s" % cmd.nom)]
+            return [Resultat(message=_t("Base courante : %s") % cmd.nom)]
         with self.verrou:
             r = self._executer(cmd, limite)
         r.duree = time.time() - t0
@@ -4248,7 +5947,7 @@ class ConnecteurMongoBase(Connecteur):
     def racines(self):
         with self.verrou:
             noms = self._bases()
-        return [Noeud(n, "base", (n,), "base courante" if n == self.base_courante else "") for n in noms]
+        return [Noeud(n, "base", (n,), _t("base courante") if n == self.base_courante else "") for n in noms]
 
     def enfants(self, noeud):
         with self.verrou:
@@ -4267,8 +5966,8 @@ class ConnecteurMongoBase(Connecteur):
         return "db.getCollection(%s).find({}).limit(50)" % nom
 
     def exemple(self):
-        return ("// %s · lecture seule · base courante : %s\n// db.getCollection(\"nom\").find({champ: \"valeur\"}).limit(20)\n"
-                "show collections\n" % (self.version, self.base_courante or "?"))
+        return (_t("// %s · lecture seule · base courante : %s\n// db.getCollection(\"nom\").find({champ: \"valeur\"}).limit(20)\n"
+                "show collections\n") % (self.version, self.base_courante or "?"))
 
     @staticmethod
     def _type_champ(v):
@@ -4296,8 +5995,8 @@ class ConnecteurMongo(ConnecteurMongoBase):
             raise ErreurOutil(message_pilote_absent("mongo"))
         b = self.base
         if b.srv:
-            raise ErreurOutil("Les adresses mongodb+srv:// demandent une résolution DNS que le verrou ne permet pas.\n"
-                              "Demandez la liste des hôtes du cluster (mongodb://hote1:27017,hote2:27017/…).")
+            raise ErreurOutil(_t("Les adresses mongodb+srv:// demandent une résolution DNS que le verrou ne permet pas.\n"
+                              "Demandez la liste des hôtes du cluster (mongodb://hote1:27017,hote2:27017/…)."))
         self.autoriser_hotes()
         o = b.options
         source = o.get("authsource") or b.base or "admin"
@@ -4379,7 +6078,7 @@ class ConnecteurMongo(ConnecteurMongoBase):
                 return Resultat(["base"], [[db.name]])
             if cmd.nom == "currentOp":
                 return resultat_cle_valeur(self.client.admin.command("currentOp"))
-            raise ErreurOutil("db.%s() non pris en charge." % cmd.nom)
+            raise ErreurOutil(_t("db.%s() non pris en charge.") % cmd.nom)
         coll = db[cmd.collection]
         a = cmd.args
         modifs = dict(cmd.modifs)
@@ -4415,7 +6114,7 @@ class ConnecteurMongo(ConnecteurMongoBase):
             return Resultat(["count"], [[coll.estimated_document_count()]])
         if cmd.op == "distinct":
             valeurs = coll.distinct(a[0], a[1] if len(a) > 1 else {})
-            return Resultat([str(a[0])], [[valeur_simple(v)] for v in valeurs[:limite]], "%d valeur(s)" % len(valeurs),
+            return Resultat([str(a[0])], [[valeur_simple(v)] for v in valeurs[:limite]], _t("%d valeur(s)") % len(valeurs),
                             len(valeurs) > limite, json_joli(valeurs))
         if cmd.op == "getIndexes":
             return resultat_documents(list(coll.list_indexes()))
@@ -4426,23 +6125,23 @@ class ConnecteurMongo(ConnecteurMongoBase):
         # écriture (onglet déverrouillé)
         if cmd.op == "insertOne":
             r = coll.insert_one(a[0])
-            return Resultat(message="1 document inséré (_id %s)" % r.inserted_id)
+            return Resultat(message=_t("1 document inséré (_id %s)") % r.inserted_id)
         if cmd.op == "insertMany":
             r = coll.insert_many(a[0])
-            return Resultat(message="%d document(s) inséré(s)" % len(r.inserted_ids))
+            return Resultat(message=_t("%d document(s) inséré(s)") % len(r.inserted_ids))
         if cmd.op in ("updateOne", "updateMany", "replaceOne"):
             fn = {"updateOne": coll.update_one, "updateMany": coll.update_many, "replaceOne": coll.replace_one}[cmd.op]
             opts = a[2] if len(a) > 2 and isinstance(a[2], dict) else {}
             r = fn(a[0], a[1], upsert=bool(opts.get("upsert")))
-            return Resultat(message="%d trouvé(s), %d modifié(s)%s" % (r.matched_count, r.modified_count,
-                                                                       ", 1 créé" if r.upserted_id else ""))
+            return Resultat(message=_t("%d trouvé(s), %d modifié(s)%s") % (r.matched_count, r.modified_count,
+                                                                       _t(", 1 créé") if r.upserted_id else ""))
         if cmd.op in ("deleteOne", "deleteMany"):
             r = (coll.delete_one if cmd.op == "deleteOne" else coll.delete_many)(a[0] if a else {})
-            return Resultat(message="%d document(s) supprimé(s)" % r.deleted_count)
+            return Resultat(message=_t("%d document(s) supprimé(s)") % r.deleted_count)
         if cmd.op == "createIndex":
             nom = coll.create_index(list(a[0].items()))
-            return Resultat(message="Index créé : %s" % nom)
-        raise ErreurOutil("%s() n'est pas pris en charge par l'outil." % cmd.op)
+            return Resultat(message=_t("Index créé : %s") % nom)
+        raise ErreurOutil(_t("%s() n'est pas pris en charge par l'outil.") % cmd.op)
 
 
 class ConnecteurEsBase(Connecteur):
@@ -4466,7 +6165,7 @@ class ConnecteurEsBase(Connecteur):
             nom = i.get("index", "")
             if cache and nom.startswith("."):
                 continue
-            noeuds.append(Noeud(nom, "index", (nom,), "%s · %s doc · %s" % (
+            noeuds.append(Noeud(nom, "index", (nom,), _t("%s · %s doc · %s") % (
                 i.get("health", "?"), i.get("docs.count", "?"), i.get("store.size", "?"))))
         vus = set()
         for a in alias or []:
@@ -4502,7 +6201,7 @@ class ConnecteurEsBase(Connecteur):
         return "GET %s/_search\n{\n  \"query\": {\"match_all\": {}},\n  \"size\": 50\n}" % noeud.chemin[0]
 
     def exemple(self):
-        return ("# %s · lecture seule\nGET _cluster/health\n\nGET _cat/indices?v&s=index\n" % self.version)
+        return (_t("# %s · lecture seule\nGET _cluster/health\n\nGET _cat/indices?v&s=index\n") % self.version)
 
     def executer(self, texte, limite):
         methode, chemin, corps, ndjson = analyser_requete_es(texte)
@@ -4510,8 +6209,8 @@ class ConnecteurEsBase(Connecteur):
 
         def verifier():
             if not es_est_lecture(methode, chemin):
-                raise RefusLectureSeule("Lecture seule : %s %s refusé.\nCochez « Autoriser l'écriture » pour cet "
-                                        "onglet si vous devez vraiment modifier le cluster." % (methode, chemin))
+                raise RefusLectureSeule(_t("Lecture seule : %s %s refusé.\nCochez « Autoriser l'écriture » pour cet "
+                                        "onglet si vous devez vraiment modifier le cluster.") % (methode, chemin))
         self.controler_lecture(types, verifier, tables)
         if re.match(r"^_cat(/|$)", chemin) and "format=" not in chemin:
             chemin += ("&" if "?" in chemin else "?") + "format=json"
@@ -4528,10 +6227,10 @@ class ConnecteurEsBase(Connecteur):
 class ConnecteurElastic(ConnecteurEsBase):
     def ouvrir(self):
         if not self.base.url_es:
-            raise ErreurOutil("Adresse Elasticsearch inconnue pour cette base.")
+            raise ErreurOutil(_t("Adresse Elasticsearch inconnue pour cette base."))
         u = urllib.parse.urlsplit(self.base.url_es)
         if u.scheme == "http" and not self.reglages.get("_http_ok"):
-            raise ErreurOutil("L'adresse est en http : le mot de passe circulerait en clair.")
+            raise ErreurOutil(_t("L'adresse est en http : le mot de passe circulerait en clair."))
         self._auth = "Basic " + base64.b64encode(("%s:%s" % (self.utilisateur, self._mdp)).encode("utf-8")).decode("ascii")
         self._ctx = self.contexte_ssl() if u.scheme == "https" and self.certificats_base() else None
         with self.verrou:
@@ -4560,8 +6259,8 @@ class ConnecteurElastic(ConnecteurEsBase):
                 raison = "%s : %s" % (cause.get("type") or e.get("type", ""), cause.get("reason") or e.get("reason", ""))
             elif isinstance(rep, dict) and rep.get("error"):
                 raison = str(rep.get("error"))
-            textes = {401: "Identifiants refusés (401)", 403: "Droits insuffisants (403)", 404: "Introuvable (404)"}
-            raise ErreurOutil("%s%s" % (textes.get(status, "Erreur %d" % status), ("\n" + raison) if raison else ""))
+            textes = {401: _t("Identifiants refusés (401)"), 403: _t("Droits insuffisants (403)"), 404: _t("Introuvable (404)")}
+            raise ErreurOutil("%s%s" % (textes.get(status, _t("Erreur %d") % status), ("\n" + raison) if raison else ""))
         return rep
 
 
@@ -4632,21 +6331,21 @@ class ClientRedis:
     def _ligne(self):
         ligne = self.lecteur.readline(1024 * 1024)
         if not ligne.endswith(b"\r\n"):
-            raise ConnectionError("connexion Redis coupée")
+            raise ConnectionError(_t("connexion Redis coupée"))
         return ligne[:1], ligne[1:-2]
 
     def _octets(self, n):
         if n <= TAILLE_VALEUR_REDIS_MAX:
             data = self.lecteur.read(n + 2)
             if len(data) != n + 2:
-                raise ConnectionError("connexion Redis coupée")
+                raise ConnectionError(_t("connexion Redis coupée"))
             return data[:-2]
         debut = self.lecteur.read(TAILLE_VALEUR_REDIS_MAX)
         reste = n + 2 - len(debut)
         while reste > 0:
             bloc = self.lecteur.read(min(reste, 1024 * 1024))
             if not bloc:
-                raise ConnectionError("connexion Redis coupée")
+                raise ConnectionError(_t("connexion Redis coupée"))
             reste -= len(bloc)
         v = OctetsTronques(debut)
         v.taille = n
@@ -4689,7 +6388,7 @@ class ClientRedis:
             return float(reste)
         if t == b"#":
             return reste == b"t"
-        raise ConnectionError("réponse Redis illisible : %r" % (t + reste)[:40])
+        raise ConnectionError(_t("réponse Redis illisible : %r") % (t + reste)[:40])
 
 
 _ECHAPPEMENTS_REDIS = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "a": "\a", "\\": "\\", '"': '"'}
@@ -4709,7 +6408,7 @@ def decouper_ligne_redis(ligne):
         while True:
             if i >= n:
                 if entre:
-                    raise ErreurOutil("Guillemet non fermé : %s" % ligne.strip()[:200])
+                    raise ErreurOutil(_t("Guillemet non fermé : %s") % ligne.strip()[:200])
                 break
             c = ligne[i]
             if entre:
@@ -4729,7 +6428,7 @@ def decouper_ligne_redis(ligne):
                 if c == entre:
                     i += 1
                     if i < n and not ligne[i].isspace():
-                        raise ErreurOutil("Après un guillemet fermant, il faut un espace : %s" % ligne.strip()[:200])
+                        raise ErreurOutil(_t("Après un guillemet fermant, il faut un espace : %s") % ligne.strip()[:200])
                     break
                 arg += c.encode("utf-8")
                 i += 1
@@ -4755,7 +6454,7 @@ def analyser_commandes_redis(texte):
         if args:
             commandes.append(args)
     if len(commandes) > 500:
-        raise ErreurOutil("Plus de 500 commandes à la fois : exécutez-les en plusieurs fois.")
+        raise ErreurOutil(_t("Plus de 500 commandes à la fois : exécutez-les en plusieurs fois."))
     return commandes
 
 
@@ -4816,24 +6515,24 @@ _REDIS_LECTURE_SOUS = {
 }
 
 _REDIS_INTERDITES = {
-    "SUBSCRIBE": "la connexion resterait à écouter le canal (utilisez redis-cli)",
-    "PSUBSCRIBE": "la connexion resterait à écouter le canal (utilisez redis-cli)",
-    "SSUBSCRIBE": "la connexion resterait à écouter le canal (utilisez redis-cli)",
-    "UNSUBSCRIBE": "pas d'abonnement dans l'outil", "PUNSUBSCRIBE": "pas d'abonnement dans l'outil",
-    "SUNSUBSCRIBE": "pas d'abonnement dans l'outil",
-    "MONITOR": "la connexion resterait à recopier tout le trafic du serveur (utilisez redis-cli)",
-    "SYNC": "commande de réplication", "PSYNC": "commande de réplication", "REPLCONF": "commande de réplication",
-    "AUTH": "l'identité est celle du compte choisi à la connexion (journal d'audit)",
-    "HELLO": "l'outil parle le protocole RESP2, avec le compte choisi à la connexion",
-    "RESET": "l'outil gère l'état de la connexion (base courante, compte)",
-    "QUIT": "fermez l'onglet",
-    "WATCH": "une surveillance de clé ne peut pas durer d'une exécution à l'autre : MULTI … EXEC dans la même "
-             "exécution suffit",
-    "UNWATCH": "pas de WATCH dans l'outil",
+    "SUBSCRIBE": _n("la connexion resterait à écouter le canal (utilisez redis-cli)"),
+    "PSUBSCRIBE": _n("la connexion resterait à écouter le canal (utilisez redis-cli)"),
+    "SSUBSCRIBE": _n("la connexion resterait à écouter le canal (utilisez redis-cli)"),
+    "UNSUBSCRIBE": _n("pas d'abonnement dans l'outil"), "PUNSUBSCRIBE": _n("pas d'abonnement dans l'outil"),
+    "SUNSUBSCRIBE": _n("pas d'abonnement dans l'outil"),
+    "MONITOR": _n("la connexion resterait à recopier tout le trafic du serveur (utilisez redis-cli)"),
+    "SYNC": _n("commande de réplication"), "PSYNC": _n("commande de réplication"), "REPLCONF": _n("commande de réplication"),
+    "AUTH": _n("l'identité est celle du compte choisi à la connexion (journal d'audit)"),
+    "HELLO": _n("l'outil parle le protocole RESP2, avec le compte choisi à la connexion"),
+    "RESET": _n("l'outil gère l'état de la connexion (base courante, compte)"),
+    "QUIT": _n("fermez l'onglet"),
+    "WATCH": _n("une surveillance de clé ne peut pas durer d'une exécution à l'autre : MULTI … EXEC dans la même "
+             "exécution suffit"),
+    "UNWATCH": _n("pas de WATCH dans l'outil"),
 }
-_REDIS_INTERDITES_SOUS = {("CLIENT", "REPLY"): "la connexion ne répondrait plus",
-                          ("CLIENT", "TRACKING"): "messages poussés que l'outil n'attend pas",
-                          ("CLIENT", "CACHING"): "messages poussés que l'outil n'attend pas"}
+_REDIS_INTERDITES_SOUS = {("CLIENT", "REPLY"): _n("la connexion ne répondrait plus"),
+                          ("CLIENT", "TRACKING"): _n("messages poussés que l'outil n'attend pas"),
+                          ("CLIENT", "CACHING"): _n("messages poussés que l'outil n'attend pas")}
 
 _REDIS_DANGER = {"FLUSHDB", "FLUSHALL", "SWAPDB", "SHUTDOWN", "DEBUG", "REPLICAOF", "SLAVEOF", "FAILOVER",
                  "CONFIG SET", "CONFIG RESETSTAT", "CONFIG REWRITE", "SCRIPT FLUSH", "FUNCTION FLUSH",
@@ -4904,14 +6603,15 @@ def verifier_redis_permise(commandes):
         nom, sous = nom_commande_redis(args)
         raison = _REDIS_INTERDITES.get(nom) or _REDIS_INTERDITES_SOUS.get((nom, sous))
         if raison:
-            raise ErreurOutil("%s n'est pas possible dans l'outil : %s." % (type_commande_redis(args), raison))
+            raison = _t(raison)
+            raise ErreurOutil(_t("%s n'est pas possible dans l'outil : %s.") % (type_commande_redis(args), raison))
         if nom == "MULTI":
             ouvert = True
         elif nom in ("EXEC", "DISCARD"):
             ouvert = False
     if ouvert:
-        raise ErreurOutil("MULTI sans EXEC (ni DISCARD) dans la même exécution : la connexion resterait en "
-                          "transaction. Sélectionnez tout le bloc MULTI … EXEC.")
+        raise ErreurOutil(_t("MULTI sans EXEC (ni DISCARD) dans la même exécution : la connexion resterait en "
+                          "transaction. Sélectionnez tout le bloc MULTI … EXEC."))
 
 
 def verifier_redis_lecture(commandes):
@@ -4919,8 +6619,8 @@ def verifier_redis_lecture(commandes):
         nom, sous = nom_commande_redis(args)
         if nom in _REDIS_LECTURE or sous in _REDIS_LECTURE_SOUS.get(nom, ()):
             continue
-        raise RefusLectureSeule("Lecture seule : %s refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous "
-                                "devez vraiment modifier la base." % type_commande_redis(args))
+        raise RefusLectureSeule(_t("Lecture seule : %s refusé.\nCochez « Autoriser l'écriture » pour cet onglet si vous "
+                                "devez vraiment modifier la base.") % type_commande_redis(args))
 
 
 def slot_redis(cle):
@@ -4991,7 +6691,7 @@ def texte_redis(v):
         except UnicodeDecodeError:
             t = "".join(chr(o) if 32 <= o < 127 and o != 0x5C else "\\x%02x" % o for o in b)
         if isinstance(v, OctetsTronques):
-            t += "… (tronqué : %d octets en tout)" % v.taille
+            t += _t("… (tronqué : %d octets en tout)") % v.taille
         return t
     return v
 
@@ -5010,7 +6710,7 @@ def chemin_vers_cle(t):
         try:
             return bytes.fromhex(t[2:])
         except ValueError:
-            raise ErreurOutil("Clé illisible.")
+            raise ErreurOutil(_t("Clé illisible."))
     return t[2:].encode("utf-8") if t.startswith("t:") else t.encode("utf-8")
 
 
@@ -5089,7 +6789,7 @@ def resultat_redis(args, rep, limite, duree=0.0, tronque=False, note=""):
     if isinstance(rep, (int, float)):
         texte = "(integer) %s" % rep if isinstance(rep, int) else str(rep)
         if nom in _REDIS_LECTURE or sous in _REDIS_LECTURE_SOUS.get(nom, ()):
-            return fin(Resultat(["valeur"], [[rep]], texte, duree=duree))
+            return fin(Resultat([_t("valeur")], [[rep]], texte, duree=duree))
         r = Resultat(message=texte, duree=duree)        # écriture : compte rendu, pas une lecture (journal)
         if isinstance(rep, int) and nom in _REDIS_COMPTE_TOUCHES:
             r.lignes_concernees = rep
@@ -5098,62 +6798,62 @@ def resultat_redis(args, rep, limite, duree=0.0, tronque=False, note=""):
         texte = texte_redis(rep)
         if nom == "INFO":
             lignes = [list(x) for x in analyser_info_redis(rep)]
-            return fin(Resultat(["section", "clé", "valeur"], lignes, "%d valeur(s)" % len(lignes), False, "", duree))
+            return fin(Resultat(["section", _t("clé"), _t("valeur")], lignes, _t("%d valeur(s)") % len(lignes), False, "", duree))
         if cmd in ("CLIENT LIST", "CLIENT INFO"):
             docs = [dict(m.split("=", 1) for m in l.split() if "=" in m) for l in texte.splitlines() if l.strip()]
             colonnes, lignes = _tableau_documents(docs, [])
-            return fin(Resultat(colonnes, lignes, "%d client(s)" % len(lignes), False, "", duree))
+            return fin(Resultat(colonnes, lignes, _t("%d client(s)") % len(lignes), False, "", duree))
         if cmd == "CLUSTER NODES":
-            noms = ["id", "adresse", "rôles", "maître", "ping_envoyé", "pong_reçu", "époque", "lien", "slots"]
+            noms = ["id", "adresse", _t("rôles"), _t("maître"), _t("ping_envoyé"), _t("pong_reçu"), _t("époque"), "lien", "slots"]
             for l in texte.splitlines():
                 m = l.split()
                 if m:
                     lignes.append(m[:8] + [" ".join(m[8:])])
-            return fin(Resultat(noms, lignes, "%d nœud(s)" % len(lignes), False, "", duree))
+            return fin(Resultat(noms, lignes, _t("%d nœud(s)") % len(lignes), False, "", duree))
         if nom in ("MEMORY", "LATENCY", "CLUSTER") and "\n" in texte:
             lignes = [[l] for l in texte.splitlines()]
-            return fin(Resultat(["ligne"], lignes, "", False, "", duree))
+            return fin(Resultat([_t("ligne")], lignes, "", False, "", duree))
         t = texte.strip()
         if t[:1] in "{[":
             try:
                 json_texte = json.dumps(json.loads(t), indent=2, ensure_ascii=False)
             except ValueError:
                 json_texte = ""
-        message = "%d octet(s)" % (rep.taille if isinstance(rep, OctetsTronques) else len(rep))
-        return fin(Resultat(["valeur"], [[texte]], message, False, json_texte, duree))
+        message = _t("%d octet(s)") % (rep.taille if isinstance(rep, OctetsTronques) else len(rep))
+        return fin(Resultat([_t("valeur")], [[texte]], message, False, json_texte, duree))
     if not isinstance(rep, list):
-        return fin(Resultat(["valeur"], [[cellule_redis(rep)]], "", False, "", duree))
+        return fin(Resultat([_t("valeur")], [[cellule_redis(rep)]], "", False, "", duree))
 
     json_texte = json.dumps(vers_json_redis(rep), indent=2, ensure_ascii=False)
     paires = None
     if nom in ("SCAN", "SSCAN", "HSCAN", "ZSCAN") and len(rep) == 2 and isinstance(rep[1], list):
         curseur = texte_redis(rep[0])
-        message = "curseur suivant : %s%s" % (curseur, " (parcours terminé)" if curseur == "0"
-                                              else " (relancez avec ce curseur pour la suite)")
+        message = _t("curseur suivant : %s%s") % (curseur, _t(" (parcours terminé)") if curseur == "0"
+                                              else _t(" (relancez avec ce curseur pour la suite)"))
         rep = rep[1]
         if nom == "HSCAN":
-            paires = ("champ", "valeur")
+            paires = (_t("champ"), _t("valeur"))
         elif nom == "ZSCAN":
-            paires = ("membre", "score")
+            paires = (_t("membre"), "score")
         else:
-            colonnes = ["clé" if nom == "SCAN" else "membre"]
+            colonnes = [_t("clé") if nom == "SCAN" else _t("membre")]
             lignes = [[cellule_redis(x)] for x in rep]
     elif nom == "HGETALL" or cmd == "MEMORY STATS" or (nom == "HRANDFIELD" and "WITHVALUES" in maj):
-        paires = ("champ", "valeur")
+        paires = (_t("champ"), _t("valeur"))
     elif cmd == "CONFIG GET":
-        paires = ("paramètre", "valeur")
+        paires = (_t("paramètre"), _t("valeur"))
     elif "WITHSCORES" in maj or nom in ("ZPOPMIN", "ZPOPMAX"):
-        paires = ("membre", "score")
+        paires = (_t("membre"), "score")
     elif cmd == "XINFO STREAM" and "FULL" not in maj:
-        paires = ("champ", "valeur")
+        paires = (_t("champ"), _t("valeur"))
     elif nom in ("KEYS", "SMEMBERS", "SINTER", "SUNION", "SDIFF", "SRANDMEMBER", "HKEYS"):
-        colonnes = ["champ" if nom == "HKEYS" else "clé" if nom == "KEYS" else "membre"]
+        colonnes = [_t("champ") if nom == "HKEYS" else _t("clé") if nom == "KEYS" else _t("membre")]
         lignes = [[cellule_redis(x)] for x in rep]
     elif nom in ("MGET", "JSON.MGET", "HMGET", "SMISMEMBER", "ZMSCORE"):
         noms = {"MGET": args[1:], "JSON.MGET": args[1:-1], "HMGET": args[2:], "SMISMEMBER": args[2:],
                 "ZMSCORE": args[2:]}.get(nom, args[1:])
-        entete = {"HMGET": "champ", "SMISMEMBER": "membre", "ZMSCORE": "membre"}.get(nom, "clé")
-        colonnes = [entete, "valeur"]
+        entete = {"HMGET": _t("champ"), "SMISMEMBER": _t("membre"), "ZMSCORE": _t("membre")}.get(nom, _t("clé"))
+        colonnes = [entete, _t("valeur")]
         lignes = [[texte_redis(n), cellule_redis(v)] for n, v in zip(noms, rep)]
     elif nom in ("XRANGE", "XREVRANGE"):
         docs = []
@@ -5164,7 +6864,7 @@ def resultat_redis(args, rep, limite, duree=0.0, tronque=False, note=""):
                     d[texte_redis(k)] = cellule_redis(v)
                 docs.append(d)
         colonnes, lignes = _tableau_documents(docs, ["id"])
-        message = "%d entrée(s)" % len(lignes)
+        message = _t("%d entrée(s)") % len(lignes)
     elif nom in ("XREAD", "XREADGROUP"):
         docs = []
         for flux in rep:
@@ -5176,12 +6876,12 @@ def resultat_redis(args, rep, limite, duree=0.0, tronque=False, note=""):
                             d[texte_redis(k)] = cellule_redis(v)
                         docs.append(d)
         colonnes, lignes = _tableau_documents(docs, ["flux", "id"])
-        message = "%d entrée(s)" % len(lignes)
+        message = _t("%d entrée(s)") % len(lignes)
     elif cmd in ("XINFO GROUPS", "XINFO CONSUMERS") and all(isinstance(x, list) for x in rep):
         docs = [{texte_redis(k): cellule_redis(v) for k, v in _paires(x)} for x in rep]
         colonnes, lignes = _tableau_documents(docs, [])
     else:
-        colonnes = ["#", "valeur"]
+        colonnes = ["#", _t("valeur")]
         lignes = [[k + 1, cellule_redis(x)] for k, x in enumerate(rep)]
     if paires:
         colonnes = list(paires)
@@ -5194,7 +6894,7 @@ def resultat_redis(args, rep, limite, duree=0.0, tronque=False, note=""):
             json_texte = ""
     if len(lignes) > limite:
         lignes, tronque = lignes[:limite], True
-    message = message or "%d élément(s)" % len(lignes)
+    message = message or _t("%d élément(s)") % len(lignes)
     return fin(Resultat(colonnes, lignes, message, tronque, json_texte, duree))
 
 
@@ -5225,7 +6925,7 @@ class ConnecteurRedis(Connecteur):
     def ouvrir(self):
         b = self.base
         if not b.hotes:
-            raise ErreurOutil("Adresse Redis inconnue pour cette base.")
+            raise ErreurOutil(_t("Adresse Redis inconnue pour cette base."))
         h, p = b.hotes[0]
         self.principal = (h, int(p or 6379))
         self.autoriser_hotes()
@@ -5243,12 +6943,12 @@ class ConnecteurRedis(Connecteur):
                 info = {k: v for _s, k, v in analyser_info_redis(rep)}
             mode = info.get("redis_mode", "standalone")
             if mode == "sentinel":
-                raise ErreurOutil("%s:%s est un Sentinel Redis, pas un serveur de données : connectez-vous au maître "
-                                  "(son adresse : SENTINEL GET-MASTER-ADDR-BY-NAME dans redis-cli)." % self.principal)
+                raise ErreurOutil(_t("%s:%s est un Sentinel Redis, pas un serveur de données : connectez-vous au maître "
+                                  "(son adresse : SENTINEL GET-MASTER-ADDR-BY-NAME dans redis-cli).") % self.principal)
             self.cluster = mode == "cluster"
             nom = "Valkey" if (info.get("server_name") == "valkey" or "valkey_version" in info) else "Redis"
             self.version = "%s %s%s" % (nom, info.get("valkey_version") or info.get("redis_version") or "?",
-                                        " (cluster)" if self.cluster else "")
+                                        _t(" (cluster)") if self.cluster else "")
             if self.cluster:
                 self.base_courante = "0"
                 self._lire_slots(client)
@@ -5263,7 +6963,7 @@ class ConnecteurRedis(Connecteur):
             if isinstance(r, ErreurReponseRedis) and nomme and "wrong number of arguments" in r.lower():
                 r = self._brut(client, [b"AUTH", mdp])            # Redis 5 : mot de passe seul, sans ACL
             if isinstance(r, ErreurReponseRedis):
-                raise ErreurOutil("Redis refuse les identifiants de %s : %s" % (util or "default", r))
+                raise ErreurOutil(_t("Redis refuse les identifiants de %s : %s") % (util or "default", r))
         self._brut(client, [b"CLIENT", b"SETNAME", NOM_CLIENT_REDIS])   # visible dans CLIENT LIST ; refus sans gravité
 
     def _brut(self, client, args):
@@ -5303,9 +7003,9 @@ class ConnecteurRedis(Connecteur):
         except Exception as e:
             self._oublier(client)
             if self.coupe:
-                raise ErreurOutil("Commande interrompue. La connexion est rouverte à la commande suivante.")
+                raise ErreurOutil(_t("Commande interrompue. La connexion est rouverte à la commande suivante."))
             if isinstance(e, (OSError, ConnectionError, ValueError)):
-                raise ErreurOutil("Connexion Redis perdue (%s) : elle est rouverte à la commande suivante."
+                raise ErreurOutil(_t("Connexion Redis perdue (%s) : elle est rouverte à la commande suivante.")
                                   % message_erreur(e))
             raise
         finally:
@@ -5321,7 +7021,7 @@ class ConnecteurRedis(Connecteur):
         self.coupe = True
         c = self.actif
         if c is None:
-            raise ErreurOutil("Aucune commande en cours.")
+            raise ErreurOutil(_t("Aucune commande en cours."))
         c.couper()
 
     def fermer(self):
@@ -5346,7 +7046,7 @@ class ConnecteurRedis(Connecteur):
     def _lire_slots(self, client=None):
         rep = self._appel(client or self._client(self.principal), [b"CLUSTER", b"SLOTS"])
         if isinstance(rep, ErreurReponseRedis):
-            raise ErreurOutil("Redis Cluster : CLUSTER SLOTS refusé (%s)." % rep)
+            raise ErreurOutil(_t("Redis Cluster : CLUSTER SLOTS refusé (%s).") % rep)
         slots, refus = [], []
         for plage in rep or []:
             if not isinstance(plage, list) or len(plage) < 3 or not isinstance(plage[2], list):
@@ -5356,7 +7056,7 @@ class ConnecteurRedis(Connecteur):
                 refus.append(adresse)
             slots.append((int(plage[0]), int(plage[1]), adresse))
         if refus:
-            raise RefusReseau(refus, "nœuds annoncés par Redis Cluster")
+            raise RefusReseau(refus, _t("nœuds annoncés par Redis Cluster"))
         self.slots = sorted(slots)
 
     def _maitres(self):
@@ -5396,8 +7096,8 @@ class ConnecteurRedis(Connecteur):
                 return r
             cible = (self._hote_annonce(m.group(2).encode()), int(m.group(3)))
             if not self._autorise(cible):
-                raise ErreurOutil("Redis Cluster renvoie vers %s:%s, hôte que l'inventaire ne donne pas. Fermez l'onglet "
-                                  "et reconnectez-vous : l'outil proposera de l'autoriser." % cible)
+                raise ErreurOutil(_t("Redis Cluster renvoie vers %s:%s, hôte que l'inventaire ne donne pas. Fermez l'onglet "
+                                  "et reconnectez-vous : l'outil proposera de l'autoriser.") % cible)
             demander = m.group(1) == "ASK"
             if not demander:
                 try:
@@ -5482,7 +7182,7 @@ class ConnecteurRedis(Connecteur):
                 for a in self._maitres():
                     n = self._commande([b"DBSIZE"], a)
                     total += n if isinstance(n, int) else 0
-                return [Noeud("db0", "base", ("0",), "%d clé(s) · %d maître(s) · base courante"
+                return [Noeud("db0", "base", ("0",), _t("%d clé(s) · %d maître(s) · base courante")
                               % (total, len(self._maitres())))]
             rep = self._commande([b"INFO", b"keyspace"])
             comptes = {}
@@ -5492,8 +7192,8 @@ class ConnecteurRedis(Connecteur):
                     if k.startswith("db") and k[2:].isdigit() and m:
                         comptes[int(k[2:])] = int(m.group(1))
             indices = sorted(set(comptes) | {int(self.base_courante)})
-        return [Noeud("db%d" % i, "base", (str(i),), "%d clé(s)%s" % (comptes.get(i, 0),
-                      " · base courante" if str(i) == self.base_courante else "")) for i in indices]
+        return [Noeud("db%d" % i, "base", (str(i),), _t("%d clé(s)%s") % (comptes.get(i, 0),
+                      _t(" · base courante") if str(i) == self.base_courante else "")) for i in indices]
 
     def enfants(self, noeud):
         if noeud.genre not in ("base", "prefixe") or not noeud.chemin:
@@ -5521,14 +7221,14 @@ class ConnecteurRedis(Connecteur):
                 if db != courante:
                     self._choisir_base(courante)
         noeuds = [Noeud(texte_redis(seg), "prefixe", (db, cle_vers_chemin(prefixe + seg)),
-                        ("%d clé(s)" % n) if complet else ("%d+ clé(s)" % n))
+                        (_t("%d clé(s)") % n) if complet else (_t("%d+ clé(s)") % n))
                   for seg, n in sorted(groupes.items())]
         for k in feuilles:
             noeuds.append(Noeud(texte_redis(k[len(prefixe):]) or texte_redis(k), "cle", (db, cle_vers_chemin(k)),
                                 types.get(k, ""), True))
         if not complet:
-            noeuds.append(Noeud("… parcours limité à %d clés" % MAX_CLES_ARBRE_REDIS, "info", (),
-                                "KEYS motif* pour chercher plus loin", True))
+            noeuds.append(Noeud(_t("… parcours limité à %d clés") % MAX_CLES_ARBRE_REDIS, "info", (),
+                                _t("KEYS motif* pour chercher plus loin"), True))
         return noeuds
 
     def requete_pour(self, noeud, genre="select"):
@@ -5555,9 +7255,9 @@ class ConnecteurRedis(Connecteur):
         return (modele % c) + ("\nTTL %s" % c if genre != "count" else "")
 
     def exemple(self):
-        return ("# %s · lecture seule · base %s\n# Une commande par ligne : Entrée (⌘ ou Ctrl) exécute la ligne sous le "
+        return (_t("# %s · lecture seule · base %s\n# Une commande par ligne : Entrée (⌘ ou Ctrl) exécute la ligne sous le "
                 "curseur ou la sélection ;\n# avec Maj, tout l'éditeur. KEYS est exécuté par SCAN (le serveur n'est "
-                "pas bloqué).\nINFO keyspace\nSCAN 0 COUNT 100\n" % (self.version, self.base_courante))
+                "pas bloqué).\nINFO keyspace\nSCAN 0 COUNT 100\n") % (self.version, self.base_courante))
 
     def avertissement(self, texte):
         if not self.ecriture:
@@ -5570,17 +7270,17 @@ class ConnecteurRedis(Connecteur):
                   if type_commande_redis(a) in _REDIS_DANGER or nom_commande_redis(a)[0] in _REDIS_DANGER]
         if not graves:
             return ""
-        return ("Commande qui touche toute la base ou le serveur Redis (%s) :\n  %s\n\nElle est immédiate, sans retour "
-                "possible. Continuer ?" % (self.base.nom, "\n  ".join(sorted(set(graves)))))
+        return (_t("Commande qui touche toute la base ou le serveur Redis (%s) :\n  %s\n\nElle est immédiate, sans retour "
+                "possible. Continuer ?") % (self.base.nom, "\n  ".join(sorted(set(graves)))))
 
     # --- exécution ---
     def executer(self, texte, limite):
         commandes = analyser_commandes_redis(texte)
         if not commandes:
-            raise ErreurOutil("Aucune commande à exécuter.")
+            raise ErreurOutil(_t("Aucune commande à exécuter."))
         verifier_redis_permise(commandes)
         if self.cluster and any(nom_commande_redis(a)[0] == "MULTI" for a in commandes):
-            raise ErreurOutil("MULTI … EXEC n'est pas pris en charge par l'outil sur un Redis Cluster.")
+            raise ErreurOutil(_t("MULTI … EXEC n'est pas pris en charge par l'outil sur un Redis Cluster."))
         types = [type_commande_redis(a) for a in commandes]
         tables = sorted({f for a in commandes for f in cles_redis(a)})[:50]
         self.controler_lecture(types, lambda: verifier_redis_lecture(commandes), tables)
@@ -5601,7 +7301,7 @@ class ConnecteurRedis(Connecteur):
                             self._commande([b"DISCARD"])
                         except Exception:
                             pass
-                    raise ErreurOutil("%s%s" % (e, "\n\n(%d commande(s) exécutée(s) avant celle-ci)" % n if n else ""))
+                    raise ErreurOutil("%s%s" % (e, _t("\n\n(%d commande(s) exécutée(s) avant celle-ci)") % n if n else ""))
             nom = nom_commande_redis(args)[0]
             en_multi = (en_multi or nom == "MULTI") and nom not in ("EXEC", "DISCARD")
             if len(commandes) > 1 and (not r.colonnes or (len(r.colonnes) == 1 and len(r.lignes) == 1
@@ -5612,8 +7312,8 @@ class ConnecteurRedis(Connecteur):
             else:
                 resultats.append(r)
         if simples:
-            r = Resultat(["#", "commande", "réponse"], simples, "%d commande(s)" % len(commandes))
-            r.titre = "Réponses"
+            r = Resultat(["#", _t("commande"), _t("réponse")], simples, _t("%d commande(s)") % len(commandes))
+            r.titre = _t("Réponses")
             if touchees:
                 r.lignes_concernees = sum(touchees)
             resultats.insert(0, r)
@@ -5630,13 +7330,13 @@ class ConnecteurRedis(Connecteur):
         if nom == "KEYS" and len(args) == 2:
             cles, complet = self._scan(args[1], limite)
             return resultat_redis(args, cles, limite, time.time() - t0, not complet,
-                                  "KEYS exécuté par SCAN (le serveur n'est pas bloqué)")
+                                  _t("KEYS exécuté par SCAN (le serveur n'est pas bloqué)"))
         if nom in ("SMEMBERS", "HGETALL") and len(args) == 2:
             plat, tronque = self._parcourir(nom, args[1], limite)
             if isinstance(plat, ErreurReponseRedis):
                 raise ErreurOutil("(error) %s" % plat)
             return resultat_redis(args, plat, limite, time.time() - t0, tronque,
-                                  "lu par %s" % ("HSCAN" if nom == "HGETALL" else "SSCAN"))
+                                  _t("lu par %s") % ("HSCAN" if nom == "HGETALL" else "SSCAN"))
         envoi = list(args)
         if nom in ("LRANGE", "ZRANGE", "ZREVRANGE") and len(args) >= 4 and not ({"BYSCORE", "BYLEX", "LIMIT"} & set(maj)):
             debut, fin = _entier_redis(args[2]), _entier_redis(args[3])
@@ -5662,11 +7362,11 @@ class ConnecteurRedis(Connecteur):
 def aide_erreur_redis(texte):
     t = str(texte or "")
     if t.startswith("NOPERM"):
-        return "\nLe compte n'a pas le droit d'exécuter cette commande (ACL Redis)."
+        return _t("\nLe compte n'a pas le droit d'exécuter cette commande (ACL Redis).")
     if t.startswith("CROSSSLOT"):
-        return "\nRedis Cluster : toutes les clés d'une même commande doivent être dans le même slot (étiquette {…})."
+        return _t("\nRedis Cluster : toutes les clés d'une même commande doivent être dans le même slot (étiquette {…}).")
     if t.startswith("WRONGTYPE"):
-        return "\nTYPE clé donne le type de la valeur, et donc les commandes qui s'y appliquent."
+        return _t("\nTYPE clé donne le type de la valeur, et donc les commandes qui s'y appliquent.")
     return ""
 
 
@@ -5683,7 +7383,7 @@ def base_redis_depuis(details, base):
     if _vrai(details.get("tls")):
         base.options["tls"] = "true"
     if _vrai(details.get("insecure_tls")):
-        base.notes.append("Vault ne vérifie pas le certificat (insecure_tls) ; l'outil le vérifie toujours.")
+        base.notes.append(_t("Vault ne vérifie pas le certificat (insecure_tls) ; l'outil le vérifie toujours."))
 
 
 def connecteur_pour(base, utilisateur, mdp, reglages, net):
@@ -5691,9 +7391,9 @@ def connecteur_pour(base, utilisateur, mdp, reglages, net):
                "mongo": ConnecteurMongo, "elastic": ConnecteurElastic, "redis": ConnecteurRedis}
     cls = classes.get(base.moteur)
     if cls is None:
-        raise ErreurOutil("Moteur non pris en charge : %s" % base.libelle_moteur)
+        raise ErreurOutil(_t("Moteur non pris en charge : %s") % base.libelle_moteur)
     if not base.hotes and not base.url_es:
-        raise ErreurOutil("Adresse de la base inconnue (configuration illisible dans Vault).")
+        raise ErreurOutil(_t("Adresse de la base inconnue (configuration illisible dans Vault)."))
     return cls(base, utilisateur, mdp, reglages, net)
 
 
@@ -5789,10 +7489,10 @@ def noeud_json(n, conn=None):
 
 def noeud_depuis_json(d):
     if not isinstance(d, dict) or d.get("genre") not in GENRES_NOEUDS:
-        raise ErreurOutil("Objet inconnu.")
+        raise ErreurOutil(_t("Objet inconnu."))
     chemin = d.get("chemin") or []
     if not isinstance(chemin, list) or len(chemin) > 6 or not all(isinstance(x, str) for x in chemin):
-        raise ErreurOutil("Objet inconnu.")
+        raise ErreurOutil(_t("Objet inconnu."))
     return Noeud(str(d.get("nom") or ""), d["genre"], chemin, str(d.get("info") or ""), bool(d.get("feuille")))
 
 
@@ -5827,26 +7527,26 @@ class Onglet:
         transac = e and c.langage == "sql"
         bandeau = ""
         if e:
-            bandeau = ("Écriture autorisée sur %s avec le compte %s : les requêtes modifient réellement la base "
-                       "(journal d'audit : %s)." % (self.base.nom, c.utilisateur, FICHIER_JOURNAL))
+            bandeau = (_t("Écriture autorisée sur %s avec le compte %s : les requêtes modifient réellement la base "
+                       "(journal d'audit : %s).") % (self.base.nom, c.utilisateur, FICHIER_JOURNAL))
             if transac:
-                bandeau += (" Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s. Une "
-                            "exécution en erreur est annulée en entier, la transaction continue."
-                            % (" — modifications en attente" if c.en_transaction else ""))
-        courant = (" · base : %s" % c.base_courante) if c.base_courante else ""
+                bandeau += (_t(" Transaction manuelle : rien n'est enregistré avant « Valider (COMMIT) »%s. Une "
+                            "exécution en erreur est annulée en entier, la transaction continue.")
+                            % (_t(" — modifications en attente") if c.en_transaction else ""))
+        courant = (_t(" · base : %s") % c.base_courante) if c.base_courante else ""
         if c.dialecte == "oracle" and getattr(c, "schema", ""):
-            courant += " · schéma : %s" % c.schema
-        question = ("Autoriser l'écriture sur %s (%s) avec le compte %s ?\n\n"
+            courant += _t(" · schéma : %s") % c.schema
+        question = (_t("Autoriser l'écriture sur %s (%s) avec le compte %s ?\n\n"
                     "Les requêtes pourront modifier ou supprimer des données réelles.%s\n\n"
                     "L'autorisation ne vaut que pour cet onglet. Elle est inscrite au journal d'audit "
                     "(%s, à côté du script) avec votre identité (Vault, ou le compte de la base sans Vault), le "
                     "namespace et le compte de la base, "
-                    "comme le type de chaque requête."
-                    % (self.base.nom, self.base.libelle_moteur, c.utilisateur,
-                       "\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution "
-                       "en erreur est annulée en entier et la transaction continue : pas besoin de décocher."
+                    "comme le type de chaque requête.")
+                    % (self.base.nom, _t(self.base.libelle_moteur), c.utilisateur,
+                       _t("\nSQL : transaction manuelle, rien n'est enregistré avant « Valider (COMMIT) ». Une exécution "
+                       "en erreur est annulée en entier et la transaction continue : pas besoin de décocher.")
                        if c.langage == "sql" else
-                       "\nMongoDB, Elasticsearch et Redis n'ont pas de transaction : chaque modification est immédiate.",
+                       _t("\nMongoDB, Elasticsearch et Redis n'ont pas de transaction : chaque modification est immédiate."),
                        FICHIER_JOURNAL))
         return {"id": self.id, "titre": self.titre(), "moteur": self.base.moteur, "langage": c.langage,
                 "ecriture": e, "en_transaction": bool(c.en_transaction), "transac": transac, "occupe": self.occupe,
@@ -5866,6 +7566,7 @@ class Session:
         self.csrf = secrets.token_urlsafe(32)       # dans la page, renvoyé dans l'en-tête X-CSRF de chaque appel
         self.cree = self.vu = time.time()
         self.poste = ""                             # adresse IP du navigateur (journal d'audit)
+        self.langue = LANGUE_DEFAUT[0]              # « en » ou « fr » : choisie dans la page (cookie dbaas_langue)
         self.config = config
         self.net = net
         self.verrou = threading.RLock()
@@ -6000,9 +7701,9 @@ def entete_vault(S):
         return ""
     info = getattr(v, "info_jeton", None) or {}
     ttl = info.get("ttl")
-    jeton = (" · jeton valide encore %s" % duree_lisible(ttl)) if ttl else ""
-    ns = (" · namespace de départ %s" % v.ns_depart) if v.ns_depart else ""
-    autres = (" · + %d autre(s) Vault" % len(S.autres_vaults)) if S.autres_vaults else ""
+    jeton = (_t(" · jeton valide encore %s") % duree_lisible(ttl)) if ttl else ""
+    ns = (_t(" · namespace de départ %s") % v.ns_depart) if v.ns_depart else ""
+    autres = (_t(" · + %d autre(s) Vault") % len(S.autres_vaults)) if S.autres_vaults else ""
     return "Vault %s%s%s%s" % (v.hote, ns, jeton, autres)
 
 
@@ -6052,6 +7753,7 @@ def _lancer_travailleurs(S, gen):
 
 def _travailleur(S, gen):
     E = S
+    _LANGUE.valeur = S.langue                   # remarques de l'analyse dans la langue de la session
     reglages = reglages_analyse(S)
     while True:
         with E.verrou:
@@ -6088,9 +7790,9 @@ def texte_avancement(S):
     bases = [b for r in E.resultats.values() for b in r.bases]
     if E.faits < E.total:
         if not E.faits:
-            return "Analyse : 0/%d namespace(s)…" % E.total
-        return "Analyse : %d/%d namespaces · %d base(s) trouvée(s)…" % (E.faits, E.total, len(bases))
-    return "%d base(s), %d compte(s) dans %d namespace(s)" % (len(bases), sum(len(b.comptes) for b in bases), E.total)
+            return _t("Analyse : 0/%d namespace(s)…") % E.total
+        return _t("Analyse : %d/%d namespaces · %d base(s) trouvée(s)…") % (E.faits, E.total, len(bases))
+    return _t("%d base(s), %d compte(s) dans %d namespace(s)") % (len(bases), sum(len(b.comptes) for b in bases), E.total)
 
 
 # ----------------------------------------------------------------------
@@ -6106,14 +7808,14 @@ def base_inventaire_json(S, b):
     racine, version = getattr(vault, "base", ""), _version_ui(vault)
     comptes = []
     for k, c in enumerate(b.comptes):
-        libelle_origine = LIBELLES_ORIGINE.get(c.origine, c.origine)
+        libelle_origine = _t(LIBELLES_ORIGINE.get(c.origine, c.origine))
         comptes.append({
             "k": k, "libelle": c.libelle() or c.nom, "nom": c.nom, "utilisateur": c.utilisateur, "chemin": c.chemin,
             "origine": c.origine, "libelle_origine": libelle_origine, "type_court": libelle_origine.split(" (")[0],
             "connectable": c.connectable(),
             "infobulle": "%s\n%s%s" % (libelle_origine, c.chemin or c.nom, ("\n" + c.details) if c.details else ""),
             "url_vault": url_vault_ui(racine, b, c, version)})
-    return {"id": b.id, "nom": b.nom, "moteur": b.moteur, "libelle_moteur": b.libelle_moteur, "hote": b.hote_principal(),
+    return {"id": b.id, "nom": b.nom, "moteur": b.moteur, "libelle_moteur": _t(b.libelle_moteur), "hote": b.hote_principal(),
             "hote_aff": b.hote_principal() or b.url_es or "?",
             "infobulle": "%s\n%s" % (b.chemin_vault(), chaine_connexion(b)), "recherche": b.texte_recherche(),
             "chaine_copie": chaine_connexion(b, mdp=""), "chemin_vault": b.chemin_vault(), "source": b.source,
@@ -6138,20 +7840,20 @@ def inventaire_json(S):
 
 def texte_mdp(c):
     if c.origine == "admin":
-        return "non lisible"
+        return _t("non lisible")
     if c.origine == "dynamique":
-        return "généré à la connexion"
+        return _t("généré à la connexion")
     if c.a_mdp():
         return MASQUE
     return "absent"
 
 
 def infobulle_vault(base, c):
-    cible = {"statique": "identifiants du rôle statique (mot de passe lisible dans Vault)",
-             "dynamique": "page du rôle dynamique (« Generate credentials » crée un compte temporaire)"}
-    return "Ouvre dans le navigateur la page de Vault : %s." % (
+    cible = {"statique": _t("identifiants du rôle statique (mot de passe lisible dans Vault)"),
+             "dynamique": _t("page du rôle dynamique (« Generate credentials » crée un compte temporaire)")}
+    return _t("Ouvre dans le navigateur la page de Vault : %s.") % (
         cible.get(c.origine, "") if c is not None and base.source == "database" and c.origine in cible
-        else ("configuration de la connexion" if base.source == "database" else "secret KV"))
+        else (_t("configuration de la connexion") if base.source == "database" else _t("secret KV")))
 
 
 def etat_certificat_commun():
@@ -6160,9 +7862,9 @@ def etat_certificat_commun():
     if not os.path.lexists(chemin):
         return "absent"
     try:
-        return "%d certificat(s)" % lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
+        return _t("%d certificat(s)") % lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
     except ValueError as e:
-        return "illisible (%s)" % e
+        return _t("illisible (%s)") % e
 
 
 def etat_certificat_base(base):
@@ -6174,13 +7876,13 @@ def etat_certificat_base(base):
     if not chemin:
         return {"fichier": "", "present": False, "detail": ""}
     if not os.path.lexists(chemin):
-        return {"fichier": affiche, "present": False, "detail": "aucun certificat déposé"}
+        return {"fichier": affiche, "present": False, "detail": _t("aucun certificat déposé")}
     try:
         n = lire_certificats_fichier(chemin).count("BEGIN CERTIFICATE")
         date = datetime.datetime.fromtimestamp(os.stat(chemin).st_mtime).strftime("%d/%m/%Y %H:%M")
-        return {"fichier": affiche, "present": True, "detail": "%d certificat(s), déposé le %s" % (n, date)}
+        return {"fichier": affiche, "present": True, "detail": _t("%d certificat(s), déposé le %s") % (n, date)}
     except (ValueError, OSError) as e:
-        return {"fichier": affiche, "present": True, "detail": "illisible : %s" % e}
+        return {"fichier": affiche, "present": True, "detail": _t("illisible : %s") % e}
 
 
 def ligne_tls(S, base):
@@ -6192,23 +7894,23 @@ def ligne_tls(S, base):
         utilise = demande
         if config.get("verifierTlsBases") and demande in ("require", "verify-ca"):
             utilise = "verify-full"
-        morceaux.append("sslmode %s" % (demande if demande == utilise else "%s (Vault) → %s" % (demande, utilise)))
+        morceaux.append(_t("sslmode %s") % (demande if demande == utilise else _t("%s (Vault) → %s") % (demande, utilise)))
         if utilise not in ("verify-full", "verify-ca"):
-            morceaux.append("certificat non vérifié par libpq dans ce mode")
+            morceaux.append(_t("certificat non vérifié par libpq dans ce mode"))
     elif base.moteur == "oracle":
-        morceaux.append("TCPS (TLS)" if oracle_tcps(base) else "TCP sans TLS (protocole demandé par Vault)")
+        morceaux.append(_t("TCPS (TLS)") if oracle_tcps(base) else _t("TCP sans TLS (protocole demandé par Vault)"))
     elif base.moteur == "redis":
-        morceaux.append("TLS, certificat vérifié" if _vrai(base.options.get("tls")) else "sans TLS (Vault ne le demande pas)")
+        morceaux.append(_t("TLS, certificat vérifié") if _vrai(base.options.get("tls")) else _t("sans TLS (Vault ne le demande pas)"))
     elif base.moteur == "mssql":
-        morceaux.append(("chiffrement exigé (encrypt)" if mssql_chiffre(base.options)
-                         else "chiffrement par défaut de pymssql") + " · pymssql ne vérifie pas le certificat du serveur")
-    sources = ["trousseau du Mac"]
+        morceaux.append((_t("chiffrement exigé (encrypt)") if mssql_chiffre(base.options)
+                         else _t("chiffrement par défaut de pymssql")) + _t(" · pymssql ne vérifie pas le certificat du serveur"))
+    sources = [_t("trousseau du Mac")]
     commun = etat_certificat_commun()
     if commun != "absent":
         sources.append("%s/%s%s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN,
                                     "" if commun.endswith("certificat(s)") else " ILLISIBLE"))
     if config.get("caFile"):
-        sources.append("certificat d'entreprise")
+        sources.append(_t("certificat d'entreprise"))
     if base.ca_pem:
         sources.append(base.ca_source)
     etat = etat_certificat_base(base)
@@ -6216,14 +7918,14 @@ def ligne_tls(S, base):
         sources.append(etat["fichier"])
     if base.moteur != "mssql" and not (base.moteur == "oracle" and not oracle_tcps(base)) \
             and not (base.moteur == "redis" and not _vrai(base.options.get("tls"))):
-        morceaux.append("autorités : " + " + ".join(sources))
+        morceaux.append(_t("autorités : ") + " + ".join(sources))
     nom = (config.get("nomsTlsBases") or {}).get(base.cle_certificat()) or ""
     if nom:
-        morceaux.append("nom vérifié : %s" % nom)
+        morceaux.append(_t("nom vérifié : %s") % nom)
     return {"texte": " · ".join(morceaux), "fichier": etat["fichier"], "present": etat["present"],
             "detail": etat["detail"],
-            "infobulle": "Certificat d'autorité (public) fourni par le service DBaaS pour cette base.\nRangé dans %s "
-                         "à côté du script, rechargé à chaque connexion ; le site ne le sert jamais."
+            "infobulle": _t("Certificat d'autorité (public) fourni par le service DBaaS pour cette base.\nRangé dans %s "
+                         "à côté du script, rechargé à chaque connexion ; le site ne le sert jamais.")
                          % (etat["fichier"] or "cert/<namespace>/<base>.pem")}
 
 
@@ -6232,30 +7934,30 @@ def fiche_json(S, base):
     racine, version = getattr(vault, "base", ""), _version_ui(vault)
     lignes = []
     if base.vault is not None and base.vault is not S.vault:
-        lignes.append({"libelle": "Vault", "valeur": base.vault.base, "copier": base.vault.base})
-    lignes.append({"libelle": "Chemin Vault", "valeur": base.chemin_vault(), "copier": base.chemin_vault()})
+        lignes.append({"libelle": _t("Vault"), "valeur": base.vault.base, "copier": base.vault.base})
+    lignes.append({"libelle": _t("Chemin Vault"), "valeur": base.chemin_vault(), "copier": base.chemin_vault()})
     if base.hotes:
-        lignes.append({"libelle": "Hôte(s)", "valeur": base.hotes_texte()})
+        lignes.append({"libelle": _t("Hôte(s)"), "valeur": base.hotes_texte()})
     if base.base or base.sid:
-        libelle = {"oracle": "Service" if base.base else "SID", "elastic": "Index"}.get(base.moteur, "Base")
+        libelle = {"oracle": _t("Service") if base.base else "SID", "elastic": _t("Index")}.get(base.moteur, _t("Base"))
         lignes.append({"libelle": libelle, "valeur": base.base or base.sid})
     if base.options:
-        lignes.append({"libelle": "Options", "valeur": ", ".join("%s=%s" % kv for kv in sorted(base.options.items()))})
+        lignes.append({"libelle": _t("Options"), "valeur": ", ".join("%s=%s" % kv for kv in sorted(base.options.items()))})
     comptes, chaines, copies = [], {"-1": chaine_connexion(base, "")}, {"-1": chaine_connexion(base, "", mdp="")}
     for k, c in enumerate(base.comptes):
         chaines[str(k)] = chaine_connexion(base, c.utilisateur)
         copies[str(k)] = chaine_connexion(base, c.utilisateur, mdp="")
-        comptes.append({"k": k, "nom": c.nom, "utilisateur": c.utilisateur or "(généré à la connexion)",
-                        "type": LIBELLES_ORIGINE.get(c.origine, c.origine), "details": c.details or "",
+        comptes.append({"k": k, "nom": c.nom, "utilisateur": c.utilisateur or _t("(généré à la connexion)"),
+                        "type": _t(LIBELLES_ORIGINE.get(c.origine, c.origine)), "details": c.details or "",
                         "mdp": texte_mdp(c), "connectable": c.connectable(), "url_vault": url_vault_ui(racine, base, c, version),
                         "infobulle_vault": infobulle_vault(base, c)})
     ok = [c["k"] for c in comptes if c["connectable"]]
-    return {"id": base.id, "nom": base.nom, "moteur": base.moteur, "libelle_moteur": base.libelle_moteur,
+    return {"id": base.id, "nom": base.nom, "moteur": base.moteur, "libelle_moteur": _t(base.libelle_moteur),
             "hote_aff": base.hote_principal() or base.url_es or "?",
-            "sous_titre": "%s · namespace %s · %s" % (base.libelle_moteur, nom_ns(base.ns),
-                                                      "moteur database de Vault" if base.source == "database" else "secret KV"),
+            "sous_titre": _t("%s · namespace %s · %s") % (_t(base.libelle_moteur), nom_ns(base.ns),
+                                                      _t("moteur database de Vault") if base.source == "database" else _t("secret KV")),
             "lignes": lignes, "chaines": chaines, "copies": copies, "jdbc": chaine_connexion(base, jdbc=True),
-            "details": [[k, str(v)] for k, v in base.details.items() if v],
+            "details": [[_t(k), _t(v) if v in ("oui", "non") else str(v)] for k, v in base.details.items() if v],
             "tls": ligne_tls(S, base) if base.moteur in ("postgres", "mongo", "oracle", "elastic", "redis") else None,
             "notes": list(base.notes), "comptes": comptes,
             "compte_defaut": ok[0] if ok else (0 if comptes else None),
@@ -6276,11 +7978,11 @@ def _decoder_fichier(contenu_b64, nom):
     try:
         brut = base64.b64decode(str(contenu_b64 or ""), validate=True)
     except ValueError:
-        raise ValueError("Fichier illisible : %s" % nom)
+        raise ValueError(_t("Fichier illisible : %s") % nom)
     if not brut:
-        raise ValueError("Fichier vide : %s" % nom)
+        raise ValueError(_t("Fichier vide : %s") % nom)
     if len(brut) > TAILLE_CERTIFICAT_MAX:
-        raise ValueError("Fichier trop gros (2 Mo au plus) : %s" % nom)
+        raise ValueError(_t("Fichier trop gros (2 Mo au plus) : %s") % nom)
     return brut
 
 
@@ -6307,40 +8009,40 @@ def base_manuelle(v):
         if not t:
             return defaut
         if not t.isdigit() or not 0 < int(t) < 65536:
-            raise ValueError("Port invalide : %s" % t)
+            raise ValueError(_t("Port invalide : %s") % t)
         return int(t)
     m = texte("moteur")
     if m not in MOTEURS:
-        raise ValueError("Moteur inconnu.")
+        raise ValueError(_t("Moteur inconnu."))
     b = Base("", "manuel", "", "", "", m)
     if m == "elastic":
         u = urllib.parse.urlsplit(texte("url"))
         try:
             port_url = u.port
         except ValueError:
-            raise ValueError("Adresse attendue : https://hote:9200 (sans compte dans l'adresse).")
+            raise ValueError(_t("Adresse attendue : https://hote:9200 (sans compte dans l'adresse)."))
         if u.scheme not in ("https", "http") or not u.hostname or u.username or u.password \
                 or not _RE_HOTE_SAISI.match(u.hostname):
-            raise ValueError("Adresse attendue : https://hote:9200 (sans compte dans l'adresse).")
+            raise ValueError(_t("Adresse attendue : https://hote:9200 (sans compte dans l'adresse)."))
         b.url_es = "%s://%s%s" % (u.scheme, u.netloc, u.path.rstrip("/"))
         b.hotes = [(u.hostname, port_url or 9200)]
     elif m == "mongo":
         morceaux = [x.strip() for x in texte("hotes").split(",") if x.strip()]
         if not morceaux or not all(re.match(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_.\-]+)(:\d{1,5})?$", x) for x in morceaux):
-            raise ValueError("Hôtes attendus : hote1:27017,hote2:27017 (rien d'autre).")
+            raise ValueError(_t("Hôtes attendus : hote1:27017,hote2:27017 (rien d'autre)."))
         b.hotes = _hotes(",".join(morceaux), 27017)
         b.base = texte("source_auth") or "admin"
         b.options["authsource"] = b.base
         if texte("replica"):
             if not _RE_NOM_SAISI.match(texte("replica")):
-                raise ValueError("Nom de replica set invalide.")
+                raise ValueError(_t("Nom de replica set invalide."))
             b.options["replicaset"] = texte("replica")
         if v.get("tls"):
             b.options["tls"] = "true"
     else:
         h = texte("hote")
         if not h or not _RE_HOTE_SAISI.match(h):
-            raise ValueError("Hôte invalide : un nom de serveur ou une adresse IP, sans espace ni port.")
+            raise ValueError(_t("Hôte invalide : un nom de serveur ou une adresse IP, sans espace ni port."))
         if m == "postgres":
             b.hotes = [(h, port(5432))]
             b.base = texte("nom_base") or "postgres"
@@ -6351,7 +8053,7 @@ def base_manuelle(v):
             b.hotes = [(h, port(2484 if tcps else 1521))]
             valeur = texte("service")
             if not valeur or not _RE_VALEUR_TNS.match(valeur):
-                raise ValueError("Indiquez le nom de service ou le SID Oracle (lettres, chiffres, . _ $ # -).")
+                raise ValueError(_t("Indiquez le nom de service ou le SID Oracle (lettres, chiffres, . _ $ # -)."))
             if texte("genre_svc") == "sid":
                 b.sid = valeur
             else:
@@ -6367,14 +8069,14 @@ def base_manuelle(v):
             b.hotes = [(h, port(6379))]
             numero = texte("nom_base") or "0"
             if not numero.isdigit() or int(numero) > 100000:
-                raise ValueError("Base Redis : un numéro (0, 1, 2…).")
+                raise ValueError(_t("Base Redis : un numéro (0, 1, 2…)."))
             b.base = numero
             if v.get("tls"):
                 b.options["tls"] = "true"
         elif m == "mssql":
             inst = texte("instance")
             if inst and not _RE_NOM_SAISI.match(inst):
-                raise ValueError("Nom d'instance invalide.")
+                raise ValueError(_t("Nom d'instance invalide."))
             b.hotes = [(h, port(0 if inst else 1433))]
             if inst:
                 b.options["instance"] = inst
@@ -6383,11 +8085,11 @@ def base_manuelle(v):
                 b.options["encrypt"] = "true"
     ca = str(v.get("ca_contenu") or "")
     if ca and m != "mssql" and not (m == "redis" and not v.get("tls")):                              # joint à cette connexion, en mémoire, jamais rangé
-        nom = os.path.basename(str(v.get("ca_nom") or "le fichier joint"))[:200]
+        nom = os.path.basename(str(v.get("ca_nom") or _t("le fichier joint")))[:200]
         brut = _decoder_fichier(ca, nom)                 # ValueError : message dans la fenêtre
         b.ca_pem = certificats_depuis_octets(brut, nom)
-        b.ca_source = "fichier joint à cette connexion (%s)" % nom
-    b.nom = "%s (manuelle)" % (b.hote_principal() or b.url_es)
+        b.ca_source = _t("fichier joint à cette connexion (%s)") % nom
+    b.nom = _t("%s (manuelle)") % (b.hote_principal() or b.url_es)
     b.vault = None
     return b
 
@@ -6444,28 +8146,28 @@ def connecter(S, p):
     E = S
     base, compte, confirmations = p["base"], p["compte"], p.get("confirmations") or []
     if base.moteur == "inconnu":
-        return {"info": "%s : moteur non pris en charge par l'outil." % base.libelle_moteur}
+        return {"info": _t("%s : moteur non pris en charge par l'outil.") % _t(base.libelle_moteur)}
     vault = vault_de(S, base)
     if vault is None and base.source != "manuel":
-        raise ErreurOutil("Pas de connexion à Vault.")
+        raise ErreurOutil(_t("Pas de connexion à Vault."))
     if (vault is None or not vault.demo) and pilote(base.moteur) is None:
         return {"erreur": message_pilote_absent(base.moteur)}
     if not compte.connectable():
-        return {"info": "Le mot de passe de %s n'est pas lisible : choisissez un autre compte." % compte.libelle()}
+        return {"info": _t("Le mot de passe de %s n'est pas lisible : choisissez un autre compte.") % compte.libelle()}
     reglages = dict(E.config.data)
     if base.moteur == "elastic" and base.url_es.startswith("http://"):
         if "http" not in confirmations:
-            return {"question": "%s est en http : le mot de passe circulera en clair. Continuer ?" % base.url_es,
+            return {"question": _t("%s est en http : le mot de passe circulera en clair. Continuer ?") % base.url_es,
                     "drapeau": "http", "defaut": "non"}
         reglages["_http_ok"] = True
     identifiants, origine = p.get("identifiants"), p.get("origine")
     if identifiants is None and origine is not None:
         identifiants = (origine.conn.utilisateur, origine.conn._mdp)
     elif identifiants is None and compte.origine == "dynamique" and "dynamique" not in confirmations:
-        return {"question": "Vault va créer un compte temporaire sur %s (rôle %s%s).\n%s\n\nContinuer ?"
+        return {"question": _t("Vault va créer un compte temporaire sur %s (rôle %s%s).\n%s\n\nContinuer ?")
                 % (base.nom, compte.nom, ", " + compte.details if compte.details else "",
-                   "Il sera révoqué à la fermeture de l'onglet." if E.config.get("revoquerBaux")
-                   else "Il expirera à la fin de sa durée de vie."), "drapeau": "dynamique", "defaut": "oui"}
+                   _t("Il sera révoqué à la fermeture de l'onglet.") if E.config.get("revoquerBaux")
+                   else _t("Il expirera à la fin de sa durée de vie.")), "drapeau": "dynamique", "defaut": "oui"}
     try:
         c, bail, duree = ouvrir_connexion(S, vault, base, compte, identifiants, reglages, p.get("schema") or "",
                                           origine, p.get("base_courante"))
@@ -6475,23 +8177,23 @@ def connecter(S, p):
             E.reprises = {k: r for k, r in E.reprises.items() if r["quand"] > time.time() - 600}
             E.reprises[cle] = dict(p, refus=list(e.refus), quand=time.time())
         return {"reprise": cle, "refus": ["%s:%s" % r for r in e.refus],
-                "question": "Le serveur renvoie vers d'autres hôtes que %s (cluster, Oracle RAC…) :\n%s\n\n"
-                            "Les autoriser pour cette session ?" % (
-                                "celui saisi" if base.source == "manuel" else "ceux de l'inventaire",
+                "question": _t("Le serveur renvoie vers d'autres hôtes que %s (cluster, Oracle RAC…) :\n%s\n\n"
+                            "Les autoriser pour cette session ?") % (
+                                _t("celui saisi") if base.source == "manuel" else _t("ceux de l'inventaire"),
                                 "\n".join("  %s:%s" % r for r in e.refus))}
     except Exception as e:
         if isinstance(e, HttpError) and e.status == 403:
-            return {"erreur": "Vault refuse de donner les identifiants de %s :\n%s"
+            return {"erreur": _t("Vault refuse de donner les identifiants de %s :\n%s")
                               % (compte.libelle() or compte.nom, message_erreur(e))}
         texte = message_erreur(e)
-        return {"erreur": "Connexion impossible à %s avec %s :\n\n%s%s%s" % (
+        return {"erreur": _t("Connexion impossible à %s avec %s :\n\n%s%s%s") % (
             base.nom, compte.libelle() or compte.nom, texte, aide_tls(base, texte, E.config.data),
             aide_connexion(base, texte))}
     with E.verrou:
         E.compteur += 1
         o = Onglet(E.compteur, base, compte, c, bail, duree)
         E.onglets[o.id] = o
-    return {"onglet": o.etat(), "statut": "Connecté à %s (%s)" % (base.nom, c.version)}
+    return {"onglet": o.etat(), "statut": _t("Connecté à %s (%s)") % (base.nom, c.version)}
 
 
 def fermer_onglet_serveur(S, o, synchrone=False):
@@ -6556,9 +8258,9 @@ def analyser_url_publique(texte):
     try:
         port = u.port
     except ValueError:
-        raise ValueError("Adresse publique invalide (port) : %s" % t)
+        raise ValueError(_t("Adresse publique invalide (port) : %s") % t)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password or u.query or u.fragment:
-        raise ValueError("Adresse publique attendue : http(s)://serveur[:port][/chemin] (schéma compris) : %s" % t)
+        raise ValueError(_t("Adresse publique attendue : http(s)://serveur[:port][/chemin] (schéma compris) : %s") % t)
     hote = u.hostname.lower()
     hote = "[%s]" % hote if ":" in hote else hote
     defaut = 443 if u.scheme == "https" else 80
@@ -6614,8 +8316,28 @@ def reponse_json(donnees, statut=200):
 
 
 def page_simple(texte, statut):
-    return Response("<!DOCTYPE html><html lang=\"fr\"><meta charset=\"utf-8\"><title>%s</title><p>%s</p></html>"
-                    % (APP_NAME, html.escape(texte)), status=statut, mimetype="text/html")
+    return Response("<!DOCTYPE html><html lang=\"%s\"><meta charset=\"utf-8\"><title>%s</title><p>%s</p></html>"
+                    % (langue_courante(), APP_NAME, html.escape(texte)), status=statut, mimetype="text/html")
+
+
+COOKIE_LANGUE = "dbaas_langue"
+
+
+def langue_du_cookie():
+    l = (request.cookies.get(COOKIE_LANGUE) or "").strip().lower()
+    return l if l in LANGUES else ""
+
+
+@app.before_request
+def langue_de_la_requete():
+    """Langue des textes de cette requête : celle de la session, sinon celle du cookie, sinon la langue par défaut."""
+    S = session_courante()
+    _LANGUE.valeur = S.langue if S is not None else (langue_du_cookie() or None)
+
+
+@app.teardown_request
+def fin_de_requete(_erreur=None):
+    _LANGUE.valeur = None
 
 
 @app.after_request
@@ -6639,15 +8361,15 @@ def api(chemin, methodes=("GET",)):
     def deco(fonction):
         def vue(**kw):
             if not hote_autorise() or not origine_autorisee():
-                return reponse_json({"erreur": "Accès refusé (adresse non autorisée)."}, 403)
+                return reponse_json({"erreur": _t("Accès refusé (adresse non autorisée).")}, 403)
             S = session_courante()
             if S is None:
-                return reponse_json({"erreur": "Session expirée ou fermée : la page va se recharger.",
+                return reponse_json({"erreur": _t("Session expirée ou fermée : la page va se recharger."),
                                      "expiree": True}, 403)
             if not _egal(request.headers.get("X-CSRF"), S.csrf):
-                return reponse_json({"erreur": "Accès refusé."}, 403)
+                return reponse_json({"erreur": _t("Accès refusé.")}, 403)
             if request.method == "POST" and not request.is_json:
-                return reponse_json({"erreur": "Requête refusée."}, 415)
+                return reponse_json({"erreur": _t("Requête refusée.")}, 415)
             S.vu = time.time()
             S.poste = poste_client()
             try:
@@ -6657,7 +8379,7 @@ def api(chemin, methodes=("GET",)):
             except Exception as e:
                 traceback.print_exc()
                 rep = {"erreur": message_erreur(e)}
-            return reponse_json(rep)
+            return rep if isinstance(rep, Response) else reponse_json(rep)
         app.add_url_rule(chemin, "api_" + fonction.__name__, vue, methods=list(methodes))
         return fonction
     return deco
@@ -6681,7 +8403,7 @@ def r_page():
     """Page de l'outil. Un navigateur sans session en reçoit une, vide : sans jeton Vault valide, elle ne permet
     rien. Pas de clé d'accès : chaque session est indépendante et se protège par le jeton Vault de son utilisateur."""
     if not hote_autorise():
-        return Response("Hôte refusé.", status=403, mimetype="text/plain")
+        return Response(_t("Hôte refusé."), status=403, mimetype="text/plain")
     if request.args.get("cle") is not None:        # ancienne adresse à clé (versions 2.0 à 2.3)
         return redirect("./", 303)
     S = session_courante()
@@ -6692,17 +8414,31 @@ def r_page():
                 for vieille in sorted((x for x in SESSIONS.values() if not session_utilisee(x)), key=lambda x: x.vu)[:50]:
                     SESSIONS.pop(vieille.id, None)
             if len(SESSIONS) >= MAX_SESSIONS:
-                return page_simple("Trop de sessions ouvertes sur ce serveur : réessayez dans quelques minutes.", 503)
+                return page_simple(_t("Trop de sessions ouvertes sur ce serveur : réessayez dans quelques minutes."), 503)
             S = nouvelle_session()
+            S.langue = langue_du_cookie() or LANGUE_DEFAUT[0]
             SESSIONS[S.id] = S
     S.vu = time.time()
+    _LANGUE.valeur = S.langue
     page = (PAGE_HTML.replace("@CSRF@", html.escape(S.csrf, quote=True))
+            .replace("@LANGUE@", S.langue)
+            .replace("@CHARGEMENT@", html.escape(_t("Chargement…")))
+            .replace("@NOSCRIPT@", html.escape(_t("JavaScript est nécessaire pour utiliser DBaaS Explorer.")))
             .replace("@VERSION@", html.escape(VERSION, quote=True))
             .replace("@ICONE@", '<link rel="icon" href="icone.png">' if fichier_icone("dbaas") else ""))
     rep = Response(page, mimetype="text/html")
     if nouvelle:
         rep.set_cookie(nom_cookie(), S.id, httponly=True, samesite="Strict", path="/", secure=requete_https())
     return rep
+
+
+@app.route("/traductions.js")
+def r_traductions():
+    """Textes de la page en anglais (clé : le texte français), pour _t() côté navigateur."""
+    if not hote_autorise():
+        return Response("", status=403)
+    return Response("var TRADUCTIONS_EN = %s;\n" % json.dumps(TRADUCTIONS_JS_EN, ensure_ascii=False),
+                    mimetype="text/javascript")
 
 
 @app.route("/app.js")
@@ -6752,7 +8488,7 @@ def r_etat(S):
              "proxy_auto": re.sub(r"//[^@/]*@", "//", _PROXY_AUTO["url"]) if _PROXY_AUTO["url"] else "",
              "config": config_client(S), "journal": FICHIER_JOURNAL, "partage": SERVEUR["partage"],
              "expiration": int(SERVEUR["expiration"] // 60),
-             "manuelle_sans_vault": bool(E.config.get("connexionManuelleSansVault"))}
+             "manuelle_sans_vault": bool(E.config.get("connexionManuelleSansVault")), "langue": S.langue}
         if E.vault is not None:
             d["vault"] = {"hote": E.vault.hote, "base": E.vault.base, "ns_depart": E.vault.ns_depart}
             d["entete"] = entete_vault(S)
@@ -6779,26 +8515,26 @@ def r_vault_connexion(S):
     ns = norm_ns(str(d.get("ns") or ""))
     jeton = str(d.get("jeton") or "").strip()
     if not url:
-        return {"erreur": "Indiquez l'adresse de Vault.", "champ": "url"}
+        return {"erreur": _t("Indiquez l'adresse de Vault."), "champ": "url"}
     if not ns:
-        return {"erreur": "Indiquez le namespace à analyser (obligatoire) : l'outil ne liste jamais les namespaces "
-                          "de Vault.", "champ": "ns"}
+        return {"erreur": _t("Indiquez le namespace à analyser (obligatoire) : l'outil ne liste jamais les namespaces "
+                          "de Vault."), "champ": "ns"}
     if not jeton:
-        return {"erreur": "Indiquez un jeton.", "champ": "jeton"}
+        return {"erreur": _t("Indiquez un jeton."), "champ": "jeton"}
     if url.startswith("http://") and "http" not in confirmations():
-        return {"question": "L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur le "
-                            "réseau. Continuer ?", "drapeau": "http", "defaut": "non"}
+        return {"question": _t("L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur le "
+                            "réseau. Continuer ?"), "drapeau": "http", "defaut": "non"}
     if not SERVEUR["partage"]:                  # serveur partagé : certificat d'entreprise et proxy dans config.json
         ca = str(d.get("ca") or "").strip()
         if ca and not fichier_ordinaire(ca):
-            return {"erreur": "Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s" % ca,
+            return {"erreur": _t("Certificat d'entreprise introuvable, ou pas un fichier ordinaire : %s") % ca,
                     "champ": "ca", "avance": True}
         mode = str(d.get("proxy_mode") or "auto")
         E.config.set("caFile", os.path.abspath(os.path.expanduser(ca)) if ca else "")
         E.config.set("proxyMode", mode if mode in ("auto", "aucun", "manuel") else "auto")
         E.config.set("proxy", str(d.get("proxy") or "").strip())
     vault = VaultApi(url, jeton, ns, E.net)
-    _verifier_jeton(vault, "Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect.")
+    _verifier_jeton(vault, _t("Jeton refusé par Vault (403) : jeton invalide ou expiré, ou namespace de départ incorrect."))
     with E.verrou:
         E.vault = vault
     E.config.retenir_adresse(url)
@@ -6818,7 +8554,7 @@ def r_vault_oublier(S):
 
 def _vault_requis(S):
     if S.vault is None:
-        raise ErreurOutil("Pas de connexion à Vault : rechargez la page.")
+        raise ErreurOutil(_t("Pas de connexion à Vault : rechargez la page."))
 
 
 @api("/api/analyser", ("POST",))
@@ -6852,9 +8588,9 @@ def r_namespaces(S):
         adresse = ACTUEL
     nom = norm_ns(str(d.get("ns") or ""))
     if not adresse:
-        return {"erreur": "Indiquez l'adresse du Vault.", "champ": "vault"}
+        return {"erreur": _t("Indiquez l'adresse du Vault."), "champ": "vault"}
     if not nom:
-        return {"erreur": "Indiquez le namespace à ajouter (chemin complet).", "champ": "ns"}
+        return {"erreur": _t("Indiquez le namespace à ajouter (chemin complet)."), "champ": "ns"}
     if adresse == ACTUEL:
         vault = E.vault
     elif adresse in E.autres_vaults:
@@ -6862,12 +8598,12 @@ def r_namespaces(S):
     else:
         jeton = str(d.get("jeton") or "").strip()
         if not jeton:
-            return {"erreur": "Indiquez le jeton de ce Vault.", "champ": "jeton"}
+            return {"erreur": _t("Indiquez le jeton de ce Vault."), "champ": "jeton"}
         if adresse.startswith("http://") and "http" not in confirmations():
-            return {"question": "L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur "
-                                "le réseau. Continuer ?", "drapeau": "http", "defaut": "non"}
+            return {"question": _t("L'adresse est en http : le jeton et les mots de passe lus circuleront en clair sur "
+                                "le réseau. Continuer ?"), "drapeau": "http", "defaut": "non"}
         vault = VaultApi(adresse, jeton, nom, E.net)
-        _verifier_jeton(vault, "Jeton refusé par ce Vault (403) : jeton invalide ou expiré, ou namespace incorrect.")
+        _verifier_jeton(vault, _t("Jeton refusé par ce Vault (403) : jeton invalide ou expiré, ou namespace incorrect."))
         E.config.retenir_adresse(adresse, en_tete=False)
         enregistrer_config(S)
     with E.verrou:
@@ -6885,7 +8621,7 @@ def r_namespaces(S):
         if not principal:
             E.autres_vaults[url]["namespaces"] += [n for n in nouveaux if n not in E.autres_vaults[url]["namespaces"]]
         if not nouveaux:
-            return {"statut": "Namespace déjà dans l'inventaire.", "entete": entete_vault(S)}
+            return {"statut": _t("Namespace déjà dans l'inventaire."), "entete": entete_vault(S)}
         _preparer(S, nouveaux, vid)
         E.file += [(vault, vid, n) for n in nouveaux]
         E.total += len(nouveaux)
@@ -6900,7 +8636,7 @@ def r_retirer_vault(S):
     E, url = S, str(corps().get("url") or "")
     with E.verrou:
         if any(o.base.vault is not None and getattr(o.base.vault, "base", "") == url for o in E.onglets.values()):
-            return {"info": "Fermez d'abord les onglets ouverts sur les bases de ce Vault."}
+            return {"info": _t("Fermez d'abord les onglets ouverts sur les bases de ce Vault.")}
         E.autres_vaults.pop(url, None)
         avant = len(E.file)
         E.file = [t for t in E.file if t[1] != url]
@@ -6919,7 +8655,7 @@ def base_ou_erreur(S, bid):
     except (TypeError, ValueError):
         b = None
     if b is None:
-        raise ErreurOutil("Base introuvable dans l'inventaire : relancez l'analyse (F5).")
+        raise ErreurOutil(_t("Base introuvable dans l'inventaire : relancez l'analyse (F5)."))
     return b
 
 
@@ -6937,15 +8673,15 @@ def r_base_certificat(S, bid):
     nom = os.path.basename(str(d.get("nom") or "fichier"))[:200]
     chemin, affiche = certificat_de_la_base(base)
     if not chemin:
-        return {"erreur": "Une connexion manuelle ne range pas de certificat : joignez-le dans sa fenêtre."}
+        return {"erreur": _t("Une connexion manuelle ne range pas de certificat : joignez-le dans sa fenêtre.")}
     try:
         pems = certificats_depuis_octets(_decoder_fichier(d.get("contenu"), nom), nom)
     except ValueError as e:
         return {"erreur": str(e)}
     remplace = os.path.lexists(chemin)
     ranger_certificat(chemin, pems)
-    return {"statut": "%d certificat(s) rangé(s) dans %s%s ; rechargé(s) à chaque connexion à cette base."
-                      % (pems.count("BEGIN CERTIFICATE"), affiche, " (l'ancien est gardé en .bak)" if remplace else ""),
+    return {"statut": _t("%d certificat(s) rangé(s) dans %s%s ; rechargé(s) à chaque connexion à cette base.")
+                      % (pems.count("BEGIN CERTIFICATE"), affiche, _t(" (l'ancien est gardé en .bak)") if remplace else ""),
             "fiche": fiche_json(S, base)}
 
 
@@ -6956,9 +8692,9 @@ def r_base_certificat_retirer(S, bid):
     chemin, affiche = certificat_de_la_base(base)
     if chemin and os.path.lexists(chemin):
         os.replace(chemin, chemin + ".bak")
-        statut = "%s retiré : gardé en %s.bak." % (affiche, affiche)
+        statut = _t("%s retiré : gardé en %s.bak.") % (affiche, affiche)
     else:
-        statut = "Aucun certificat déposé pour cette base."
+        statut = _t("Aucun certificat déposé pour cette base.")
     return {"statut": statut, "fiche": fiche_json(S, base)}
 
 
@@ -6972,7 +8708,7 @@ def onglet_ou_erreur(S, oid):
     except (TypeError, ValueError):
         o = None
     if o is None:
-        raise ErreurOutil("Cet onglet est fermé.")
+        raise ErreurOutil(_t("Cet onglet est fermé."))
     return o
 
 
@@ -6982,8 +8718,8 @@ def r_connecter(S):
     if not isinstance(d.get("manuelle"), dict):
         _vault_requis(S)                        # la connexion manuelle se passe de Vault…
     elif S.vault is None and not S.config.get("connexionManuelleSansVault"):
-        return {"erreur": "La connexion manuelle sans Vault est désactivée sur ce serveur "
-                          "(« connexionManuelleSansVault » dans config.json) : connectez-vous d'abord à Vault."}
+        return {"erreur": _t("La connexion manuelle sans Vault est désactivée sur ce serveur "
+                          "(« connexionManuelleSansVault » dans config.json) : connectez-vous d'abord à Vault.")}
     p = {"confirmations": confirmations(), "identifiants": None, "schema": "", "origine": None, "base_courante": None}
     if isinstance(d.get("manuelle"), dict):
         v = d["manuelle"]
@@ -6995,8 +8731,8 @@ def r_connecter(S):
         if not util and base.moteur == "redis":
             util = "default"                    # Redis : mot de passe seul (compte par défaut)
         if not util:
-            return {"erreur_saisie": "Indiquez l'utilisateur."}
-        p.update(base=base, compte=Compte(util, util, "manuelle", "", details="connexion manuelle"),
+            return {"erreur_saisie": _t("Indiquez l'utilisateur.")}
+        p.update(base=base, compte=Compte(util, util, "manuelle", "", details=_t("connexion manuelle")),
                  identifiants=(util, str(v.get("mdp") or "")),
                  schema=str(v.get("schema") or "").strip() if base.moteur == "oracle" else "")
     elif d.get("origine") is not None:
@@ -7009,20 +8745,20 @@ def r_connecter(S):
         if isinstance(ident, dict):
             util = str(ident.get("utilisateur") or "").strip()
             if not util:
-                return {"erreur_saisie": "Indiquez l'utilisateur."}
+                return {"erreur_saisie": _t("Indiquez l'utilisateur.")}
             schema = str(ident.get("schema") or "").strip() if base.moteur == "oracle" else ""
             if schema:
                 try:
                     nom_schema_oracle(schema)
                 except ErreurOutil as e:
                     return {"erreur_saisie": str(e)}
-            p.update(base=base, compte=Compte(util, util, "saisi", base.ns, details="saisi à la main"),
+            p.update(base=base, compte=Compte(util, util, "saisi", base.ns, details=_t("saisi à la main")),
                      identifiants=(util, str(ident.get("mdp") or "")), schema=schema)
         else:
             try:
                 compte = base.comptes[int(d.get("compte"))]
             except (TypeError, ValueError, IndexError):
-                raise ErreurOutil("Compte introuvable : relancez l'analyse (F5).")
+                raise ErreurOutil(_t("Compte introuvable : relancez l'analyse (F5)."))
             p.update(base=base, compte=compte)
     return connecter(S, p)
 
@@ -7035,7 +8771,7 @@ def r_reprise(S):
     with E.verrou:
         p = E.reprises.pop(str(d.get("reprise") or ""), None)
     if p is None:
-        return {"erreur": "Demande expirée : relancez la connexion."}
+        return {"erreur": _t("Demande expirée : relancez la connexion.")}
     if not d.get("autoriser"):
         return {"abandon": True}
     for h, port in p["refus"]:
@@ -7110,7 +8846,7 @@ def texte_a_executer(langage, d):
 def _occuper(S, o):
     with S.verrou:
         if o.occupe:
-            raise ErreurOutil("Une requête est déjà en cours dans cet onglet.")
+            raise ErreurOutil(_t("Une requête est déjà en cours dans cet onglet."))
         o.occupe = True
 
 
@@ -7218,7 +8954,7 @@ def r_parametres(S):
             try:
                 re.compile(filtre)
             except re.error as e:
-                return {"erreur": "Expression régulière invalide : %s" % e}
+                return {"erreur": _t("Expression régulière invalide : %s") % e}
         avant = (c.get("lireKv"), c.get("maxSecretsKv"), c.get("filtreKv"))
         c.set("lireKv", bool(d.get("lireKv")))
         c.set("maxSecretsKv", _entier(d.get("maxSecretsKv"), 10, 20000, 300))
@@ -7234,23 +8970,23 @@ def r_parametres(S):
         return {"ok": True, "relancer": avant != apres and S.vault is not None, "config": config_client(S)}
     pilotes = []
     for m in MOTEURS:
-        info = PILOTES.get(m) or {"nom": PAQUETS_PIP.get(m, "?"), "version": "", "erreur": "non chargé"}
-        pilotes.append({"moteur": m, "libelle": NOMS_MOTEURS[m], "nom": info.get("nom", ""),
+        info = PILOTES.get(m) or {"nom": PAQUETS_PIP.get(m, "?"), "version": "", "erreur": _t("non chargé")}
+        pilotes.append({"moteur": m, "libelle": _t(NOMS_MOTEURS[m]), "nom": _t(info.get("nom", "")),
                         "version": info.get("version", ""), "present": bool(info.get("module")),
                         "erreur": info.get("erreur", "")})
     return {"lireKv": bool(c.get("lireKv")), "maxSecretsKv": int(c.get("maxSecretsKv") or 300),
             "filtreKv": c.get("filtreKv") or "", "limiteLignes": int(c.get("limiteLignes") or 1000),
             "certificat_commun": "%s/%s : %s" % (DOSSIER_CERTIFICATS, FICHIER_CERTIFICAT_COMMUN, etat_certificat_commun()),
-            "ca_info": "Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le "
+            "ca_info": _t("Commun à toutes les bases, en plus du trousseau du Mac. Il ne se change pas ici : déposez le "
                        "fichier PEM dans %s, puis relancez la connexion. Un certificat propre à une base se dépose "
-                       "dans sa fiche." % chemin_court(chemin_certificat_commun()),
+                       "dans sa fiche.") % chemin_court(chemin_certificat_commun()),
             "verifierTlsBases": bool(c.get("verifierTlsBases")), "revoquerBaux": bool(c.get("revoquerBaux")),
             "masquerIndexSysteme": bool(c.get("masquerIndexSysteme")), "separateur": c.get("separateur") or ";",
             "pilotes": pilotes, "commande_pip": COMMANDE_PIP, "partage": SERVEUR["partage"]}
 
 
 TEXTE_SYNTAXE = (
-    "SQL (PostgreSQL, Oracle, SQL Server)\n"
+    _n("SQL (PostgreSQL, Oracle, SQL Server)\n"
     "  ⌘Entrée / Ctrl+Entrée exécute la sélection, sinon le bloc sous le curseur (lignes séparées par une\n"
     "  ligne vide) ; avec Maj, exécute tout l'éditeur (instructions séparées par « ; », « GO »).\n"
     "  Lecture seule : seules les requêtes SELECT / WITH / SHOW / EXPLAIN / VALUES passent, la\n"
@@ -7276,18 +9012,18 @@ TEXTE_SYNTAXE = (
     "  commande est immédiate ; MULTI … EXEC dans la même exécution. FLUSHDB, CONFIG SET… demandent une\n"
     "  confirmation. SUBSCRIBE, MONITOR, AUTH, WATCH sont refusés (la connexion ne s'y prête pas).\n"
     "  Arbre : clés regroupées par préfixe (séparateur « : »), 5000 clés parcourues par niveau.\n\n"
-    "Raccourcis : F5 analyse Vault · ⌘F / Ctrl+F recherche dans l'inventaire · Alt+W ferme l'onglet.")
+    "Raccourcis : F5 analyse Vault · ⌘F / Ctrl+F recherche dans l'inventaire · Alt+W ferme l'onglet."))
 
 
 @api("/api/aide")
 def r_aide(S):
-    pilotes = "\n".join("%s : %s %s" % (NOMS_MOTEURS[m], (PILOTES.get(m) or {}).get("nom", "?"),
+    pilotes = "\n".join("%s : %s %s" % (_t(NOMS_MOTEURS[m]), _t((PILOTES.get(m) or {}).get("nom", "?")),
                                         (PILOTES.get(m) or {}).get("version", "") if (PILOTES.get(m) or {}).get("module")
                                         else "(absent)") for m in MOTEURS)
-    return {"a_propos": "%s\n\nPilotes :\n%s\n\nInventaire des bases rangées dans Vault, connexion et requêtes.\n"
+    return {"a_propos": _t("%s\n\nPilotes :\n%s\n\nInventaire des bases rangées dans Vault, connexion et requêtes.\n"
                         "Jeton et mots de passe en mémoire seulement ; lecture seule par défaut.\n"
-                        "Serveur local : 127.0.0.1:%d." % (version_details(), pilotes, SERVEUR["port"]),
-            "syntaxe": TEXTE_SYNTAXE}
+                        "Serveur local : 127.0.0.1:%d.") % (version_details(), pilotes, SERVEUR["port"]),
+            "syntaxe": _t(TEXTE_SYNTAXE)}
 
 
 @api("/api/deconnexion", ("POST",))
@@ -7299,6 +9035,22 @@ def r_deconnexion(S):
     return {"ok": True}
 
 
+@api("/api/langue", ("POST",))
+def r_langue(S):
+    """Langue de la session (en, fr), retenue dans un cookie pour les visites suivantes ; l'inventaire est relu pour
+    que ses remarques changent de langue."""
+    l = str(corps().get("langue") or "").strip().lower()
+    if l not in LANGUES:
+        return {"erreur": _t("Langue inconnue : %s (en ou fr)") % l[:10]}
+    S.langue = l
+    _LANGUE.valeur = l
+    if S.vault is not None:
+        analyser(S)
+    rep = reponse_json({"ok": True})
+    rep.set_cookie(COOKIE_LANGUE, l, max_age=400 * 24 * 3600, samesite="Strict", path="/", secure=requete_https())
+    return rep
+
+
 @api("/api/vivant", ("POST",))
 def r_vivant(S):
     """Signe de vie de la page (une fois par minute) : la session reste ouverte tant qu'une page l'affiche."""
@@ -7308,8 +9060,8 @@ def r_vivant(S):
 @api("/api/quitter", ("POST",))
 def r_quitter(S):
     if SERVEUR["partage"]:
-        return {"erreur": "Sur le serveur partagé, l'outil ne s'arrête pas depuis la page : « Déconnexion » ferme "
-                          "votre session seulement."}
+        return {"erreur": _t("Sur le serveur partagé, l'outil ne s'arrête pas depuis la page : « Déconnexion » ferme "
+                          "votre session seulement.")}
     fermer_toutes_sessions()
     srv = SERVEUR.get("srv")
     if srv is not None:
@@ -7322,7 +9074,7 @@ def r_quitter(S):
 # ----------------------------------------------------------------------
 
 PAGE_HTML = """<!DOCTYPE html>
-<html lang="fr">
+<html lang="@LANGUE@">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7331,11 +9083,12 @@ PAGE_HTML = """<!DOCTYPE html>
 <title>DBaaS Explorer</title>
 @ICONE@
 <link rel="stylesheet" href="dbaasexplorer.css?v=@VERSION@">
+<script src="traductions.js?v=@VERSION@" defer></script>
 <script src="app.js?v=@VERSION@" defer></script>
 </head>
 <body>
-<div id="app" class="app"><div class="chargement">Chargement…</div></div>
-<noscript><p class="erreur-fatale">JavaScript est nécessaire pour utiliser DBaaS Explorer.</p></noscript>
+<div id="app" class="app"><div class="chargement">@CHARGEMENT@</div></div>
+<noscript><p class="erreur-fatale">@NOSCRIPT@</p></noscript>
 </body>
 </html>
 """
@@ -7348,11 +9101,32 @@ SCRIPT_JS = r""""use strict";
    ====================================================================== */
 
 const CSRF = document.querySelector('meta[name="csrf"]').getAttribute("content");
+/* Langue de la page (anglais par défaut, ou français) : le texte français sert de clé, traduit par _t() ;
+   TRADUCTIONS_EN vient de traductions.js. « {0} », « {1} »… : valeurs insérées dans le texte traduit. */
+const LANGUE = document.documentElement.getAttribute("lang") === "fr" ? "fr" : "en";
+function _t(texte, ...valeurs) {
+  let r = texte;
+  if (LANGUE !== "fr" && typeof TRADUCTIONS_EN !== "undefined" && Object.prototype.hasOwnProperty.call(TRADUCTIONS_EN, texte))
+    r = TRADUCTIONS_EN[texte];
+  if (valeurs.length) r = r.replace(/\{(\d+)\}/g, (m, i) => (+i < valeurs.length ? String(valeurs[+i]) : m));
+  return r;
+}
+async function changerLangue(l) {
+  const d = await api("/api/langue", {langue: l});
+  if (d.erreur) return avertir(d.erreur);
+  location.reload();
+}
+function choixLangue() {
+  const lien = (l, nom) => el("button", {type: "button", class: "btn plat" + (l === LANGUE ? " actif" : ""), text: nom,
+                                       title: l === "fr" ? "Afficher l'outil en français" : "Show the tool in English",
+                                       onclick: () => { if (l !== LANGUE) changerLangue(l); }});
+  return el("div", {class: "langues"}, lien("en", "English"), lien("fr", "Français"));
+}
 const MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
 const MOD = MAC ? "⌘" : "Ctrl+";
 const MOTEURS = ["postgres", "mongo", "elastic", "oracle", "mssql", "redis"];
 const NOMS_MOTEURS = {postgres: "PostgreSQL", mongo: "MongoDB", elastic: "Elasticsearch", oracle: "Oracle", redis: "Redis",
-                      mssql: "SQL Server", inconnu: "Autres"};
+                      mssql: "SQL Server", inconnu: _t("Autres")};
 const SIGLES = {postgres: "PG", mongo: "MG", elastic: "ES", oracle: "OR", mssql: "MS", redis: "RD", inconnu: "?"};
 const PORTS_DEFAUT = {postgres: "5432", mongo: "27017", elastic: "9200", oracle: "1521", mssql: "1433", redis: "6379"};
 const ICONES_NOEUDS = {schema: "schema", table: "table", vue: "vue", colonne: "colonne", bases: "bases", base: "base",
@@ -7393,11 +9167,11 @@ function hoteUrl(u) { try { return new URL(u).host; } catch (e) { return u; } }
 
 function dureeLisible(s) {
   s = Math.floor(s);
-  if (s <= 0) return "sans limite";
+  if (s <= 0) return _t("sans limite");
   if (s < 120) return s + " s";
   if (s < 7200) return Math.floor(s / 60) + " min";
   if (s < 172800) return Math.floor(s / 3600) + " h " + String(Math.floor((s % 3600) / 60)).padStart(2, "0");
-  return Math.floor(s / 86400) + " jours";
+  return _t("{0} jours", Math.floor(s / 86400));
 }
 
 function texte(v) {
@@ -7420,7 +9194,7 @@ async function api(chemin, corps) {
   try {
     rep = await fetch(chemin.replace(/^\//, ""), opts);      // relatif : marche aussi derrière un proxy
   } catch (e) {
-    throw new Error("Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil.");
+    throw new Error(_t("Le serveur de DBaaS Explorer ne répond plus (arrêté ?). Relancez l'outil."));
   }
   if (rep.status === 403) {
     let d = {};
@@ -7429,17 +9203,16 @@ async function api(chemin, corps) {
       // Session fermée côté serveur (inactivité, déconnexion, redémarrage) : on recharge, l'appel ne revient pas.
       if (!sessionFermee) {
         sessionFermee = true;
-        boite("Votre session est fermée (inactivité, ou redémarrage de l'outil) : ses connexions ont été fermées.\n" +
-              "La page va se recharger.", {icone: "avertissement"}).then(() => location.reload());
+        boite(_t("Votre session est fermée (inactivité, ou redémarrage de l'outil) : ses connexions ont été fermées.\nLa page va se recharger."), {icone: "avertissement"}).then(() => location.reload());
       }
       return new Promise(() => null);
     }
-    throw new Error(d.erreur || "Accès refusé par le serveur de l'outil.");
+    throw new Error(d.erreur || _t("Accès refusé par le serveur de l'outil."));
   }
   try {
     return await rep.json();
   } catch (e) {
-    throw new Error("Réponse illisible du serveur de l'outil (" + rep.status + ").");
+    throw new Error(_t("Réponse illisible du serveur de l'outil ({0}).", rep.status));
   }
 }
 
@@ -7473,7 +9246,7 @@ function occupe(oui) {
 async function copierTexte(t) {
   try {
     await navigator.clipboard.writeText(t);
-    statut("Copié dans le presse-papiers.", 2500);
+    statut(_t("Copié dans le presse-papiers."), 2500);
   } catch (e) {
     const z = el("textarea", {class: "hors-ecran"});
     z.value = t;
@@ -7482,7 +9255,7 @@ async function copierTexte(t) {
     let ok = false;
     try { ok = document.execCommand("copy"); } catch (e2) { ok = false; }
     z.remove();
-    statut(ok ? "Copié dans le presse-papiers." : "Copie impossible.", 2500);
+    statut(ok ? _t("Copié dans le presse-papiers.") : _t("Copie impossible."), 2500);
   }
 }
 
@@ -7556,7 +9329,7 @@ function lireBase64(fichier) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
     r.onload = () => { const u = String(r.result || ""); resolve(u.includes(",") ? u.slice(u.indexOf(",") + 1) : ""); };
-    r.onerror = () => reject(new Error("Fichier illisible : " + fichier.name));
+    r.onerror = () => reject(new Error(_t("Fichier illisible : {0}", fichier.name)));
     r.readAsDataURL(fichier);
   });
 }
@@ -7567,7 +9340,7 @@ function champFichier() {
 }
 
 function boutonCopier(valeur, infobulle) {
-  return bouton("", {plat: true, classe: "btn-icone", icone: ["copier", "c-texte2"], infobulle: infobulle || "Copier",
+  return bouton("", {plat: true, classe: "btn-icone", icone: ["copier", "c-texte2"], infobulle: infobulle || _t("Copier"),
                      onclick: () => copierTexte(typeof valeur === "function" ? valeur() : valeur)});
 }
 
@@ -7637,8 +9410,8 @@ function boite(t, o) {
 const avertir = t => boite(t, {icone: "avertissement"});
 const informer = t => boite(t, {icone: "info"});
 const question = (t, defautOui) => boite(t, {icone: "question", boutons: [
-  {libelle: "Oui", valeur: true, accent: !!defautOui, defaut: !!defautOui},
-  {libelle: "Non", valeur: false, defaut: !defautOui, echap: true}]});
+  {libelle: _t("Oui"), valeur: true, accent: !!defautOui, defaut: !!defautOui},
+  {libelle: _t("Non"), valeur: false, defaut: !defautOui, echap: true}]});
 
 function dialogue(titre, o) {
   o = o || {};
@@ -7966,7 +9739,7 @@ class Grille {
     this.largeurs.forEach(w => { const c = el("col"); c.style.width = w + "px"; this.colgroup.append(c); });
     this.majLargeur();
     const tr = el("tr");
-    const coin = el("th", {class: "num coin", title: "Tout sélectionner"});
+    const coin = el("th", {class: "num coin", title: _t("Tout sélectionner")});
     coin.addEventListener("click", () => this.toutSelectionner());
     tr.append(coin);
     this.colonnes.forEach((nom, c) => {
@@ -8181,16 +9954,16 @@ class Grille {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 20000);
-    statut(this.lignes.length + " ligne(s) exportée(s) dans resultat.csv (dossier des téléchargements)", 8000);
+    statut(_t("{0} ligne(s) exportée(s) dans resultat.csv (dossier des téléchargements)", this.lignes.length), 8000);
   }
 
   menu(ev) {
     ev.preventDefault();
     const p = this.position(ev);
-    const items = [{libelle: "Copier", action: () => this.copier(false)},
-                   {libelle: "Copier avec les en-têtes", action: () => this.copier(true)}];
-    if (p && p.c >= 0) items.push({libelle: "Voir la valeur…", action: () => dialogueValeur(this.colonnes[p.c], this.lignes[p.r][p.c])});
-    items.push("-", {libelle: "Exporter en CSV…", action: () => this.exporterCsv()});
+    const items = [{libelle: _t("Copier"), action: () => this.copier(false)},
+                   {libelle: _t("Copier avec les en-têtes"), action: () => this.copier(true)}];
+    if (p && p.c >= 0) items.push({libelle: _t("Voir la valeur…"), action: () => dialogueValeur(this.colonnes[p.c], this.lignes[p.r][p.c])});
+    items.push("-", {libelle: _t("Exporter en CSV…"), action: () => this.exporterCsv()});
     menu(ev.clientX, ev.clientY, items);
   }
 }
@@ -8202,9 +9975,9 @@ function dialogueValeur(titre, v) {
   }
   const dl = dialogue(titre, {classe: "grand"});
   dl.corps.append(zoneTexte(t, json));
-  dl.bas.append(el("span", {class: "discret", text: t.length + " caractères"}), el("span", {class: "espaceur"}),
-                bouton("Copier", {onclick: () => copierTexte(t)}),
-                bouton("Fermer", {accent: true, onclick: () => dl.fermer()}));
+  dl.bas.append(el("span", {class: "discret", text: _t("{0} caractères", t.length)}), el("span", {class: "espaceur"}),
+                bouton(_t("Copier"), {onclick: () => copierTexte(t)}),
+                bouton(_t("Fermer"), {accent: true, onclick: () => dl.fermer()}));
   dl.ouvrir();
 }
 
@@ -8217,7 +9990,7 @@ class VueResultats {
     this.barre = el("div", {class: "volets-barre"});
     this.contenu = el("div", {class: "volets-contenu"});
     this.etat = el("div", {class: "discret etat-resultats"});
-    this.btnCsv = bouton("Exporter en CSV…", {plat: true, onclick: () => this.exporter()});
+    this.btnCsv = bouton(_t("Exporter en CSV…"), {plat: true, onclick: () => this.exporter()});
     this.btnCsv.disabled = true;
     this.messages = el("pre", {class: "messages"});
     this.erreur = el("div", {class: "boite-erreur"});
@@ -8236,7 +10009,7 @@ class VueResultats {
 
   reconstruire(items) {
     for (const it of this.items) if (it.grille && !items.includes(it)) it.grille.detruire();
-    this.items = items.concat([{titre: "Messages", noeud: this.messages}]);
+    this.items = items.concat([{titre: _t("Messages"), noeud: this.messages}]);
     vider(this.barre);
     vider(this.contenu);
     this.items.forEach((it, i) => {
@@ -8270,7 +10043,7 @@ class VueResultats {
       if (r.colonnes.length) {
         const g = new Grille(r);
         this.grilles.push(g);
-        items.push({titre: nb === 1 ? "Résultat" : (r.titre || "Résultat " + this.grilles.length), noeud: g.noeud, grille: g});
+        items.push({titre: nb === 1 ? _t("Résultat") : (r.titre || _t("Résultat {0}", this.grilles.length)), noeud: g.noeud, grille: g});
       }
       if (r.json) json = r.json;
       this.journal(r.message ? r.message + " · " + r.duree.toFixed(2) + " s" : "OK · " + r.duree.toFixed(2) + " s");
@@ -8280,9 +10053,7 @@ class VueResultats {
     const avecGrille = resultats.filter(r => r.colonnes.length);
     if (avecGrille.length) {
       const r = avecGrille[avecGrille.length - 1];
-      this.etat.textContent = r.lignes.length + " ligne(s)" +
-        (r.tronque ? " — limite atteinte, d'autres lignes existent" : "") + " · " + duree.toFixed(2) + " s" +
-        (r.message && !r.message.includes("ligne") ? " · " + r.message : "");
+      this.etat.textContent = _t("{0} ligne(s){1} · {2} s{3}", r.lignes.length, r.tronque ? _t(" — limite atteinte, d'autres lignes existent") : "", duree.toFixed(2), r.message && !r.message.includes("ligne") ? " · " + r.message : "");
     } else {
       this.etat.textContent = resultats.filter(r => r.message).map(r => r.message).join(" · ") + " · " + duree.toFixed(2) + " s";
     }
@@ -8290,11 +10061,11 @@ class VueResultats {
   }
 
   afficherErreur(message) {
-    this.journal("ERREUR : " + message);
+    this.journal(_t("ERREUR : {0}", message));
     this.grilles = [];
     this.erreur.textContent = message;
-    this.reconstruire([{titre: "Erreur", noeud: this.erreur}]);
-    this.etat.textContent = "Erreur";
+    this.reconstruire([{titre: _t("Erreur"), noeud: this.erreur}]);
+    this.etat.textContent = _t("Erreur");
     this.btnCsv.disabled = true;
   }
 
@@ -8310,10 +10081,10 @@ class VueResultats {
    ====================================================================== */
 
 const INVITES = {
-  sql: "SELECT …   (" + MOD + "Entrée exécute la sélection ou le bloc sous le curseur)",
-  mongo: "db.getCollection(\"nom\").find({})   (" + MOD + "Entrée)",
-  es: "GET index/_search\n{ \"query\": { \"match_all\": {} } }   (" + MOD + "Entrée)",
-  redis: "GET clé · HGETALL clé · SCAN 0 MATCH motif* COUNT 100   (" + MOD + "Entrée exécute la ligne sous le curseur)",
+  sql: _t("SELECT …   ({0}Entrée exécute la sélection ou le bloc sous le curseur)", MOD),
+  mongo: _t("db.getCollection(\"nom\").find({})   ({0}Entrée)", MOD),
+  es: _t("GET index/_search\n{ \"query\": { \"match_all\": {} } }   ({0}Entrée)", MOD),
+  redis: _t("GET clé · HGETALL clé · SCAN 0 MATCH motif* COUNT 100   ({0}Entrée exécute la ligne sous le curseur)", MOD),
 };
 
 class Editeur {
@@ -8425,34 +10196,34 @@ class OngletUI {
     this.url = "/api/onglets/" + etat.id;
     this.occupe = false;
 
-    this.btnExec = bouton("Exécuter", {accent: true, icone: ["executer", "c-blanc"],
-      infobulle: (etat.langage === "redis" ? "Sélection, ou ligne sous le curseur (" : "Sélection, ou bloc sous le curseur (") +
-                 MOD + "Entrée)", onclick: () => this.executer(false)});
-    this.btnTout = bouton("Tout exécuter", {infobulle: "Tout le contenu de l'éditeur (" + MOD + "Maj+Entrée)",
+    this.btnExec = bouton(_t("Exécuter"), {accent: true, icone: ["executer", "c-blanc"],
+      infobulle: _t("{0}Entrée)", (etat.langage === "redis" ? _t("Sélection, ou ligne sous le curseur (") : _t("Sélection, ou bloc sous le curseur (")) +
+                 MOD), onclick: () => this.executer(false)});
+    this.btnTout = bouton(_t("Tout exécuter"), {infobulle: _t("Tout le contenu de l'éditeur ({0}Maj+Entrée)", MOD),
       onclick: () => this.executer(true)});
-    this.btnStop = bouton("Arrêter", {icone: ["stop", "c-err"], infobulle: "Interrompre la requête en cours",
+    this.btnStop = bouton(_t("Arrêter"), {icone: ["stop", "c-err"], infobulle: _t("Interrompre la requête en cours"),
       onclick: () => this.interrompre()});
-    this.btnHist = bouton("Historique", {onclick: () => this.menuHistorique()});
-    this.badge = el("span", {class: "badge lecture", text: "LECTURE SEULE"});
+    this.btnHist = bouton(_t("Historique"), {onclick: () => this.menuHistorique()});
+    this.badge = el("span", {class: "badge lecture", text: _t("LECTURE SEULE")});
     this.chk = el("input", {type: "checkbox"});
     this.chk.addEventListener("change", () => this.basculerEcriture());
     this.lblChk = el("label", {class: "case ecriture",
-      title: "Lecture seule par défaut. Cocher demande une confirmation et ne vaut que pour cet onglet."},
-      this.chk, el("span", {text: "Autoriser l'écriture"}));
-    this.btnValider = bouton("Valider (COMMIT)", {onclick: () => this.valider()});
-    this.btnAnnuler = bouton("Annuler (ROLLBACK)", {danger: true, onclick: () => this.annulerTransaction()});
+      title: _t("Lecture seule par défaut. Cocher demande une confirmation et ne vaut que pour cet onglet.")},
+      this.chk, el("span", {text: _t("Autoriser l'écriture")}));
+    this.btnValider = bouton(_t("Valider (COMMIT)"), {onclick: () => this.valider()});
+    this.btnAnnuler = bouton(_t("Annuler (ROLLBACK)"), {danger: true, onclick: () => this.annulerTransaction()});
     this.info = el("div", {class: "info-connexion discret"});
     const barre = el("div", {class: "barre-outils"}, this.btnExec, this.btnTout, this.btnStop, this.btnHist,
                      el("span", {class: "espace12"}), this.badge, this.lblChk, this.btnValider, this.btnAnnuler, this.info);
     this.bandeau = el("div", {class: "bandeau-ecriture"});
 
-    this.arbre = new Arbre({colonnes: ["Nom", "Détail"], largeurs: "minmax(110px, 1.7fr) minmax(40px, 1fr)",
+    this.arbre = new Arbre({colonnes: [_t("Nom"), _t("Détail")], largeurs: "minmax(110px, 1.7fr) minmax(40px, 1fr)",
                             classe: "arbre-objets", surDouble: n => this.doubleObjet(n),
                             surMenu: (n, ev) => this.menuObjet(n, ev), surDeplier: n => this.deplier(n)});
     const recharger = bouton("", {plat: true, classe: "btn-icone", icone: ["actualiser", "c-texte2"],
-                                  infobulle: "Recharger les objets", onclick: () => this.chargerRacines()});
+                                  infobulle: _t("Recharger les objets"), onclick: () => this.chargerRacines()});
     this.gauche = el("div", {class: "objets"},
-                     el("div", {class: "rangee"}, el("div", {class: "section", text: "Objets"}), el("span", {class: "espaceur"}), recharger),
+                     el("div", {class: "rangee"}, el("div", {class: "section", text: _t("Objets")}), el("span", {class: "espaceur"}), recharger),
                      this.arbre.noeud);
     this.editeur = new Editeur(this.langage, etat.editeur || "", this);
     this.resultats = new VueResultats();
@@ -8462,7 +10233,7 @@ class OngletUI {
     this.pane = el("div", {class: "onglet-connexion"}, barre, this.bandeau, corps);
 
     this.titreEl = el("span", {class: "onglet-titre"});
-    const fermer = el("button", {type: "button", class: "onglet-fermer", title: "Fermer l'onglet (Alt+W)", text: "×"});
+    const fermer = el("button", {type: "button", class: "onglet-fermer", title: _t("Fermer l'onglet (Alt+W)"), text: "×"});
     fermer.addEventListener("click", ev => { ev.stopPropagation(); fermerOnglet(this.id); });
     this.tete = el("div", {class: "onglet-tete", role: "tab"}, pastille(etat.moteur), this.titreEl, fermer);
     this.majEtat(etat);
@@ -8472,7 +10243,7 @@ class OngletUI {
   majEtat(etat) {
     if (etat) this.etat = etat;
     const e = this.etat;
-    this.badge.textContent = e.ecriture ? "ÉCRITURE AUTORISÉE" : "LECTURE SEULE";
+    this.badge.textContent = e.ecriture ? _t("ÉCRITURE AUTORISÉE") : _t("LECTURE SEULE");
     this.badge.className = "badge " + (e.ecriture ? "ecriture" : "lecture");
     this.btnValider.hidden = !e.transac;
     this.btnAnnuler.hidden = !e.transac;
@@ -8495,7 +10266,7 @@ class OngletUI {
     let restant = "";
     if (this.etat.expire) {
       const reste = this.etat.expire - Date.now() / 1000;
-      restant = " · compte temporaire, " + (reste <= 0 ? "expiré" : "encore " + dureeLisible(reste));
+      restant = _t(" · compte temporaire, {0}", reste <= 0 ? _t("expiré") : _t("encore {0}", dureeLisible(reste)));
     }
     this.info.textContent = this.etat.info + restant;
     this.info.title = this.info.textContent;
@@ -8506,7 +10277,7 @@ class OngletUI {
     const couleur = ["schema", "base", "bases"].includes(n.genre) ? "mc-" + this.etat.moteur : "c-texte2";
     return {id: "o" + (++compteur), genre: n.genre, obj: n, cols: [n.nom, n.info],
             icone: [ICONES_NOEUDS[n.genre] || "champ", couleur],
-            gras: /(^|· )(base courante|schéma courant)$/.test(n.info || ""),
+            gras: new RegExp("(^|· )(" + _t("base courante") + "|" + _t("schéma courant") + ")$").test(n.info || ""),
             feuille: n.feuille, enfants: n.feuille ? [] : null, infobulles: [null, n.info || null]};
   }
 
@@ -8516,11 +10287,11 @@ class OngletUI {
   }
 
   async chargerRacines() {
-    this.arbre.definir([this.noeudSimple("Chargement…", "", "grise")]);
+    this.arbre.definir([this.noeudSimple(_t("Chargement…"), "", "grise")]);
     let d;
     try { d = await api(this.url + "/racines"); } catch (e) { d = {erreur: e.message}; }
     if (d.erreur) {
-      this.arbre.definir([this.noeudSimple("Erreur", "", "c-err", d.erreur)]);
+      this.arbre.definir([this.noeudSimple(_t("Erreur"), "", "c-err", d.erreur)]);
       this.resultats.afficherErreur(d.erreur);
       return;
     }
@@ -8535,14 +10306,14 @@ class OngletUI {
   deplier(n) {
     if (n.charge || n.feuille || !n.obj) return;
     n.charge = true;
-    n.enfants = [this.noeudSimple("Chargement…", "", "grise")];
+    n.enfants = [this.noeudSimple(_t("Chargement…"), "", "grise")];
     api(this.url + "/enfants", {noeud: n.obj}).catch(e => ({erreur: e.message})).then(d => {
       if (d.erreur) {
-        n.enfants = [this.noeudSimple("Erreur", d.erreur.split("\n")[0], "c-err", d.erreur)];
+        n.enfants = [this.noeudSimple(_t("Erreur"), d.erreur.split("\n")[0], "c-err", d.erreur)];
         n.charge = false;
       } else {
         n.enfants = d.noeuds.map(x => this.noeudObjet(x));
-        if (!n.enfants.length) n.enfants = [this.noeudSimple("(vide)", "", "grise")];
+        if (!n.enfants.length) n.enfants = [this.noeudSimple(_t("(vide)"), "", "grise")];
       }
       this.arbre.rendu();
     });
@@ -8563,23 +10334,23 @@ class OngletUI {
     if (!o) return;
     const items = [];
     if (["table", "vue", "collection", "index", "alias"].includes(o.genre)) {
-      items.push({libelle: "Afficher les premières lignes", action: () => this.lancerModele(o, "select")});
-      items.push({libelle: "Compter", action: () => this.lancerModele(o, "count")}, "-");
+      items.push({libelle: _t("Afficher les premières lignes"), action: () => this.lancerModele(o, "select")});
+      items.push({libelle: _t("Compter"), action: () => this.lancerModele(o, "count")}, "-");
     } else if (this.langage === "redis" && o.genre === "cle") {
-      items.push({libelle: "Afficher la valeur", action: () => this.lancerModele(o, "select")});
-      items.push({libelle: "Taille", action: () => this.lancerModele(o, "count")}, "-");
+      items.push({libelle: _t("Afficher la valeur"), action: () => this.lancerModele(o, "select")});
+      items.push({libelle: _t("Taille"), action: () => this.lancerModele(o, "count")}, "-");
     } else if (this.langage === "redis" && o.genre === "prefixe") {
-      items.push({libelle: "Lister ces clés (KEYS, par SCAN)", action: () => this.lancerModele(o, "select")}, "-");
+      items.push({libelle: _t("Lister ces clés (KEYS, par SCAN)"), action: () => this.lancerModele(o, "select")}, "-");
     } else if (this.langage === "redis" && o.genre === "base") {
-      items.push({libelle: "Choisir cette base et lister des clés", action: () => this.lancerModele(o, "select")});
-      items.push({libelle: "Nombre de clés (DBSIZE)", action: () => this.lancerModele(o, "count")}, "-");
+      items.push({libelle: _t("Choisir cette base et lister des clés"), action: () => this.lancerModele(o, "select")});
+      items.push({libelle: _t("Nombre de clés (DBSIZE)"), action: () => this.lancerModele(o, "count")}, "-");
     }
     if (o.genre === "base" && this.langage === "sql" && o.nom !== this.etat.base_courante) {
-      items.push({libelle: "Ouvrir cette base dans un nouvel onglet", action: () => this.ouvrirAutreBase(o.nom)});
+      items.push({libelle: _t("Ouvrir cette base dans un nouvel onglet"), action: () => this.ouvrirAutreBase(o.nom)});
     }
-    items.push({libelle: "Insérer le nom dans l'éditeur", action: () => this.editeur.inserer(this.langage === "redis" && o.complet ? o.complet : o.nom)});
-    items.push({libelle: "Copier le nom", action: () => copierTexte(o.nom)});
-    if (o.complet) items.push({libelle: "Copier le nom complet (" + o.complet + ")", action: () => copierTexte(o.complet)});
+    items.push({libelle: _t("Insérer le nom dans l'éditeur"), action: () => this.editeur.inserer(this.langage === "redis" && o.complet ? o.complet : o.nom)});
+    items.push({libelle: _t("Copier le nom"), action: () => copierTexte(o.nom)});
+    if (o.complet) items.push({libelle: _t("Copier le nom complet ({0})", o.complet), action: () => copierTexte(o.complet)});
     menu(ev.clientX, ev.clientY, items);
   }
 
@@ -8607,7 +10378,7 @@ class OngletUI {
     this.occupe = true;
     this.majEtat();
     const avant = this.resultats.etat.textContent;
-    this.resultats.occupe("Exécution…");
+    this.resultats.occupe(_t("Exécution…"));
     try {
       let d = await api(this.url + "/executer", corps);
       while (d.question) {
@@ -8634,7 +10405,7 @@ class OngletUI {
   async interrompre() {
     try {
       const d = await api(this.url + "/interrompre", {});
-      this.resultats.occupe(d.erreur ? d.erreur : "Interruption demandée…");
+      this.resultats.occupe(d.erreur ? d.erreur : _t("Interruption demandée…"));
     } catch (e) {
       this.resultats.occupe(e.message);
     }
@@ -8645,7 +10416,7 @@ class OngletUI {
     const items = h.length ? h.map(t => {
       const court = t.split(/\s+/).filter(Boolean).join(" ");
       return {libelle: court.slice(0, 90) + (court.length > 90 ? "…" : ""), action: () => this.editeur.ajouter(t, false)};
-    }) : [{libelle: "(vide)", actif: false}];
+    }) : [{libelle: _t("(vide)"), actif: false}];
     const r = this.btnHist.getBoundingClientRect();
     menu(r.left, r.bottom + 2, items);
   }
@@ -8655,10 +10426,10 @@ class OngletUI {
     const coche = this.chk.checked;
     if (coche) {
       const oui = await boite(this.etat.question_ecriture, {icone: "avertissement", boutons: [
-        {libelle: "Oui", valeur: true, danger: true}, {libelle: "Non", valeur: false, defaut: true, echap: true}]});
+        {libelle: _t("Oui"), valeur: true, danger: true}, {libelle: _t("Non"), valeur: false, defaut: true, echap: true}]});
       if (!oui) { this.chk.checked = false; return; }
     } else if (this.etat.en_transaction) {
-      if ((await this.demanderFinTransaction("revenir en lecture seule")) === null) { this.chk.checked = true; return; }
+      if ((await this.demanderFinTransaction(_t("revenir en lecture seule"))) === null) { this.chk.checked = true; return; }
     }
     this.occupe = true;
     this.majEtat();
@@ -8672,10 +10443,10 @@ class OngletUI {
 
   /* true = validée, false = annulée, null = l'utilisateur renonce. */
   async demanderFinTransaction(action) {
-    const choix = await boite("Une transaction est en cours sur " + this.etat.base_nom + ".\nQue faire avant de " + action + " ?",
-      {icone: "avertissement", boutons: [{libelle: "Valider (COMMIT)", valeur: "commit", accent: true},
-                                        {libelle: "Annuler (ROLLBACK)", valeur: "rollback", danger: true},
-                                        {libelle: "Ne rien faire", valeur: null, defaut: true, echap: true}]});
+    const choix = await boite(_t("Une transaction est en cours sur {0}.\nQue faire avant de {1} ?", this.etat.base_nom, action),
+      {icone: "avertissement", boutons: [{libelle: _t("Valider (COMMIT)"), valeur: "commit", accent: true},
+                                        {libelle: _t("Annuler (ROLLBACK)"), valeur: "rollback", danger: true},
+                                        {libelle: _t("Ne rien faire"), valeur: null, defaut: true, echap: true}]});
     if (!choix) return null;
     let d;
     try { d = await api(this.url + "/" + choix, {}); } catch (e) { d = {erreur: e.message}; }
@@ -8688,8 +10459,8 @@ class OngletUI {
     let d;
     try { d = await api(this.url + "/commit", {}); } catch (e) { d = {erreur: e.message}; }
     if (d.erreur) return avertir(d.erreur);
-    this.resultats.journal("COMMIT effectué");
-    this.resultats.occupe("Modifications enregistrées (COMMIT).");
+    this.resultats.journal(_t("COMMIT effectué"));
+    this.resultats.occupe(_t("Modifications enregistrées (COMMIT)."));
     this.majEtat(d.etat);
   }
 
@@ -8697,8 +10468,8 @@ class OngletUI {
     let d;
     try { d = await api(this.url + "/rollback", {}); } catch (e) { d = {erreur: e.message}; }
     if (d.erreur) return avertir(d.erreur);
-    this.resultats.journal("ROLLBACK effectué");
-    this.resultats.occupe("Modifications annulées (ROLLBACK).");
+    this.resultats.journal(_t("ROLLBACK effectué"));
+    this.resultats.occupe(_t("Modifications annulées (ROLLBACK)."));
     this.majEtat(d.etat);
   }
 }
@@ -8713,7 +10484,7 @@ function initialiserOnglets() {
   Onglets.ui.clear();
   Onglets.courant = "fiche";
   Onglets.teteFiche = el("div", {class: "onglet-tete actif", role: "tab"}, icone("info", "c-texte2"),
-                         el("span", {class: "onglet-titre", text: "Fiche"}));
+                         el("span", {class: "onglet-titre", text: _t("Fiche")}));
   Onglets.teteFiche.addEventListener("click", () => activerOnglet("fiche"));
   Onglets.barre.append(Onglets.teteFiche);
   Onglets.contenu.append(Fiche.pane);
@@ -8751,15 +10522,15 @@ function activerOnglet(id) {
 async function fermerOnglet(id) {
   const o = Onglets.ui.get(id);
   if (!o) return;
-  if (o.etat.en_transaction && (await o.demanderFinTransaction("fermer l'onglet")) === null) return;
+  if (o.etat.en_transaction && (await o.demanderFinTransaction(_t("fermer l'onglet"))) === null) return;
   let d;
   try { d = await api(o.url + "/fermer", {}); } catch (e) { return avertir(e.message); }
   if (d.transaction) {
     o.majEtat(d.etat);
-    if ((await o.demanderFinTransaction("fermer l'onglet")) === null) return;
+    if ((await o.demanderFinTransaction(_t("fermer l'onglet"))) === null) return;
     return fermerOnglet(id);
   }
-  if (d.erreur && d.erreur.indexOf("fermé") < 0) return avertir(d.erreur);
+  if (d.erreur && d.erreur.indexOf(_t("fermé")) < 0) return avertir(d.erreur);
   const liste = [...Onglets.ui.keys()];
   const k = liste.indexOf(id);
   o.tete.remove();
@@ -8776,7 +10547,7 @@ async function terminerTransactions() {
   for (const o of Onglets.ui.values()) {
     if (o.etat.en_transaction) {
       activerOnglet(o.id);
-      if ((await o.demanderFinTransaction("fermer l'onglet")) === null) return false;
+      if ((await o.demanderFinTransaction(_t("fermer l'onglet"))) === null) return false;
     }
   }
   return true;
@@ -8791,7 +10562,7 @@ async function terminerTransactions() {
 async function connecter(corps, quoi, rappels) {
   rappels = rappels || {};
   corps.confirmations = [];
-  statut("Connexion à " + quoi.libelle + (quoi.compte ? " avec " + quoi.compte : "") + "…");
+  statut(_t("Connexion à {0}{1}…", quoi.libelle, quoi.compte ? _t(" avec {0}", quoi.compte) : ""));
   occupe(true);
   try {
     let d = await api("/api/connecter", corps);
@@ -8845,34 +10616,32 @@ async function connecter(corps, quoi, rappels) {
 }
 
 function connecterCompte(b, c) {
-  if (!c.connectable) return informer("Le mot de passe de " + (c.libelle || c.nom) + " n'est pas lisible : choisissez un autre compte.");
+  if (!c.connectable) return informer(_t("Le mot de passe de {0} n'est pas lisible : choisissez un autre compte.", c.libelle || c.nom));
   return connecter({base: b.id, compte: c.k}, {libelle: b.nom, compte: c.libelle || c.nom});
 }
 
 function ouvrirVault(url) {
-  if (!/^https?:\/\//i.test(url || "")) { informer("Pas de page Vault pour cette base."); return; }
+  if (!/^https?:\/\//i.test(url || "")) { informer(_t("Pas de page Vault pour cette base.")); return; }
   window.open(url, "_blank", "noopener,noreferrer");
-  statut("Ouvert dans le navigateur : " + url, 8000);
+  statut(_t("Ouvert dans le navigateur : {0}", url), 8000);
 }
 
 function dialogueIdentifiants(b) {
-  const dl = dialogue("DBaaS Explorer - autre compte", {classe: "etroit"});
-  const util = champ({placeholder: "utilisateur de la base"});
-  const mdp = champ({type: "password", placeholder: "tapé ici, gardé en mémoire le temps de la connexion seulement"});
-  const schema = champ({placeholder: "facultatif : schéma courant après la connexion (sinon celui du compte)"});
+  const dl = dialogue(_t("DBaaS Explorer - autre compte"), {classe: "etroit"});
+  const util = champ({placeholder: _t("utilisateur de la base")});
+  const mdp = champ({type: "password", placeholder: _t("tapé ici, gardé en mémoire le temps de la connexion seulement")});
+  const schema = champ({placeholder: _t("facultatif : schéma courant après la connexion (sinon celui du compte)")});
   const err = el("div", {class: "erreur"});
   const form = formulaire();
-  ligneForm(form, "Utilisateur", util);
-  ligneForm(form, "Mot de passe", mdp);
-  if (b.moteur === "oracle") ligneForm(form, "Schéma", schema);
-  dl.corps.append(el("p", {class: "discret", text: "Se connecter à " + b.nom + " (" + b.libelle_moteur + ", " + (b.hote_aff || "?") +
-    ") avec un compte qui n'est pas dans Vault. Rien n'est enregistré : le mot de passe reste en mémoire le temps de la " +
-    "connexion, puis il est oublié."}), form, err);
+  ligneForm(form, _t("Utilisateur"), util);
+  ligneForm(form, _t("Mot de passe"), mdp);
+  if (b.moteur === "oracle") ligneForm(form, _t("Schéma"), schema);
+  dl.corps.append(el("p", {class: "discret", text: _t("Se connecter à {0} ({1}, {2}) avec un compte qui n'est pas dans Vault. Rien n'est enregistré : le mot de passe reste en mémoire le temps de la connexion, puis il est oublié.", b.nom, b.libelle_moteur, b.hote_aff || "?")}), form, err);
   const valider = () => {
-    if (!util.value.trim()) { err.textContent = "Indiquez l'utilisateur."; util.focus(); return; }
+    if (!util.value.trim()) { err.textContent = _t("Indiquez l'utilisateur."); util.focus(); return; }
     const s = b.moteur === "oracle" ? schema.value.trim() : "";
     if (s && !/^[A-Za-z][A-Za-z0-9_$#]{0,127}$/.test(s) && !/^"[^"\x00-\x1f]{1,128}"$/.test(s)) {
-      err.textContent = "Nom de schéma Oracle invalide : " + s.slice(0, 60) + "\nLettres, chiffres, _ $ # (ou un nom exact entre guillemets).";
+      err.textContent = _t("Nom de schéma Oracle invalide : {0}\nLettres, chiffres, _ $ # (ou un nom exact entre guillemets).", s.slice(0, 60));
       return;
     }
     const ident = {utilisateur: util.value.trim(), mdp: mdp.value, schema: s};
@@ -8881,7 +10650,7 @@ function dialogueIdentifiants(b) {
     connecter({base: b.id, identifiants: ident}, {libelle: b.nom, compte: ident.utilisateur});
   };
   for (const c of [util, mdp, schema]) c.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); valider(); } });
-  dl.bas.append(bouton("Annuler", {onclick: () => { mdp.value = ""; dl.fermer(); }}), bouton("Se connecter", {accent: true, onclick: valider}));
+  dl.bas.append(bouton(_t("Annuler"), {onclick: () => { mdp.value = ""; dl.fermer(); }}), bouton(_t("Se connecter"), {accent: true, onclick: valider}));
   dl.d.addEventListener("close", () => { mdp.value = ""; });
   dl.ouvrir();
   util.focus();
@@ -8890,37 +10659,37 @@ function dialogueIdentifiants(b) {
 function dialogueManuelle(o) {
   o = o || {};
   const sansVault = !(E.etat && E.etat.connecte);
-  const dl = dialogue("DBaaS Explorer - connexion manuelle" + (sansVault ? " (sans Vault)" : ""), {classe: "moyen"});
+  const dl = dialogue(_t("DBaaS Explorer - connexion manuelle{0}", sansVault ? _t(" (sans Vault)") : ""), {classe: "moyen"});
   const c = {
     moteur: selection(MOTEURS.map(m => [m, NOMS_MOTEURS[m]])),
     url: champ({placeholder: "https://hote:9200"}),
-    hote: champ({placeholder: "nom du serveur ou adresse IP"}),
+    hote: champ({placeholder: _t("nom du serveur ou adresse IP")}),
     hotes: champ({placeholder: "hote1:27017,hote2:27017"}),
     port: champ(),
-    instance: champ({placeholder: "facultatif : instance nommée (sans port, trouvée par SQL Browser)"}),
-    genre_svc: selection([["service", "Service"], ["sid", "SID"]]),
-    service: champ({placeholder: "nom du service Oracle (ou SID)"}),
-    schema: champ({placeholder: "facultatif : schéma courant après la connexion (sinon celui du compte)"}),
-    protocole: selection([["tcps", "TCPS (TLS)"], ["tcp", "TCP (sans TLS)"]]),
+    instance: champ({placeholder: _t("facultatif : instance nommée (sans port, trouvée par SQL Browser)")}),
+    genre_svc: selection([["service", _t("Service")], ["sid", "SID"]]),
+    service: champ({placeholder: _t("nom du service Oracle (ou SID)")}),
+    schema: champ({placeholder: _t("facultatif : schéma courant après la connexion (sinon celui du compte)")}),
+    protocole: selection([["tcps", _t("TCPS (TLS)")], ["tcp", _t("TCP (sans TLS)")]]),
     nom_base: champ(),
     source_auth: champ({placeholder: "admin"}),
-    replica: champ({placeholder: "facultatif : nom du replica set"}),
+    replica: champ({placeholder: _t("facultatif : nom du replica set")}),
     sslmode: selection([["verify-full", "verify-full"], ["require", "require"], ["prefer", "prefer"], ["disable", "disable"]], "require"),
     util: champ(),
-    mdp: champ({type: "password", placeholder: "tapé ici, gardé en mémoire le temps de la connexion seulement"}),
+    mdp: champ({type: "password", placeholder: _t("tapé ici, gardé en mémoire le temps de la connexion seulement")}),
   };
   const caFichier = champFichier();
   const caNom = el("span", {class: "discret"});
-  const caRetirer = bouton("Retirer", {plat: true});
+  const caRetirer = bouton(_t("Retirer"), {plat: true});
   let caJoint = null, caLecture = null;
   const majCa = () => {
-    caNom.textContent = caJoint ? "joint : " + caJoint.nom : "facultatif : autorité de cette base, en plus de cert/global.pem (rien n'est rangé)";
+    caNom.textContent = caJoint ? _t("joint : {0}", caJoint.nom) : _t("facultatif : autorité de cette base, en plus de cert/global.pem (rien n'est rangé)");
     caRetirer.hidden = !caJoint;
   };
   caFichier.addEventListener("change", () => {
     const f = caFichier.files[0];
     if (!f) return;
-    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = "Fichier trop gros (2 Mo au plus) : " + f.name; caFichier.value = ""; return; }
+    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = _t("Fichier trop gros (2 Mo au plus) : {0}", f.name); caFichier.value = ""; return; }
     caLecture = lireBase64(f).then(b64 => { caJoint = {nom: f.name, contenu: b64}; majCa(); })
                              .catch(e => { err.textContent = e.message; });
   });
@@ -8929,30 +10698,27 @@ function dialogueManuelle(o) {
   const form = formulaire();
   const lignes = {};
   const ajouter = (cle, libelle, ...champs) => { lignes[cle] = ligneForm(form, libelle, ...champs); };
-  ajouter("moteur", "Moteur", c.moteur);
-  ajouter("url", "Adresse", c.url);
-  ajouter("hote", "Hôte", c.hote);
-  ajouter("hotes", "Hôtes", c.hotes);
-  ajouter("port", "Port", c.port);
-  ajouter("instance", "Instance", c.instance);
-  ajouter("service", "Service / SID", el("div", {class: "rangee pleine"}, c.genre_svc, c.service));
-  ajouter("schema", "Schéma", c.schema);
-  ajouter("protocole", "Protocole", c.protocole);
-  ajouter("nom_base", "Base", c.nom_base);
-  ajouter("source_auth", "Base d'authentification", c.source_auth);
-  ajouter("replica", "Replica set", c.replica);
+  ajouter("moteur", _t("Moteur"), c.moteur);
+  ajouter("url", _t("Adresse"), c.url);
+  ajouter("hote", _t("Hôte"), c.hote);
+  ajouter("hotes", _t("Hôtes"), c.hotes);
+  ajouter("port", _t("Port"), c.port);
+  ajouter("instance", _t("Instance"), c.instance);
+  ajouter("service", _t("Service / SID"), el("div", {class: "rangee pleine"}, c.genre_svc, c.service));
+  ajouter("schema", _t("Schéma"), c.schema);
+  ajouter("protocole", _t("Protocole"), c.protocole);
+  ajouter("nom_base", _t("Base"), c.nom_base);
+  ajouter("source_auth", _t("Base d'authentification"), c.source_auth);
+  ajouter("replica", _t("Replica set"), c.replica);
   ajouter("sslmode", "sslmode", c.sslmode);
   ajouter("tls", "", tls.l);
-  ajouter("util", "Utilisateur", c.util);
-  ajouter("mdp", "Mot de passe", c.mdp);
-  ajouter("ca", "Certificat", el("div", {class: "pile-champs"}, caFichier, el("div", {class: "rangee"}, caNom, caRetirer)));
+  ajouter("util", _t("Utilisateur"), c.util);
+  ajouter("mdp", _t("Mot de passe"), c.mdp);
+  ajouter("ca", _t("Certificat"), el("div", {class: "pile-champs"}, caFichier, el("div", {class: "rangee"}, caNom, caRetirer)));
   const err = el("div", {class: "erreur"});
   dl.corps.append(el("p", {class: "discret", text: (sansVault
-    ? "Connexion sans Vault : adresse, compte et mot de passe tapés à la main. Rien n'est enregistré (ni l'adresse, ni le " +
-      "compte, ni le mot de passe). Le journal d'audit inscrit la connexion et les requêtes avec le compte de la base et " +
-      "l'adresse de votre poste, faute d'identité Vault."
-    : "Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré (ni l'adresse, ni le " +
-      "compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les requêtes, comme pour les autres bases.")}),
+    ? _t("Connexion sans Vault : adresse, compte et mot de passe tapés à la main. Rien n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe). Le journal d'audit inscrit la connexion et les requêtes avec le compte de la base et l'adresse de votre poste, faute d'identité Vault.")
+    : _t("Base qui n'est pas dans l'inventaire de Vault. Connexion éphémère : rien n'est enregistré (ni l'adresse, ni le compte, ni le mot de passe) ; le journal d'audit inscrit la connexion et les requêtes, comme pour les autres bases."))}),
     form, err);
   const visibles = {postgres: ["hote", "port", "nom_base", "sslmode", "ca"],
                     oracle: ["hote", "port", "service", "schema", "protocole", "ca"],
@@ -8967,11 +10733,11 @@ function dialogueManuelle(o) {
       l.hidden = !vis;
       v.hidden = !vis;
     }
-    c.port.placeholder = m === "oracle" ? "1521 (TCP) ou 2484 (TCPS)" : (PORTS_DEFAUT[m] || "");
-    c.nom_base.placeholder = m === "mssql" ? "facultatif" : (m === "redis" ? "0 (numéro de la base)" : "postgres");
-    c.util.placeholder = m === "redis" ? "facultatif : default (Redis protégé par un mot de passe seul)" : "";
-    tls.l.querySelector("span").textContent = m === "mssql" ? "Exiger le chiffrement (pymssql ne vérifie pas le certificat)" :
-      (m === "redis" ? "TLS (certificat vérifié ; le certificat joint ne sert qu'avec TLS)" : "TLS");
+    c.port.placeholder = m === "oracle" ? _t("1521 (TCP) ou 2484 (TCPS)") : (PORTS_DEFAUT[m] || "");
+    c.nom_base.placeholder = m === "mssql" ? _t("facultatif") : (m === "redis" ? _t("0 (numéro de la base)") : "postgres");
+    c.util.placeholder = m === "redis" ? _t("facultatif : default (Redis protégé par un mot de passe seul)") : "";
+    tls.l.querySelector("span").textContent = m === "mssql" ? _t("Exiger le chiffrement (pymssql ne vérifie pas le certificat)") :
+      (m === "redis" ? _t("TLS (certificat vérifié ; le certificat joint ne sert qu'avec TLS)") : "TLS");
     err.textContent = "";
   };
   c.moteur.addEventListener("change", moteurChange);
@@ -8992,8 +10758,8 @@ function dialogueManuelle(o) {
   if (E.manuelleRatee) { remplir(E.manuelleRatee); ratee = true; }
   moteurChange();
   majCa();
-  if (ratee) err.textContent = "La connexion précédente n'a pas abouti : corrigez puis relancez.";
-  const btnOk = bouton("Se connecter", {accent: true});
+  if (ratee) err.textContent = _t("La connexion précédente n'a pas abouti : corrigez puis relancez.");
+  const btnOk = bouton(_t("Se connecter"), {accent: true});
   const valider = async () => {
     if (enCours) return;
     enCours = true;
@@ -9001,13 +10767,13 @@ function dialogueManuelle(o) {
     err.textContent = "";
     if (caLecture) await caLecture;
     const v = valeurs();
-    await connecter({manuelle: v}, {libelle: (v.hote || v.hotes || v.url || "la base").trim(),
+    await connecter({manuelle: v}, {libelle: (v.hote || v.hotes || v.url || _t("la base")).trim(),
                                     compte: v.util.trim() || (v.moteur === "redis" ? "default" : "")}, {
       saisie: m => { err.textContent = m; },
       echec: () => {
         ratee = true;
         E.manuelleRatee = Object.assign({}, v, {mdp: ""});
-        err.textContent = "La connexion précédente n'a pas abouti : corrigez puis relancez.";
+        err.textContent = _t("La connexion précédente n'a pas abouti : corrigez puis relancez.");
       },
       succes: () => { reussie = true; E.manuelleRatee = null; dl.fermer(); if (o.surSucces) o.surSucces(); },
     });
@@ -9022,7 +10788,7 @@ function dialogueManuelle(o) {
     if (!reussie && ratee) E.manuelleRatee = Object.assign({}, valeurs(), {mdp: ""});
     c.mdp.value = "";
   });
-  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), btnOk);
+  dl.bas.append(bouton(_t("Annuler"), {onclick: () => dl.fermer()}), btnOk);
   dl.ouvrir();
   (ratee ? c.mdp : c.moteur).focus();
 }
@@ -9035,12 +10801,12 @@ const Inv = {arbre: null, recherche: null, moteur: null, avancement: null, noeud
 
 function construireInventaire() {
   Inv.recherche = el("input", {type: "search", class: "champ recherche", spellcheck: "false", autocomplete: "off",
-                               placeholder: "Rechercher : nom, hôte, compte, namespace… (" + MOD + "F)"});
+                               placeholder: _t("Rechercher : nom, hôte, compte, namespace… ({0}F)", MOD)});
   Inv.recherche.addEventListener("input", () => filtrerInventaire());
-  Inv.moteur = selection([["", "Tous les moteurs"]].concat(MOTEURS.map(m => [m, NOMS_MOTEURS[m]]), [["inconnu", "Autres"]]));
+  Inv.moteur = selection([["", _t("Tous les moteurs")]].concat(MOTEURS.map(m => [m, NOMS_MOTEURS[m]]), [["inconnu", _t("Autres")]]));
   Inv.moteur.addEventListener("change", () => filtrerInventaire());
   Inv.avancement = el("div", {class: "discret"});
-  Inv.arbre = new Arbre({colonnes: ["Nom", "Moteur", "Hôte"], largeurs: "minmax(120px, 2.3fr) minmax(64px, 1fr) minmax(50px, 1.3fr)",
+  Inv.arbre = new Arbre({colonnes: [_t("Nom"), _t("Moteur"), _t("Hôte")], largeurs: "minmax(120px, 2.3fr) minmax(64px, 1fr) minmax(50px, 1.3fr)",
                          classe: "arbre-inventaire", surSelection: selectionInventaire, surDouble: doubleInventaire,
                          surMenu: menuInventaire});
   return el("div", {class: "panneau-inventaire"}, el("div", {class: "rangee"}, Inv.recherche, Inv.moteur), Inv.avancement, Inv.arbre.noeud);
@@ -9050,9 +10816,9 @@ function noeudsInventaire(inv) {
   const racines = [], vaults = new Map(), parNs = new Map();
   const vaultNoeud = vid => {
     if (!vaults.has(vid)) {
-      const n = {id: "v:" + vid, genre: "vault", obj: vid, vid, cols: ["Vault " + hoteUrl(vid), "autre Vault", ""],
+      const n = {id: "v:" + vid, genre: "vault", obj: vid, vid, cols: [_t("Vault {0}", hoteUrl(vid)), _t("autre Vault"), ""],
                  icone: ["cle", "c-accent"], gras: true, ouvertDefaut: true, enfants: [],
-                 infobulles: [vid + "\nJeton en mémoire seulement"]};
+                 infobulles: [_t("{0}\nJeton en mémoire seulement", vid)]};
       vaults.set(vid, n);
       racines.push(n);
     }
@@ -9060,11 +10826,11 @@ function noeudsInventaire(inv) {
   };
   for (const r of inv.namespaces) {
     const n = {id: "ns:" + r.vid + "|" + r.ns, genre: "ns", obj: r.ns, vid: r.vid, gras: true, ouvertDefaut: true, enfants: [],
-               cols: [r.ns ? r.ns.split("/").pop() : "(racine)", "", ""], icone: ["ns", "c-ambre"], classesCols: [], iconesCols: [],
-               infobulles: ["Namespace " + (r.ns || "(racine)") + (r.vid ? "\nVault " + r.vid : ""), r.notes.join("\n")]};
-    if (r.etat === "analyse") { n.cols[1] = "analyse…"; n.iconesCols[1] = ["sablier", "c-texte3"]; n.classesCols[1] = "discret"; }
-    else if (r.etat === "refuse") { n.cols[1] = "accès refusé"; n.iconesCols[1] = ["interdit", "c-err"]; n.classesCols[1] = "c-err"; }
-    else { n.cols[1] = r.bases.length ? r.bases.length + " base(s)" : "aucune base"; n.classesCols[1] = "discret"; }
+               cols: [r.ns ? r.ns.split("/").pop() : _t("(racine)"), "", ""], icone: ["ns", "c-ambre"], classesCols: [], iconesCols: [],
+               infobulles: [_t("Namespace {0}{1}", r.ns || _t("(racine)"), r.vid ? _t("\nVault {0}", r.vid) : ""), r.notes.join("\n")]};
+    if (r.etat === "analyse") { n.cols[1] = _t("analyse…"); n.iconesCols[1] = ["sablier", "c-texte3"]; n.classesCols[1] = "discret"; }
+    else if (r.etat === "refuse") { n.cols[1] = _t("accès refusé"); n.iconesCols[1] = ["interdit", "c-err"]; n.classesCols[1] = "c-err"; }
+    else { n.cols[1] = r.bases.length ? _t("{0} base(s)", r.bases.length) : _t("aucune base"); n.classesCols[1] = "discret"; }
     const parentNs = r.ns.includes("/") ? r.ns.split("/").slice(0, -1).join("/") : null;
     let parent = parentNs !== null ? parNs.get(r.vid + "|" + parentNs) : null;
     if (!parent && r.vid) parent = vaultNoeud(r.vid);
@@ -9100,7 +10866,7 @@ function filtrerInventaire() {
       const cible = (n.obj.libelle + " " + n.obj.nom + " " + n.base.recherche).toLowerCase();
       visible = (!moteur || n.base.moteur === moteur) && mots.every(m => cible.includes(m));
     } else if (n.genre === "ns") {
-      const propre = mots.length > 0 && !moteur && mots.every(m => (n.obj || "(racine)").toLowerCase().includes(m));
+      const propre = mots.length > 0 && !moteur && mots.every(m => (n.obj || _t("(racine)")).toLowerCase().includes(m));
       visible = visibleEnfant || propre || (!mots.length && !moteur);
     } else if (n.genre === "vault") {
       visible = visibleEnfant || (!mots.length && !moteur);
@@ -9137,27 +10903,27 @@ function menuInventaire(n, ev) {
   const items = [];
   if (n.genre === "base") {
     const b = n.obj;
-    items.push({libelle: "Se connecter avec", sous: b.comptes.length
+    items.push({libelle: _t("Se connecter avec"), sous: b.comptes.length
       ? b.comptes.map(c => ({libelle: (c.libelle || c.nom) + "  (" + c.libelle_origine + ")", actif: c.connectable,
                              action: () => connecterCompte(b, c)}))
-      : [{libelle: "(aucun compte visible)", actif: false}]});
-    items.push({libelle: "Se connecter avec un autre compte…", actif: b.moteur !== "inconnu", action: () => dialogueIdentifiants(b)});
-    items.push({libelle: "Copier la chaîne de connexion (sans mot de passe)", action: () => copierTexte(b.chaine_copie)});
-    items.push({libelle: "Copier le chemin Vault", action: () => copierTexte(b.chemin_vault)});
-    items.push({libelle: "Ouvrir dans Vault", actif: !!b.url_vault, action: () => ouvrirVault(b.url_vault)});
+      : [{libelle: _t("(aucun compte visible)"), actif: false}]});
+    items.push({libelle: _t("Se connecter avec un autre compte…"), actif: b.moteur !== "inconnu", action: () => dialogueIdentifiants(b)});
+    items.push({libelle: _t("Copier la chaîne de connexion (sans mot de passe)"), action: () => copierTexte(b.chaine_copie)});
+    items.push({libelle: _t("Copier le chemin Vault"), action: () => copierTexte(b.chemin_vault)});
+    items.push({libelle: _t("Ouvrir dans Vault"), actif: !!b.url_vault, action: () => ouvrirVault(b.url_vault)});
   } else if (n.genre === "compte") {
     const c = n.obj, b = n.base;
-    items.push({libelle: "Se connecter", actif: c.connectable, action: () => connecterCompte(b, c)});
-    if (c.utilisateur) items.push({libelle: "Copier l'utilisateur", action: () => copierTexte(c.utilisateur)});
-    if (c.chemin) items.push({libelle: "Copier le chemin Vault", action: () => copierTexte(c.chemin)});
+    items.push({libelle: _t("Se connecter"), actif: c.connectable, action: () => connecterCompte(b, c)});
+    if (c.utilisateur) items.push({libelle: _t("Copier l'utilisateur"), action: () => copierTexte(c.utilisateur)});
+    if (c.chemin) items.push({libelle: _t("Copier le chemin Vault"), action: () => copierTexte(c.chemin)});
     if (b.source === "database" || b.source === "kv") {
-      items.push({libelle: "Ouvrir dans Vault", actif: !!c.url_vault, action: () => ouvrirVault(c.url_vault)});
+      items.push({libelle: _t("Ouvrir dans Vault"), actif: !!c.url_vault, action: () => ouvrirVault(c.url_vault)});
     }
   } else if (n.genre === "ns") {
-    items.push({libelle: "Copier le nom du namespace", action: () => copierTexte(n.obj || "")});
+    items.push({libelle: _t("Copier le nom du namespace"), action: () => copierTexte(n.obj || "")});
   } else if (n.genre === "vault") {
-    items.push({libelle: "Copier l'adresse", action: () => copierTexte(n.obj)});
-    items.push({libelle: "Retirer ce Vault de l'inventaire", action: () => retirerVault(n.obj)});
+    items.push({libelle: _t("Copier l'adresse"), action: () => copierTexte(n.obj)});
+    items.push({libelle: _t("Retirer ce Vault de l'inventaire"), action: () => retirerVault(n.obj)});
   }
   if (items.length) menu(ev.clientX, ev.clientY, items);
 }
@@ -9174,7 +10940,7 @@ async function rafraichirInventaire() {
   if (d.entete && E.lblVault) E.lblVault.textContent = d.entete;
   if (!Fiche.base) vueEnsemble(Fiche.vue.ns, Fiche.vue.vid);
   if (d.fini) {
-    if (E.finVu === false) statut("Analyse de Vault terminée", 5000);
+    if (E.finVu === false) statut(_t("Analyse de Vault terminée"), 5000);
     E.finVu = true;
   } else E.finVu = false;
 }
@@ -9220,23 +10986,22 @@ async function rafraichirEtat() {
 
 function dialogueNamespace() {
   const et = E.etat;
-  const dl = dialogue("DBaaS Explorer - ajouter un namespace", {classe: "moyen"});
-  const options = [[ACTUEL, "Vault de la connexion : " + et.vault.hote]];
+  const dl = dialogue(_t("DBaaS Explorer - ajouter un namespace"), {classe: "moyen"});
+  const options = [[ACTUEL, _t("Vault de la connexion : {0}", et.vault.hote)]];
   const vus = new Set([et.vault.base]);
-  for (const u of et.autres_vaults || []) { options.push([u, u + " (jeton déjà saisi)"]); vus.add(u); }
+  for (const u of et.autres_vaults || []) { options.push([u, _t("{0} (jeton déjà saisi)", u)]); vus.add(u); }
   for (const a of et.adresses) if (!vus.has(a.url)) { options.push([a.url, a.url]); vus.add(a.url); }
-  options.push(["__autre__", "Autre adresse…"]);
+  options.push(["__autre__", _t("Autre adresse…")]);
   const choix = selection(options, ACTUEL);
   const url = champ({placeholder: "https://autre-vault.exemple.fr:8200"});
-  const ns = champ({placeholder: "obligatoire : chemin complet, ex. equipe-a/projet"});
-  const jeton = champ({type: "password", placeholder: "jeton de cet autre Vault (en mémoire seulement)"});
+  const ns = champ({placeholder: _t("obligatoire : chemin complet, ex. equipe-a/projet")});
+  const jeton = champ({type: "password", placeholder: _t("jeton de cet autre Vault (en mémoire seulement)")});
   const form = formulaire();
-  ligneForm(form, "Vault", el("div", {class: "pile-champs"}, choix, url));
-  ligneForm(form, "Namespace", ns);
-  const [lj, vj] = ligneForm(form, "Jeton", jeton);
+  ligneForm(form, _t("Vault"), el("div", {class: "pile-champs"}, choix, url));
+  ligneForm(form, _t("Namespace"), ns);
+  const [lj, vj] = ligneForm(form, _t("Jeton"), jeton);
   const err = el("div", {class: "erreur"});
-  dl.corps.append(form, el("p", {class: "discret", text: "Un autre Vault garde son propre jeton, en mémoire seulement ; ses " +
-    "namespaces apparaissent sous son nom dans l'inventaire et ses comptes sont lus dans ce Vault-là."}), err);
+  dl.corps.append(form, el("p", {class: "discret", text: _t("Un autre Vault garde son propre jeton, en mémoire seulement ; ses namespaces apparaissent sous son nom dans l'inventaire et ses comptes sont lus dans ce Vault-là.")}), err);
   let jetonDemande = false;
   const maj = () => {
     const v = choix.value;
@@ -9246,14 +11011,14 @@ function dialogueNamespace() {
   };
   choix.addEventListener("change", () => { jetonDemande = false; maj(); if (choix.value === "__autre__") url.focus(); });
   maj();
-  const btnOk = bouton("Ajouter", {accent: true});
+  const btnOk = bouton(_t("Ajouter"), {accent: true});
   let enCours = false;
   const valider = async () => {
     if (enCours) return;
     enCours = true;
     btnOk.disabled = true;
     err.className = "erreur info";
-    err.textContent = "Connexion…";
+    err.textContent = _t("Connexion…");
     const vault = choix.value === "__autre__" ? url.value.trim() : choix.value;
     let d;
     try { d = await avecConfirmations("/api/namespaces", {vault, ns: ns.value, jeton: jeton.value}); }
@@ -9278,7 +11043,7 @@ function dialogueNamespace() {
   };
   btnOk.addEventListener("click", valider);
   for (const w of [url, ns, jeton]) w.addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); valider(); } });
-  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), btnOk);
+  dl.bas.append(bouton(_t("Annuler"), {onclick: () => dl.fermer()}), btnOk);
   dl.d.addEventListener("close", () => { jeton.value = ""; });
   dl.ouvrir();
   ns.focus();
@@ -9298,24 +11063,23 @@ function vueEnsemble(ns, vid) {
   Fiche.vue = {ns, vid};
   const p = vider(Fiche.pane);
   const resultats = (E.inv ? E.inv.namespaces : []).filter(r => r.etat !== "analyse");
-  const autre = vid ? " · Vault " + hoteUrl(vid) : "";
+  const autre = vid ? _t(" · Vault {0}", hoteUrl(vid)) : "";
   let titre, choisis;
   if (ns !== null) {
-    titre = "Namespace " + (ns || "(racine)") + autre;
+    titre = _t("Namespace {0}{1}", ns || _t("(racine)"), autre);
     choisis = ns === "" ? resultats.filter(r => r.vid === vid && r.ns === "")
                         : resultats.filter(r => r.vid === vid && (r.ns === ns || r.ns.startsWith(ns + "/")));
   } else if (vid) {
-    titre = "Vault " + hoteUrl(vid);
+    titre = _t("Vault {0}", hoteUrl(vid));
     choisis = resultats.filter(r => r.vid === vid);
   } else {
-    titre = "Inventaire de Vault";
+    titre = _t("Inventaire de Vault");
     choisis = resultats;
   }
   const bases = choisis.flatMap(r => r.bases);
   const comptes = bases.reduce((s, b) => s + b.comptes.length, 0);
   p.append(el("div", {class: "titre-fiche", text: titre}),
-           el("div", {class: "sous-titre", text: bases.length + " base(s), " + comptes + " compte(s) visible(s), " +
-                                                  choisis.length + " namespace(s) analysé(s)."}));
+           el("div", {class: "sous-titre", text: _t("{0} base(s), {1} compte(s) visible(s), {2} namespace(s) analysé(s).", bases.length, comptes, choisis.length)}));
   const grille = el("div", {class: "carte grille-moteurs"});
   for (const m of MOTEURS.concat(["inconnu"])) {
     const n = bases.filter(b => b.moteur === m).length;
@@ -9324,12 +11088,10 @@ function vueEnsemble(ns, vid) {
   if (grille.childNodes.length) p.append(grille);
   const notes = choisis.flatMap(r => r.notes.map(n => [r.ns, n]));
   if (notes.length) {
-    p.append(el("div", {class: "section", text: "Remarques de l'analyse"}));
-    for (const [n1, n] of notes.slice(0, 60)) p.append(el("div", {class: "discret note", text: "• " + (n1 || "(racine)") + " : " + n}));
+    p.append(el("div", {class: "section", text: _t("Remarques de l'analyse")}));
+    for (const [n1, n] of notes.slice(0, 60)) p.append(el("div", {class: "discret note", text: "• " + (n1 || _t("(racine)")) + " : " + n}));
   }
-  p.append(el("p", {class: "discret aide", text: "Sélectionnez une base dans l'arbre pour voir sa chaîne de connexion et ses " +
-    "comptes. Double-cliquez sur un compte pour vous connecter. Les mots de passe sont lus dans Vault au moment de la connexion " +
-    "et restent en mémoire."}));
+  p.append(el("p", {class: "discret aide", text: _t("Sélectionnez une base dans l'arbre pour voir sa chaîne de connexion et ses comptes. Double-cliquez sur un compte pour vous connecter. Les mots de passe sont lus dans Vault au moment de la connexion et restent en mémoire.")}));
 }
 
 async function afficherFiche(id, k) {
@@ -9354,26 +11116,25 @@ function rendreFiche(d, k) {
   };
   for (const l of d.lignes) ajouter(l.libelle, l.valeur, l.copier);
   Fiche.lblChaine = el("div", {class: "valeur"});
-  form.append(el("div", {class: "form-libelle", text: "Chaîne de connexion"}),
+  form.append(el("div", {class: "form-libelle", text: _t("Chaîne de connexion")}),
               el("div", {class: "form-valeur"}, Fiche.lblChaine,
                  boutonCopier(() => d.copies[String(Fiche.compte === null || Fiche.compte === undefined ? -1 : Fiche.compte)],
-                              "Copier sans mot de passe")));
+                              _t("Copier sans mot de passe"))));
   if (d.jdbc) ajouter("JDBC", d.jdbc, d.jdbc);
   for (const [cle, v] of d.details) ajouter(cle, v);
   if (d.tls) {
     const v = el("div", {class: "pile-champs"}, el("div", {class: "valeur", text: d.tls.texte}),
-                 d.tls.fichier ? el("div", {class: "discret", text: "Certificat de la base : " + d.tls.fichier + " — " + d.tls.detail})
+                 d.tls.fichier ? el("div", {class: "discret", text: _t("Certificat de la base : {0} — {1}", d.tls.fichier, d.tls.detail)})
                                : null);
-    const choisir = bouton("Certificat de la base…", {plat: true, infobulle: d.tls.infobulle, onclick: () => dialogueCertificatBase(d)});
+    const choisir = bouton(_t("Certificat de la base…"), {plat: true, infobulle: d.tls.infobulle, onclick: () => dialogueCertificatBase(d)});
     choisir.disabled = !d.tls.fichier;
-    const retirer = d.tls.present ? bouton("Retirer", {plat: true, infobulle: "Ne plus utiliser " + d.tls.fichier +
-                                                       " (gardé en .bak)", onclick: () => retirerCertificatBase(d)}) : null;
+    const retirer = d.tls.present ? bouton(_t("Retirer"), {plat: true, infobulle: _t("Ne plus utiliser {0} (gardé en .bak)", d.tls.fichier), onclick: () => retirerCertificatBase(d)}) : null;
     form.append(el("div", {class: "form-libelle", text: "TLS"}), el("div", {class: "form-valeur"}, v, choisir, retirer));
   }
   p.append(form);
   for (const n of d.notes) p.append(el("div", {class: "bandeau", text: n}));
 
-  p.append(el("div", {class: "section", text: "Comptes visibles (" + d.comptes.length + ")"}));
+  p.append(el("div", {class: "section", text: _t("Comptes visibles ({0})", d.comptes.length)}));
   const tbody = el("tbody");
   Fiche.table = tbody;
   for (const c of d.comptes) {
@@ -9387,20 +11148,18 @@ function rendreFiche(d, k) {
     tbody.append(tr);
   }
   p.append(el("div", {class: "tableau-cadre"}, el("table", {class: "tableau"},
-    el("thead", {}, el("tr", {}, ...["Compte", "Utilisateur", "Type", "Détails", "Mot de passe"].map(t => el("th", {text: t})))),
+    el("thead", {}, el("tr", {}, ...[_t("Compte"), _t("Utilisateur"), _t("Type"), _t("Détails"), _t("Mot de passe")].map(t => el("th", {text: t})))),
     tbody)));
-  Fiche.btnCnx = bouton("Se connecter", {accent: true, onclick: () => connecterFiche()});
-  const autre = bouton("Autre compte…", {infobulle: "Se connecter avec un utilisateur et un mot de passe tapés à la main (rien n'est enregistré)",
+  Fiche.btnCnx = bouton(_t("Se connecter"), {accent: true, onclick: () => connecterFiche()});
+  const autre = bouton(_t("Autre compte…"), {infobulle: _t("Se connecter avec un utilisateur et un mot de passe tapés à la main (rien n'est enregistré)"),
                                          onclick: () => dialogueIdentifiants(d)});
   autre.disabled = !d.peut_autre;
-  Fiche.btnVault = bouton("Ouvrir dans Vault", {icone: ["cle", "c-texte2"], onclick: () => {
+  Fiche.btnVault = bouton(_t("Ouvrir dans Vault"), {icone: ["cle", "c-texte2"], onclick: () => {
     const c = d.comptes.find(x => x.k === Fiche.compte);
     ouvrirVault(c ? c.url_vault : d.url_vault);
   }});
   p.append(el("div", {class: "rangee boutons-fiche"}, Fiche.btnCnx, autre, Fiche.btnVault));
-  p.append(el("p", {class: "discret aide", text: "Rôle statique : mot de passe lu dans Vault (static-creds). Rôle dynamique : " +
-    "Vault crée un compte temporaire à chaque connexion, révoqué à la fermeture de l'onglet. Compte racine : utilisé par Vault " +
-    "lui-même, son mot de passe n'est pas lisible."}));
+  p.append(el("p", {class: "discret aide", text: _t("Rôle statique : mot de passe lu dans Vault (static-creds). Rôle dynamique : Vault crée un compte temporaire à chaque connexion, révoqué à la fermeture de l'onglet. Compte racine : utilisé par Vault lui-même, son mot de passe n'est pas lisible.")}));
   choisirCompte(Fiche.compte);
 }
 
@@ -9423,17 +11182,14 @@ function connecterFiche() {
 }
 
 function dialogueCertificatBase(d) {
-  const dl = dialogue("Certificat d'autorité de " + d.nom, {classe: "moyen"});
+  const dl = dialogue(_t("Certificat d'autorité de {0}", d.nom), {classe: "moyen"});
   const fichier = champFichier();
   const err = el("div", {class: "erreur"});
   dl.corps.append(
-    el("p", {class: "discret", text: "Certificat d'autorité (public) fourni par le service DBaaS : PEM, CRT, CER, DER ou " +
-      "base64 (IBM Cloud Databases : « ca_certificate_base64 »). Il est rangé dans " + d.tls.fichier + ", à côté du " +
-      "script, et rechargé à chaque connexion à cette base. Seuls les certificats publics sont gardés ; le site ne le " +
-      "sert jamais."}),
-    d.tls.present ? el("p", {class: "discret", text: "Certificat actuel : " + d.tls.detail + ". Il sera gardé en .bak."}) : null,
-    el("div", {class: "zone-depot"}, fichier, el("span", {class: "discret", text: "ou glissez le fichier ici"})), err);
-  const deposer = bouton("Déposer", {accent: true});
+    el("p", {class: "discret", text: _t("Certificat d'autorité (public) fourni par le service DBaaS : PEM, CRT, CER, DER ou base64 (IBM Cloud Databases : « ca_certificate_base64 »). Il est rangé dans {0}, à côté du script, et rechargé à chaque connexion à cette base. Seuls les certificats publics sont gardés ; le site ne le sert jamais.", d.tls.fichier)}),
+    d.tls.present ? el("p", {class: "discret", text: _t("Certificat actuel : {0}. Il sera gardé en .bak.", d.tls.detail)}) : null,
+    el("div", {class: "zone-depot"}, fichier, el("span", {class: "discret", text: _t("ou glissez le fichier ici")})), err);
+  const deposer = bouton(_t("Déposer"), {accent: true});
   deposer.disabled = true;
   fichier.addEventListener("change", () => { deposer.disabled = !fichier.files.length; err.textContent = ""; });
   dl.d.addEventListener("dragover", ev => ev.preventDefault());
@@ -9447,7 +11203,7 @@ function dialogueCertificatBase(d) {
   deposer.addEventListener("click", async () => {
     const f = fichier.files[0];
     if (!f) return;
-    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = "Fichier trop gros (2 Mo au plus) : " + f.name; return; }
+    if (f.size > TAILLE_CERTIFICAT_MAX) { err.textContent = _t("Fichier trop gros (2 Mo au plus) : {0}", f.name); return; }
     deposer.disabled = true;
     let r;
     try { r = await api("/api/bases/" + d.id + "/certificat", {nom: f.name, contenu: await lireBase64(f)}); }
@@ -9458,13 +11214,12 @@ function dialogueCertificatBase(d) {
     statut(r.statut, 10000);
     rendreFiche(r.fiche, Fiche.compte);
   });
-  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), deposer);
+  dl.bas.append(bouton(_t("Annuler"), {onclick: () => dl.fermer()}), deposer);
   dl.ouvrir();
 }
 
 async function retirerCertificatBase(d) {
-  if (!(await question("Ne plus utiliser " + d.tls.fichier + " pour " + d.nom + " ?\nLe fichier est gardé en .bak, " +
-                       "il n'est pas effacé.", false))) return;
+  if (!(await question(_t("Ne plus utiliser {0} pour {1} ?\nLe fichier est gardé en .bak, il n'est pas effacé.", d.tls.fichier, d.nom), false))) return;
   let r;
   try { r = await api("/api/bases/" + d.id + "/certificat/retirer", {}); } catch (e) { return avertir(e.message); }
   if (r.erreur) return avertir(r.erreur);
@@ -9480,27 +11235,27 @@ async function dialogueParametres() {
   let p;
   try { p = await api("/api/parametres"); } catch (e) { return avertir(e.message); }
   if (p.erreur) return avertir(p.erreur);
-  const dl = dialogue("DBaaS Explorer - paramètres", {classe: "moyen"});
-  const kv = caseACocher("Lire les secrets KV pour y trouver des bases (sinon : moteurs « database » seulement)", p.lireKv);
+  const dl = dialogue(_t("DBaaS Explorer - paramètres"), {classe: "moyen"});
+  const kv = caseACocher(_t("Lire les secrets KV pour y trouver des bases (sinon : moteurs « database » seulement)"), p.lireKv);
   const maxKv = el("input", {type: "number", class: "champ nombre", min: "10", max: "20000", value: String(p.maxSecretsKv)});
-  const filtre = champ({placeholder: "facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)", valeur: p.filtreKv});
+  const filtre = champ({placeholder: _t("facultatif : expression régulière sur le chemin, ex. (db|base|sql|mongo|elastic)"), valeur: p.filtreKv});
   const limite = el("input", {type: "number", class: "champ nombre", min: "10", max: "200000", value: String(p.limiteLignes)});
-  const tls = caseACocher("Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)", p.verifierTlsBases);
-  const revoquer = caseACocher("Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet", p.revoquerBaux);
-  const sys = caseACocher("Masquer les index système d'Elasticsearch (« .kibana », « .security »…)", p.masquerIndexSysteme);
-  const sep = selection([[";", "Point-virgule ( ; )"], [",", "Virgule ( , )"], ["tab", "Tabulation"]], p.separateur);
+  const tls = caseACocher(_t("Vérifier le certificat des bases (PostgreSQL « require » devient « verify-full »)"), p.verifierTlsBases);
+  const revoquer = caseACocher(_t("Révoquer les comptes temporaires (rôles dynamiques) à la fermeture de l'onglet"), p.revoquerBaux);
+  const sys = caseACocher(_t("Masquer les index système d'Elasticsearch (« .kibana », « .security »…)"), p.masquerIndexSysteme);
+  const sep = selection([[";", _t("Point-virgule ( ; )")], [",", _t("Virgule ( , )")], ["tab", _t("Tabulation")]], p.separateur);
   const f1 = formulaire();
   ligneForm(f1, "", kv.l);
-  ligneForm(f1, "Au plus", maxKv, el("span", {class: "discret", text: "secrets par namespace"}));
-  ligneForm(f1, "Ne lire que", filtre);
+  ligneForm(f1, _t("Au plus"), maxKv, el("span", {class: "discret", text: _t("secrets par namespace")}));
+  ligneForm(f1, _t("Ne lire que"), filtre);
   const f2 = formulaire();
-  ligneForm(f2, "Résultats affichés", limite, el("span", {class: "discret", text: "lignes / documents"}));
-  ligneForm(f2, "Certificat des bases", el("div", {class: "valeur", text: p.certificat_commun}));
+  ligneForm(f2, _t("Résultats affichés"), limite, el("span", {class: "discret", text: _t("lignes / documents")}));
+  ligneForm(f2, _t("Certificat des bases"), el("div", {class: "valeur", text: p.certificat_commun}));
   ligneForm(f2, "", el("div", {class: "discret", text: p.ca_info}));
   ligneForm(f2, "", tls.l);
   ligneForm(f2, "", revoquer.l);
   ligneForm(f2, "", sys.l);
-  ligneForm(f2, "Séparateur CSV", sep);
+  ligneForm(f2, _t("Séparateur CSV"), sep);
   const tb = el("tbody");
   let manquants = false;
   for (const pi of p.pilotes) {
@@ -9508,18 +11263,16 @@ async function dialogueParametres() {
     tb.append(el("tr", {}, el("td", {}, el("span", {class: "cellule-ic"}, pastille(pi.moteur), el("span", {text: pi.libelle}))),
                  el("td", {text: pi.nom}),
                  el("td", {text: pi.version}),
-                 el("td", {class: pi.present ? "c-ok" : "c-err", text: pi.present ? "présent" : "absent", title: pi.present ? null : pi.erreur})));
+                 el("td", {class: pi.present ? "c-ok" : "c-err", text: pi.present ? _t("présent") : _t("absent"), title: pi.present ? null : pi.erreur})));
   }
-  dl.corps.append(...[p.partage ? el("div", {class: "bandeau", text: "Serveur partagé : ces réglages valent pour votre " +
-                        "session seulement. Les valeurs de départ viennent de config.json, sur le serveur."}) : null,
-                      el("div", {class: "section", text: "Analyse de Vault"}), f1,
-                  el("div", {class: "section", text: "Bases de données"}), f2,
-                  el("div", {class: "section", text: "Pilotes"}),
+  dl.corps.append(...[p.partage ? el("div", {class: "bandeau", text: _t("Serveur partagé : ces réglages valent pour votre session seulement. Les valeurs de départ viennent de config.json, sur le serveur.")}) : null,
+                      el("div", {class: "section", text: _t("Analyse de Vault")}), f1,
+                  el("div", {class: "section", text: _t("Bases de données")}), f2,
+                  el("div", {class: "section", text: _t("Pilotes")}),
                   el("div", {class: "tableau-cadre"}, el("table", {class: "tableau"},
-                     el("thead", {}, el("tr", {}, ...["Moteur", "Pilote", "Version", "État"].map(t => el("th", {text: t})))), tb)),
+                     el("thead", {}, el("tr", {}, ...[_t("Moteur"), _t("Pilote"), _t("Version"), _t("État")].map(t => el("th", {text: t})))), tb)),
                   el("div", {class: "rangee"}, el("div", {class: "valeur mono", text: p.commande_pip}), boutonCopier(p.commande_pip)),
-                  manquants ? el("div", {class: "discret", text: "Installez les pilotes manquants avec cette commande (sans droits " +
-                                                                  "administrateur), puis relancez l'outil."}) : null]
+                  manquants ? el("div", {class: "discret", text: _t("Installez les pilotes manquants avec cette commande (sans droits administrateur), puis relancez l'outil.")}) : null]
                     .filter(x => x !== null));      // append(null) écrirait « null » dans la fenêtre
   const enregistrer = async () => {
     let d;
@@ -9531,9 +11284,9 @@ async function dialogueParametres() {
     if (d.erreur) return avertir(d.erreur);
     E.etat.config = d.config;
     dl.fermer();
-    if (d.relancer && await question("Relancer l'analyse de Vault avec ces réglages ?", true)) lancerAnalyse();
+    if (d.relancer && await question(_t("Relancer l'analyse de Vault avec ces réglages ?"), true)) lancerAnalyse();
   };
-  dl.bas.append(bouton("Annuler", {onclick: () => dl.fermer()}), bouton("Enregistrer", {accent: true, onclick: enregistrer}));
+  dl.bas.append(bouton(_t("Annuler"), {onclick: () => dl.fermer()}), bouton(_t("Enregistrer"), {accent: true, onclick: enregistrer}));
   dl.ouvrir();
 }
 
@@ -9542,9 +11295,9 @@ async function afficherAide(quoi) {
   try { d = await api("/api/aide"); } catch (e) { return avertir(e.message); }
   if (d.erreur) return avertir(d.erreur);
   if (quoi === "a_propos") return informer(d.a_propos);
-  const dl = dialogue("DBaaS Explorer - syntaxe des requêtes", {classe: "grand"});
+  const dl = dialogue(_t("DBaaS Explorer - syntaxe des requêtes"), {classe: "grand"});
   dl.corps.append(zoneTexte(d.syntaxe, false, false));
-  dl.bas.append(bouton("Fermer", {accent: true, onclick: () => dl.fermer()}));
+  dl.bas.append(bouton(_t("Fermer"), {accent: true, onclick: () => dl.fermer()}));
   dl.ouvrir();
 }
 
@@ -9558,26 +11311,26 @@ function formulaireVault(o) {
   const liste = el("datalist", {id: idListe});
   const remplirListe = adresses => {
     vider(liste);
-    for (const a of adresses) liste.append(el("option", {value: a.url, label: "Dernière connexion : " + (a.derniere || "?")}));
+    for (const a of adresses) liste.append(el("option", {value: a.url, label: _t("Dernière connexion : {0}", a.derniere || "?")}));
   };
   remplirListe(et.adresses);
   const url = champ({placeholder: "https://vault.exemple.fr:8200"});
   url.setAttribute("list", idListe);
   if (et.adresses.length) url.value = (o.vault && o.vault.base) || et.adresses[0].url;
-  const ns = champ({placeholder: "obligatoire : chemin complet, par exemple equipe-a/projet", valeur: o.nsActuel || ""});
+  const ns = champ({placeholder: _t("obligatoire : chemin complet, par exemple equipe-a/projet"), valeur: o.nsActuel || ""});
   const jeton = champ({type: "password", placeholder: "hvs.…"});
   jeton.setAttribute("autocomplete", "off");
-  const voir = bouton("Afficher", {onclick: () => {
+  const voir = bouton(_t("Afficher"), {onclick: () => {
     const cache = jeton.type === "password";
     jeton.type = cache ? "text" : "password";
-    texteBouton(voir, cache ? "Masquer" : "Afficher");
+    texteBouton(voir, cache ? _t("Masquer") : _t("Afficher"));
   }});
-  const oublier = bouton("Oublier", {plat: true, infobulle: "Retirer cette adresse de la liste"});
+  const oublier = bouton(_t("Oublier"), {plat: true, infobulle: _t("Retirer cette adresse de la liste")});
   oublier.hidden = !et.adresses.length;
   oublier.addEventListener("click", async () => {
     const u = url.value.trim().replace(/\/+$/, "");
     if (!u || !et.adresses.some(a => a.url === u)) return;
-    if (!(await question("Retirer " + u + " de la liste des adresses retenues ?", false))) return;
+    if (!(await question(_t("Retirer {0} de la liste des adresses retenues ?", u), false))) return;
     let d;
     try { d = await api("/api/vault/oublier", {url: u}); } catch (e) { return avertir(e.message); }
     if (d.erreur) return avertir(d.erreur);
@@ -9587,46 +11340,44 @@ function formulaireVault(o) {
     ns.value = "";
     oublier.hidden = !d.adresses.length;
   });
-  const ca = champ({placeholder: "facultatif : chemin du certificat de l'autorité d'entreprise (.pem), ex. ~/certificats/entreprise.pem",
+  const ca = champ({placeholder: _t("facultatif : chemin du certificat de l'autorité d'entreprise (.pem), ex. ~/certificats/entreprise.pem"),
                     valeur: et.config.caFile});
-  const proxyMode = selection([["auto", "Automatique (réglages du système)"], ["aucun", "Aucun"], ["manuel", "Adresse ci-dessous"]],
+  const proxyMode = selection([["auto", _t("Automatique (réglages du système)")], ["aucun", _t("Aucun")], ["manuel", _t("Adresse ci-dessous")]],
                               et.config.proxyMode || "auto");
   const proxy = champ({placeholder: "http://proxy.exemple.fr:8080", valeur: et.config.proxy});
   const fa = formulaire();
-  ligneForm(fa, "Certificat", ca);
-  ligneForm(fa, "Proxy", proxyMode);
-  ligneForm(fa, "Adresse du proxy", proxy);
-  ligneForm(fa, "", el("div", {class: "discret", text: "Proxy détecté : " + (et.proxy_auto || "aucun")}));
+  ligneForm(fa, _t("Certificat"), ca);
+  ligneForm(fa, _t("Proxy"), proxyMode);
+  ligneForm(fa, _t("Adresse du proxy"), proxy);
+  ligneForm(fa, "", el("div", {class: "discret", text: _t("Proxy détecté : {0}", et.proxy_auto || _t("aucun"))}));
   const avance = el("div", {class: "carte avance"}, fa);
   avance.hidden = true;
-  const btnAvance = bouton("Avancé ▸", {plat: true, onclick: () => {
+  const btnAvance = bouton(_t("Avancé ▸"), {plat: true, onclick: () => {
     avance.hidden = !avance.hidden;
-    texteBouton(btnAvance, avance.hidden ? "Avancé ▸" : "Avancé ▾");
+    texteBouton(btnAvance, avance.hidden ? _t("Avancé ▸") : _t("Avancé ▾"));
   }});
   const erreur = el("div", {class: "erreur"});
-  const btnOk = bouton("Se connecter", {accent: true});
+  const btnOk = bouton(_t("Se connecter"), {accent: true});
   btnOk.type = "submit";
-  const btnAnnuler = bouton(o.dansDialogue ? "Annuler" : "Quitter", {onclick: () => o.surAnnuler()});
+  const btnAnnuler = bouton(o.dansDialogue ? _t("Annuler") : _t("Quitter"), {onclick: () => o.surAnnuler()});
   btnAnnuler.hidden = !o.dansDialogue && !!et.partage;          // serveur partagé : l'outil ne s'arrête pas d'ici
   const form = formulaire();
-  ligneForm(form, "Adresse de Vault", el("div", {class: "rangee pleine"}, url, oublier));
-  ligneForm(form, "Namespace", ns);
-  ligneForm(form, "Jeton", el("div", {class: "rangee pleine"}, jeton, voir));
+  ligneForm(form, _t("Adresse de Vault"), el("div", {class: "rangee pleine"}, url, oublier));
+  ligneForm(form, _t("Namespace"), ns);
+  ligneForm(form, _t("Jeton"), el("div", {class: "rangee pleine"}, jeton, voir));
   const haut = el("div", {class: "rangee haut-connexion"},
                   et.icone ? el("img", {class: "logo grand", src: "icone.png", alt: ""}) : null,
                   el("div", {}, el("div", {class: "titre", text: "DBaaS Explorer"}),
-                     el("div", {class: "sous-titre", text: "Bases de données rangées dans HashiCorp Vault - version " + et.app.version})));
+                     el("div", {class: "sous-titre", text: _t("Bases de données rangées dans HashiCorp Vault - version {0}", et.app.version)})),
+                  o.dansDialogue ? null : choixLangue());
   const formEl = el("form", {class: "form-connexion", novalidate: true}, liste, haut,
     o.message ? el("div", {class: "bandeau", text: o.message}) : null, form,
-    el("div", {class: "discret", text: "Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec " +
-      "« vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui ont fonctionné au moins une " +
-      "fois sont retenues dans la liste."}),
+    el("div", {class: "discret", text: _t("Le jeton se copie depuis l'interface de Vault (menu du compte › « Copy token ») ou avec « vault print token ». Il reste en mémoire et n'est jamais enregistré. Les adresses qui ont fonctionné au moins une fois sont retenues dans la liste.")}),
     et.partage ? null : el("div", {}, btnAvance), et.partage ? null : avance, erreur,
     el("div", {class: "dialogue-bas sans-marge"}, btnAnnuler, btnOk),
     o.surManuelle ? el("div", {class: "rangee sans-vault"},
-      el("span", {class: "discret", text: "Pas de jeton Vault, ou base absente de Vault ?"}),
-      bouton("Connexion manuelle…", {infobulle: "Adresse, compte et mot de passe tapés à la main, sans passer par Vault ; " +
-                                                "rien n'est enregistré", onclick: () => o.surManuelle()})) : null);
+      el("span", {class: "discret", text: _t("Pas de jeton Vault, ou base absente de Vault ?")}),
+      bouton(_t("Connexion manuelle…"), {infobulle: _t("Adresse, compte et mot de passe tapés à la main, sans passer par Vault ; rien n'est enregistré"), onclick: () => o.surManuelle()})) : null);
   let enCours = false;
   formEl.addEventListener("submit", async ev => {
     ev.preventDefault();
@@ -9634,7 +11385,7 @@ function formulaireVault(o) {
     enCours = true;
     btnOk.disabled = true;
     erreur.className = "erreur info";
-    erreur.textContent = "Connexion à Vault…";
+    erreur.textContent = _t("Connexion à Vault…");
     let d;
     try {
       d = await avecConfirmations("/api/vault/connexion", {url: url.value, ns: ns.value, jeton: jeton.value, ca: ca.value,
@@ -9647,7 +11398,7 @@ function formulaireVault(o) {
     if (d.abandon) return;
     if (d.erreur) {
       erreur.textContent = d.erreur;
-      if (d.avance) { avance.hidden = false; texteBouton(btnAvance, "Avancé ▾"); }
+      if (d.avance) { avance.hidden = false; texteBouton(btnAvance, _t("Avancé ▾")); }
       const cible = {url, ns, jeton, ca}[d.champ];
       if (cible) cible.focus();
       return;
@@ -9672,8 +11423,8 @@ function afficherConnexion() {
 }
 
 function changerJeton() {
-  const dl = dialogue("DBaaS Explorer - connexion à Vault", {classe: "moyen"});
-  const f = formulaireVault({dansDialogue: true, message: "Saisissez un nouveau jeton.", nsActuel: E.etat.vault.ns_depart,
+  const dl = dialogue(_t("DBaaS Explorer - connexion à Vault"), {classe: "moyen"});
+  const f = formulaireVault({dansDialogue: true, message: _t("Saisissez un nouveau jeton."), nsActuel: E.etat.vault.ns_depart,
     vault: E.etat.vault, surAnnuler: () => dl.fermer(),
     surSucces: async () => {
       dl.fermer();
@@ -9691,8 +11442,8 @@ function changerJeton() {
 }
 
 function connexionVault() {
-  const dl = dialogue("DBaaS Explorer - connexion à Vault", {classe: "moyen"});
-  const f = formulaireVault({dansDialogue: true, message: "Les onglets déjà ouverts restent ouverts.",
+  const dl = dialogue(_t("DBaaS Explorer - connexion à Vault"), {classe: "moyen"});
+  const f = formulaireVault({dansDialogue: true, message: _t("Les onglets déjà ouverts restent ouverts."),
     surAnnuler: () => dl.fermer(),
     surSucces: async () => { dl.fermer(); await rafraichirEtat(); afficherPrincipal(); }});
   dl.corps.append(f.noeud);
@@ -9706,31 +11457,31 @@ function connexionVault() {
    Écran principal
    ====================================================================== */
 
-const TEXTE_SANS_VAULT = "Sans Vault : connexions manuelles seulement (rien n'est enregistré)";
+const TEXTE_SANS_VAULT = _t("Sans Vault : connexions manuelles seulement (rien n'est enregistré)");
 
 function menuPrincipal(b) {
   const r = b.getBoundingClientRect();
   menu(r.right - 240, r.bottom + 2, (E.etat.connecte ? [
-    {libelle: "Changer de jeton…", action: changerJeton},
-    {libelle: "Ajouter un namespace…", action: dialogueNamespace},
-  ] : [{libelle: "Se connecter à Vault…", action: connexionVault}]).concat([
+    {libelle: _t("Changer de jeton…"), action: changerJeton},
+    {libelle: _t("Ajouter un namespace…"), action: dialogueNamespace},
+  ] : [{libelle: _t("Se connecter à Vault…"), action: connexionVault}]).concat([
     "-",
-    {libelle: "Syntaxe des requêtes", action: () => afficherAide("syntaxe")},
-    {libelle: "Pilotes et paramètres…", action: dialogueParametres},
-    {libelle: "À propos de DBaaS Explorer", action: () => afficherAide("a_propos")},
-  ]).concat(E.etat.partage ? [] : ["-", {libelle: "Quitter (arrêter l'outil)", action: () => quitter(true)}]));
+    {libelle: _t("Syntaxe des requêtes"), action: () => afficherAide("syntaxe")},
+    {libelle: _t("Pilotes et paramètres…"), action: dialogueParametres},
+    {libelle: _t("À propos de DBaaS Explorer"), action: () => afficherAide("a_propos")},
+    "-",
+    {libelle: LANGUE === "fr" ? "English" : "Français", action: () => changerLangue(LANGUE === "fr" ? "en" : "fr")},
+  ]).concat(E.etat.partage ? [] : ["-", {libelle: _t("Quitter (arrêter l'outil)"), action: () => quitter(true)}]));
 }
 
 function vueSansVault() {
   Fiche.base = null;
   vider(Fiche.pane).append(
-    el("div", {class: "titre-fiche", text: "Connexions manuelles, sans Vault"}),
-    el("div", {class: "sous-titre", text: "Adresse, compte et mot de passe tapés à la main : rien n'est enregistré."}),
-    el("p", {class: "discret aide", text: "Le journal d'audit inscrit chaque connexion et chaque requête avec le compte de la " +
-      "base et l'adresse de votre poste, faute d'identité Vault. Connectez-vous à Vault pour voir l'inventaire des bases : " +
-      "les onglets ouverts restent ouverts."}),
-    el("div", {class: "rangee"}, bouton("Connexion manuelle…", {accent: true, onclick: () => dialogueManuelle()}),
-       bouton("Se connecter à Vault…", {onclick: () => connexionVault()})));
+    el("div", {class: "titre-fiche", text: _t("Connexions manuelles, sans Vault")}),
+    el("div", {class: "sous-titre", text: _t("Adresse, compte et mot de passe tapés à la main : rien n'est enregistré.")}),
+    el("p", {class: "discret aide", text: _t("Le journal d'audit inscrit chaque connexion et chaque requête avec le compte de la base et l'adresse de votre poste, faute d'identité Vault. Connectez-vous à Vault pour voir l'inventaire des bases : les onglets ouverts restent ouverts.")}),
+    el("div", {class: "rangee"}, bouton(_t("Connexion manuelle…"), {accent: true, onclick: () => dialogueManuelle()}),
+       bouton(_t("Se connecter à Vault…"), {onclick: () => connexionVault()})));
 }
 
 function afficherPrincipal() {
@@ -9739,29 +11490,28 @@ function afficherPrincipal() {
   const anciens = new Map(Onglets.ui), courant = Onglets.courant;
   const app = vider(document.getElementById("app"));
   E.lblVault = el("div", {class: "discret entete-vault", text: sansVault ? TEXTE_SANS_VAULT : (et.entete || "")});
-  const btnMenu = bouton("", {classe: "btn-icone", icone: ["menu", "c-texte2"], infobulle: "Menu"});
+  const btnMenu = bouton("", {classe: "btn-icone", icone: ["menu", "c-texte2"], infobulle: _t("Menu")});
   btnMenu.addEventListener("click", () => menuPrincipal(btnMenu));
   const entete = el("header", {class: "entete"},
     et.icone ? el("img", {class: "logo", src: "icone.png", alt: ""}) : null,
     el("div", {class: "titres"}, el("div", {class: "section", text: "DBaaS Explorer"}), E.lblVault),
     el("span", {class: "espaceur"}),
-    bouton("Connexion manuelle…", {infobulle: "Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré",
+    bouton(_t("Connexion manuelle…"), {infobulle: _t("Base qui n'est pas dans l'inventaire : adresse et compte tapés à la main, rien n'est enregistré"),
                                     onclick: () => dialogueManuelle()}),
-    sansVault ? bouton("Se connecter à Vault…", {icone: ["cle", "c-texte2"], onclick: () => connexionVault()})
-              : bouton("Analyser", {icone: ["actualiser", "c-texte2"], infobulle: "Relire Vault (F5)", onclick: () => lancerAnalyse()}),
-    bouton("Paramètres", {icone: ["parametres", "c-texte2"], onclick: () => dialogueParametres()}),
-    bouton("Déconnexion", {icone: ["deconnexion", "c-texte2"], onclick: () => deconnecter()}),
+    sansVault ? bouton(_t("Se connecter à Vault…"), {icone: ["cle", "c-texte2"], onclick: () => connexionVault()})
+              : bouton(_t("Analyser"), {icone: ["actualiser", "c-texte2"], infobulle: _t("Relire Vault (F5)"), onclick: () => lancerAnalyse()}),
+    bouton(_t("Paramètres"), {icone: ["parametres", "c-texte2"], onclick: () => dialogueParametres()}),
+    bouton(_t("Déconnexion"), {icone: ["deconnexion", "c-texte2"], onclick: () => deconnecter()}),
     btnMenu);
   const gauche = sansVault
     ? el("div", {class: "gauche"}, el("div", {class: "panneau-inventaire sans-vault"},
-        el("div", {class: "section", text: "Pas de connexion à Vault"}),
-        el("p", {class: "discret", text: "L'inventaire des bases apparaît après la connexion à Vault. Les onglets ouverts " +
-                                         "restent ouverts."}),
-        el("div", {class: "rangee"}, bouton("Se connecter à Vault…", {accent: true, onclick: () => connexionVault()})),
-        el("div", {class: "rangee"}, bouton("Connexion manuelle…", {onclick: () => dialogueManuelle()}))))
+        el("div", {class: "section", text: _t("Pas de connexion à Vault")}),
+        el("p", {class: "discret", text: _t("L'inventaire des bases apparaît après la connexion à Vault. Les onglets ouverts restent ouverts.")}),
+        el("div", {class: "rangee"}, bouton(_t("Se connecter à Vault…"), {accent: true, onclick: () => connexionVault()})),
+        el("div", {class: "rangee"}, bouton(_t("Connexion manuelle…"), {onclick: () => dialogueManuelle()}))))
     : el("div", {class: "gauche"}, construireInventaire(),
-        el("div", {class: "rangee"}, bouton("Ajouter un namespace…", {plat: true,
-          infobulle: "Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)", onclick: () => dialogueNamespace()})));
+        el("div", {class: "rangee"}, bouton(_t("Ajouter un namespace…"), {plat: true,
+          infobulle: _t("Autre namespace de ce Vault, ou d'un autre Vault (chemin complet à saisir)"), onclick: () => dialogueNamespace()})));
   if (sansVault) Inv.recherche = null;
   Onglets.barre = el("div", {class: "onglets-barre", role: "tablist"});
   Onglets.contenu = el("div", {class: "onglets-contenu"});
@@ -9806,15 +11556,13 @@ async function deconnecter() {
 }
 
 async function quitter(demander) {
-  if (demander && !(await question("Arrêter DBaaS Explorer ?\nLes connexions ouvertes sont fermées et les comptes temporaires " +
-                                   "révoqués.", true))) return;
+  if (demander && !(await question(_t("Arrêter DBaaS Explorer ?\nLes connexions ouvertes sont fermées et les comptes temporaires révoqués."), true))) return;
   if (!(await terminerTransactions())) return;
   try { await api("/api/quitter", {}); } catch (e) { /* déjà arrêté */ }
   clearTimeout(E.sondage);
   vider(document.getElementById("app")).append(el("div", {class: "ecran-connexion"}, el("div", {class: "carte connexion"},
-    el("div", {class: "titre", text: "DBaaS Explorer est arrêté"}),
-    el("p", {class: "discret", text: "Les connexions sont fermées et les comptes temporaires révoqués. Vous pouvez fermer cet " +
-                                     "onglet ; relancez l'outil pour l'utiliser à nouveau."}))));
+    el("div", {class: "titre", text: _t("DBaaS Explorer est arrêté")}),
+    el("p", {class: "discret", text: _t("Les connexions sont fermées et les comptes temporaires révoqués. Vous pouvez fermer cet onglet ; relancez l'outil pour l'utiliser à nouveau.")}))));
 }
 
 /* Raccourcis de la page */
@@ -9874,7 +11622,7 @@ def ecrire_session(url):
             json.dump({"url": url, "pid": os.getpid()}, f)
         os.replace(tmp, fichier_session())
     except OSError as e:
-        sys.stderr.write("Adresse de session non enregistrée : %s\n" % e)
+        sys.stderr.write(_t("Adresse de session non enregistrée : %s\n") % e)
 
 
 def lire_session(port):
@@ -9923,7 +11671,7 @@ def ouvrir_navigateur(url):
             if prog:
                 subprocess.Popen([prog, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception as e:
-        sys.stderr.write("Navigateur non ouvert (%s) : ouvrez l'adresse ci-dessus.\n" % e)
+        sys.stderr.write(_t("Navigateur non ouvert (%s) : ouvrez l'adresse ci-dessus.\n") % e)
 
 
 def lire_arguments(args):
@@ -9941,23 +11689,26 @@ def lire_arguments(args):
         if "=" in a and a.startswith("--"):
             option, valeur = a.split("=", 1)
             i += 1
-        elif a in ("--port", "--url-publique", "--expiration") and i + 1 < len(args):
+        elif a in ("--port", "--url-publique", "--expiration", "--langue") and i + 1 < len(args):
             option, valeur = a, args[i + 1]
             i += 2
         else:
-            raise ValueError("Argument inconnu : %s (voir --help)" % a)
+            raise ValueError(_t("Argument inconnu : %s (voir --help)") % a)
         if option == "--url-publique":
             r["publiques"] += [x for x in valeur.split(",") if x.strip()]
         elif option == "--port":
             if not valeur.isdigit() or int(valeur) > 65535:
-                raise ValueError("Port invalide : %s" % valeur)
+                raise ValueError(_t("Port invalide : %s") % valeur)
             r["port"] = int(valeur)
+        elif option == "--langue":
+            if valeur.strip().lower() not in LANGUES:
+                raise ValueError(_t("Langue inconnue : %s (en ou fr)") % valeur)
         elif option == "--expiration":
             if not valeur.isdigit() or not 1 <= int(valeur) <= 7 * 24 * 60:
-                raise ValueError("Expiration invalide (minutes, de 1 à 10080) : %s" % valeur)
+                raise ValueError(_t("Expiration invalide (minutes, de 1 à 10080) : %s") % valeur)
             r["expiration"] = int(valeur)
         else:
-            raise ValueError("Argument inconnu : %s (voir --help)" % a)
+            raise ValueError(_t("Argument inconnu : %s (voir --help)") % a)
     r["publiques"] = [analyser_url_publique(x) for x in r["publiques"]]
     return r
 
@@ -9985,37 +11736,37 @@ def main():
     try:
         os.makedirs(dossier_certificats(), mode=0o700, exist_ok=True)   # cert/global.pem s'y dépose à la main
     except OSError as e:
-        sys.stderr.write("Dossier %s non créé : %s\n" % (chemin_court(dossier_certificats()), e))
+        sys.stderr.write(_t("Dossier %s non créé : %s\n") % (chemin_court(dossier_certificats()), e))
     SERVEUR["config"] = Config()
     logging.getLogger("werkzeug").setLevel(logging.WARNING)  # pas de journal des requêtes dans le terminal
     if port_occupe(port):
         url = lire_session(port)
         if url and not partage:
-            print("%s tourne déjà : %s (navigateur rouvert dessus)" % (APP_NAME, url))
+            print(_t("%s tourne déjà : %s (navigateur rouvert dessus)") % (APP_NAME, url))
             if args["navigateur"]:
                 ouvrir_navigateur(url)
             return 0
-        sys.stderr.write("Le port %d est déjà pris%s : relancez avec --port N.\n"
-                         % (port, " (une instance tourne déjà ?)" if url else " par un autre programme"))
+        sys.stderr.write(_t("Le port %d est déjà pris%s : relancez avec --port N.\n")
+                         % (port, _t(" (une instance tourne déjà ?)") if url else _t(" par un autre programme")))
         return 1
     try:
         srv = make_server("127.0.0.1", port, app, threaded=True)
     except (OSError, SystemExit) as e:
-        sys.stderr.write("Impossible d'écouter sur 127.0.0.1:%d (%s) : relancez avec --port N.\n" % (port, e))
+        sys.stderr.write(_t("Impossible d'écouter sur 127.0.0.1:%d (%s) : relancez avec --port N.\n") % (port, e))
         return 1
     SERVEUR["srv"], SERVEUR["port"] = srv, srv.server_port
     url = "http://127.0.0.1:%d/" % srv.server_port
     ecrire_session(url)
     if not fichier_ordinaire(chemin_css()):
-        sys.stderr.write("Attention : %s introuvable à côté du script, la page sera sans mise en forme.\n" % FICHIER_CSS)
+        sys.stderr.write(_t("Attention : %s introuvable à côté du script, la page sera sans mise en forme.\n") % FICHIER_CSS)
     if partage:
-        print("%s %s, serveur partagé (une session par navigateur, fermée après %d min sans nouvelles) :"
+        print(_t("%s %s, serveur partagé (une session par navigateur, fermée après %d min sans nouvelles) :")
               % (APP_NAME, VERSION, SERVEUR["expiration"] // 60))
         for u in URLS_PUBLIQUES:
             print("  %s" % u["base"])
-        print("Écoute locale pour le proxy : %s (Ctrl+C ou arrêt du service pour arrêter)" % url)
+        print(_t("Écoute locale pour le proxy : %s (Ctrl+C ou arrêt du service pour arrêter)") % url)
     else:
-        print("%s %s, local : %s\n(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)"
+        print(_t("%s %s, local : %s\n(« Quitter » dans le menu ☰ de la page, ou Ctrl+C ici, pour arrêter.)")
               % (APP_NAME, VERSION, url))
     sys.stdout.flush()
     if args["navigateur"] and not partage:

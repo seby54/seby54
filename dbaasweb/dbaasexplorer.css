@@ -1,4 +1,4 @@
-/* DBaaS Explorer 3.1 - feuille de style (thème clair façon Windows 11, repris de la version Qt) */
+/* DBaaS Explorer 3.2 - feuille de style (thème clair façon Windows 11, repris de la version Qt) */
 
 :root {
   --fond: #f3f3f3;
@@ -808,3 +808,8 @@ dialog.boite { width: 500px; }
 .menu-item.a-sous::after { content: "▸"; position: absolute; right: 8px; top: 5px; color: var(--texte3); }
 .menu-item.a-sous:hover > .menu { display: block; }
 .menu-sep { height: 1px; margin: 4px 6px; background: var(--bord); }
+
+/* Choix de la langue (page de connexion) */
+.haut-connexion .langues { margin-left: auto; align-self: flex-start; display: flex; gap: 2px; }
+.langues .btn { padding: 2px 8px; min-height: 0; font-size: 12px; }
+.langues .btn.actif { font-weight: 600; color: var(--accent); cursor: default; }
